@@ -1,0 +1,124 @@
+# ============================================================
+# Ten-Ten_On-Device_RAG
+# 폐쇄망 환경용 적응형 On-Device RAG (패키지: ondevice_rag)
+# 경로 패턴은 저장소 루트 기준이다.
+# ============================================================
+
+# ---------- 1. 비밀값·환경별 설정 (절대 커밋 금지) ----------
+# 인증서와 개인 키 (임의 발급 인증서 포함)
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+certs/
+# 환경마다 다른 값 (device.server_url, 인증서 경로, 모델 파일 경로 등)
+# config.yaml(판정 기준값)은 커밋하고, 환경별 값만 아래 파일로 분리한다
+config.local.yaml
+*.local.yaml
+.env
+.env.*
+!.env.example
+
+# ---------- 2. 모델 파일 (용량이 커서 릴리스·별도 저장소로 배포) ----------
+models/
+*.gguf
+*.safetensors
+*.bin
+*.onnx
+*.pt
+*.pth
+# 학습한 위험도 분류기 (학습 스크립트와 학습 질문셋은 커밋)
+*.joblib
+*.pkl
+# Ollama 모델 디렉터리를 옮길 때 쓰는 사본
+ollama_models/
+# Hugging Face 캐시
+.cache/
+hf_cache/
+
+# ---------- 3. 실행 중 생기는 데이터 ----------
+# SQLite (서버 DB, 단말기 DB: 등록 비밀값·토큰 포함)
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+# ChromaDB 영속 디렉터리
+chroma/
+chroma_db/
+vector_db/
+# 원본 매뉴얼 PDF 보관소 (originals/<등급>/)
+originals/
+# 처리 로그 (logs/query-YYYYMMDD.jsonl)
+logs/
+*.jsonl
+*.log
+# 런타임 데이터를 한 폴더에 모은 경우
+data/runtime/
+var/
+
+# ---------- 4. 시험·측정 산출물 ----------
+# 원시 측정 결과는 제외하고, 요약 결과는 docs/ 등에 따로 커밋
+results/raw/
+experiments/runs/
+*.prof
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# ---------- 5. 빌드·배포 산출물 ----------
+# PyInstaller
+build/
+dist/
+*.spec.bak
+# 폐쇄망 설치 패키지와 미리 받아 둔 wheel
+offline_packages/
+wheelhouse/
+*.whl
+*.tar.gz
+# Docker 이미지 저장본
+*.tar
+
+# ---------- 6. Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+
+# 가상환경
+.venv/
+venv/
+env/
+ENV/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# ---------- 7. 편집기·운영체제 ----------
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 8. 예외 (필요할 때 주석을 풀어 사용) ----------
+# 평가 질문셋을 JSONL로 커밋하는 경우
+# !eval/*.jsonl
+# PyInstaller .spec 파일을 직접 관리하는 경우 (이 파일은 *.spec을 제외하지 않음)
+# 환경별 설정 예시 파일은 커밋
+!config.local.example.yaml
