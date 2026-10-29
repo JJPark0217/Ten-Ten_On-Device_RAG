@@ -1,0 +1,11 @@
+[project]
+name = "ondevice_rag"
+version = "0.1.0"
+description = "폐쇄망 환경용 적응형 On-Device RAG"
+requires-python = ">=3.10"
+
+[tool.setuptools.packages.find]
+include = ["ondevice_rag*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
