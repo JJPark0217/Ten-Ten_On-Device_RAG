@@ -39,6 +39,9 @@ ollama_models/
 hf_cache/
 
 # ---------- 3. 실행 중 생기는 데이터 ----------
+# 실행 데이터는 데이터 기준 폴더 var/ 아래에 둔다
+# (var/db, var/chroma, var/originals, var/rules, var/logs, var/uploads_tmp)
+var/
 # SQLite (서버 DB, 단말기 DB: 등록 비밀값·토큰 포함)
 *.db
 *.sqlite
@@ -57,14 +60,13 @@ originals/
 logs/
 *.jsonl
 *.log
-# 런타임 데이터를 한 폴더에 모은 경우
-data/runtime/
-var/
+# 개발 중 var/ 밖에 생긴 경우 대비
 
 # ---------- 4. 시험·측정 산출물 ----------
-# 원시 측정 결과는 제외하고, 요약 결과는 docs/ 등에 따로 커밋
-results/raw/
-experiments/runs/
+# 실험 기록(dev/eval/runs/<실험ID>/)은 커밋하고 원시 출력(raw/)만 제외
+dev/eval/runs/**/raw/
+# 측정 도구의 원시 출력
+dev/bench/results/
 *.prof
 .pytest_cache/
 .coverage
@@ -117,8 +119,11 @@ Thumbs.db
 desktop.ini
 
 # ---------- 8. 예외 (필요할 때 주석을 풀어 사용) ----------
-# 평가 질문셋을 JSONL로 커밋하는 경우
-# !eval/*.jsonl
+# 평가 질문셋·라벨·분류기 학습 질문셋은 JSONL이라도 커밋 (runs/**/raw/ 안은 계속 제외)
+!dev/eval/**/*.jsonl
+# 평가용 매뉴얼 PDF: 용량이 크면 아래 중 하나를 고른다
+#  - 제외:  dev/eval/manuals/**/*.pdf
+#  - Git LFS: git lfs track "dev/eval/manuals/**/*.pdf" (.gitattributes에 기록됨)
 # PyInstaller .spec 파일을 직접 관리하는 경우 (이 파일은 *.spec을 제외하지 않음)
 # 환경별 설정 예시 파일은 커밋
 !config.local.example.yaml
