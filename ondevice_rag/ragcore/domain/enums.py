@@ -75,7 +75,7 @@ class AbstainReason(_StrEnum):
     ENSEMBLE_DISAGREE = "ENSEMBLE_DISAGREE"
 
 class AnswerCheckMethod(_StrEnum):
-    """AnswerCheck에서 활용하는 열거형"""
+    """(설계서 v3 4.3절 참고): AnswerCheck 객체에 포함되는 열거형."""
 
     ENSEMBLE = "ENSEMBLE"
     RECHECK = "RECHECK"
@@ -83,7 +83,7 @@ class AnswerCheckMethod(_StrEnum):
 
 
 class QueryStatus(_StrEnum):
-    """"""
+    """(설계서 v3 4.3절 참고): QueryResult 객체에 포함되는 열거형."""
     
     ANSWERED = "ANSWERED"
     ABSTAINED = "ABSTAINED"
@@ -91,5 +91,23 @@ class QueryStatus(_StrEnum):
 
 
 class ProcessedBy(_StrEnum):
+    """(설계서 v3 4.3절 참고): QueryResult 객체에 포함되는 열거형."""
+
     SERVER = "SERVER"
     DEVICE = "DEVICE"
+
+
+class PdfFailReason(_StrEnum):
+    """PdfTextExtractor가 PDF를 읽지 못했을 때의 사유 (4.2절, 5.3절 사유 코드 표).
+
+    5.3절의 등록 실패 사유는 6개(FILENAME_INVALID, DELETING_IN_PROGRESS, ENCRYPTED,
+    CORRUPTED, NO_TEXT, INDEXING_ERROR)인데, 여기에는 추출기가 던질 수 있는 2개만 둔다.
+    서버 전용인 나머지는 server/models.py에서 6개를 한 열거형으로 묶고,
+    이 값과 같은 이름으로 대응시킨다(공통 코어가 server에 의존하지 않게 하려는 분리, NFR-08).
+
+    NO_TEXT(스캔 이미지 PDF)는 일부러 뺐다. PDF 자체는 정상으로 열리고 "페이지당 평균 20자 미만이면
+    실패"는 현재 정책일 뿐이라, 추출기가 아니라 IngestionWorker(S-10)가 PageText를 보고 판정한다.
+    """
+
+    ENCRYPTED = "ENCRYPTED"   # 암호가 걸린 PDF
+    CORRUPTED = "CORRUPTED"   # PDF를 열 수 없음

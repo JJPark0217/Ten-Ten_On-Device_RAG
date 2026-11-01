@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from .enums import (
     AbstainReason,
@@ -101,13 +101,74 @@ class ResourceSnapshot:
 
 
 @dataclass(frozen=True)
+class ConflictingValue:
+    """충돌한 수치 하나. 어느 문서·버전의 어느 chunk에서 나왔는지 함께 담는다."""
+
+    doc_name: str
+    version: str
+    value: float
+    unit: str          # 통일된 단위(초, °C, kPa)
+    chunk_id: str      # 출처(페이지·섹션)를 RetrievedChunk에서 찾기 위한 키
+
+
+@dataclass(frozen=True)
+class ValueConflict:
+    """같은 측정 대상(term)에 대해 문서마다 값이 1% 넘게 다른 경우 (4.7절 4번)."""
+
+    term: str
+    values: tuple[ConflictingValue, ...]
+
+
+@dataclass(frozen=True)
 class ConsistencyReport:
     """SAFE 경로의 장비·수치 일치성 검증 결과 (4.7절)."""
 
     passed: bool
     reason: AbstainReason | None = None
     equipment_candidates: tuple[str, ...] = ()
-    conflicts: tuple[dict[str, Any], ...] = ()   # 문서별 값. 세부 형식은 4.7절 구현 때 확정
+    conflicts: tuple[ValueConflict, ...] = ()
+
+
+# ---------------------------------------------------------------- chunk 저장·내보내기 (4.2절 VectorStore 포트, 7.4절)
+
+@dataclass(frozen=True)
+class ChunkRecord:
+    """Vector DB에 넣을 chunk 한 건. 벡터는 add_chunks의 vectors 인자로 따로 넘긴다."""
+
+    chunk_id: str        # '문서ID-순번(5자리)', 예: 12-00034 (Chroma의 id)
+    doc_id: int
+    doc_name: str
+    version: str
+    page: int            # chunk가 시작하는 페이지
+    section: str         # 직전 섹션 제목
+    access_level: int
+    equipment: str       # 장비 정식 명칭 또는 '공통'
+    text: str            # Chroma의 document 필드. ChromaVectorStore가 변환한다
+    chunk_seq: int       # 문서 안에서의 순번
+
+
+@dataclass(frozen=True)
+class ChunkWithVector(ChunkRecord):
+    """동기화용 내보내기 항목(S-34). ChunkRecord에 벡터를 더한 것."""
+
+    embedding: np.ndarray = field(repr=False, compare=False)   # float32, L2 정규화
+
+
+# ---------------------------------------------------------------- LLM 입출력 (4.2절 LlmEngine 포트)
+
+@dataclass(frozen=True)
+class GenerationOptions:
+    max_tokens: int                # 모드별로 달라서 초기화 시 필수로 전달해야 함
+    temperature: float = 0.0       # NFR-05: 같은 입력이면 같은 출력
+    seed: int | None = None
+    want_logprobs: bool = False    # 단말기 답변 신뢰도(answer_confidence) 계산에 필요
+
+
+@dataclass(frozen=True)
+class LlmOutput:
+    text: str
+    token_logprobs: list[float] | None   # want_logprobs=False거나 엔진이 지원하지 않으면 None. 설계서의 내용을 따라 list[float] | None 으로 구현했으나 GeneratedAnswer.token_logprobs는 이미 tuple[float, ...] | None이라, C-47의 from_output()을 만들 때 list를 tuple로 변환해야 함
+    elapsed_ms: float
 
 
 # ---------------------------------------------------------------- 답변
@@ -144,8 +205,8 @@ class AnswerCheck:
     total: int = 0
     timed_out: int = 0                  # 시간 초과·오류로 답하지 못한 모델 수
     answer_confidence: float | None = None
-    regenerations: int = 0
-    chosen_answer: str | None = None
+    regenerations: int = 0              # 설계서(v3): 0이면 재생성 없음(부록 A). 저장할 테이블 열도 NULL 허용하지 않음(7.2절, 7.3절)
+    chosen_answer: str | None = None    # V-19(대표 답변 출력)를 구현할 때 “chosen_answer가 None이면 첫 답변을 쓴다”는 처리 필요
     fail_reason: AbstainReason | None = None
 
 
@@ -155,7 +216,7 @@ class AbstainNotice:
     message: str
     next_action: str
     equipment_candidates: tuple[str, ...] = ()
-    conflicts: tuple[dict[str, Any], ...] = ()
+    conflicts: tuple[ValueConflict, ...] = ()
     evidence: tuple[RetrievedChunk, ...] = ()
 
 
