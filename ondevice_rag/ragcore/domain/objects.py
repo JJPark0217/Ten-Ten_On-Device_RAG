@@ -1,0 +1,285 @@
+"""데이터 객체 (상세설계서 4.3절).
+
+공통 코어가 서버·단말기 양쪽에서 주고받는 값만 담는다. 외부 라이브러리 의존 없이
+표준 라이브러리 dataclass로만 만들고, numpy는 타입 표기에만 쓴다.
+"""
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from .enums import (
+    AbstainReason,
+    AnswerCheckMethod,
+    ConfidenceLevel,
+    FinalProcessingMode,
+    OperatingMode,
+    ProcessedBy,
+    ProcessingMode,
+    QueryStatus,
+    ResourceLevel,
+    RiskLevel,
+)
+
+if TYPE_CHECKING:
+    import numpy as np
+
+
+# ---------------------------------------------------------------- 검색 범위·질문 분석
+
+@dataclass(frozen=True)
+class SearchScope:
+    """검색이 허용되는 범위. SearchScopeProvider가 질문마다 만들어 준다."""
+
+    access_level: int
+    doc_ids: frozenset[int]          # 검색 허용 문서
+    latest_doc_ids: frozenset[int]   # 문서명별 최신 버전
+    collection: str
+    db_version: int
+
+
+@dataclass(frozen=True)
+class QueryMeta:
+    """질문에서 뽑은 장비·버전·측정 대상. 없으면 None / 빈 튜플."""
+
+    equipment: str | None = None
+    version: str | None = None
+    measured_terms: tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------- 검색 결과
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    chunk_id: str
+    doc_id: int
+    doc_name: str
+    version: str
+    page: int
+    section: str
+    access_level: int
+    equipment: str
+    text: str
+    similarity: float
+    embedding: np.ndarray | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class RetrievalResult:
+    hits: tuple[RetrievedChunk, ...] = ()
+    dropped_by_permission: int = 0   # NFR-02 근거: 항상 0이어야 한다
+
+
+# ---------------------------------------------------------------- 판정 결과
+
+@dataclass(frozen=True)
+class RiskAssessment:
+    keyword_level: RiskLevel
+    classifier_level: RiskLevel | None   # 모델 파일이 없으면 None
+    final_level: RiskLevel
+
+
+@dataclass(frozen=True)
+class ConfidenceAssessment:
+    s1: float        # 최고 유사도
+    mean_s: float    # 평균 유사도
+    ec: float        # chunk 쌍 임베딩 코사인 유사도 평균
+    sq: float        # 현재 1로 고정
+    score: float
+    level: ConfidenceLevel
+
+
+@dataclass(frozen=True)
+class ResourceSnapshot:
+    cpu_percent: float
+    ram_percent: float
+    cpu_temp_c: float | None   # 읽지 못하면 None
+    level: ResourceLevel
+    measured_at: datetime
+
+
+@dataclass(frozen=True)
+class ConflictingValue:
+    """충돌한 수치 하나. 어느 문서·버전의 어느 chunk에서 나왔는지 함께 담는다."""
+
+    doc_name: str
+    version: str
+    value: float
+    unit: str          # 통일된 단위(초, °C, kPa)
+    chunk_id: str      # 출처(페이지·섹션)를 RetrievedChunk에서 찾기 위한 키
+
+
+@dataclass(frozen=True)
+class ValueConflict:
+    """같은 측정 대상(term)에 대해 문서마다 값이 1% 넘게 다른 경우 (4.7절 4번)."""
+
+    term: str
+    values: tuple[ConflictingValue, ...]
+
+
+@dataclass(frozen=True)
+class ConsistencyReport:
+    """SAFE 경로의 장비·수치 일치성 검증 결과 (4.7절)."""
+
+    passed: bool
+    reason: AbstainReason | None = None
+    equipment_candidates: tuple[str, ...] = ()
+    conflicts: tuple[ValueConflict, ...] = ()
+
+
+# ---------------------------------------------------------------- chunk 저장·내보내기 (4.2절 VectorStore 포트, 7.4절)
+
+@dataclass(frozen=True)
+class ChunkRecord:
+    """Vector DB에 넣을 chunk 한 건. 벡터는 add_chunks의 vectors 인자로 따로 넘긴다."""
+
+    chunk_id: str        # '문서ID-순번(5자리)', 예: 12-00034 (Chroma의 id)
+    doc_id: int
+    doc_name: str
+    version: str
+    page: int            # chunk가 시작하는 페이지
+    section: str         # 직전 섹션 제목
+    access_level: int
+    equipment: str       # 장비 정식 명칭 또는 '공통'
+    text: str            # Chroma의 document 필드. ChromaVectorStore가 변환한다
+    chunk_seq: int       # 문서 안에서의 순번
+
+
+@dataclass(frozen=True)
+class ChunkWithVector(ChunkRecord):
+    """동기화용 내보내기 항목(S-34). ChunkRecord에 벡터를 더한 것."""
+
+    embedding: np.ndarray = field(repr=False, compare=False)   # float32, L2 정규화
+
+
+# ---------------------------------------------------------------- LLM 입출력 (4.2절 LlmEngine 포트)
+
+@dataclass(frozen=True)
+class GenerationOptions:
+    max_tokens: int                # 모드별로 달라서 초기화 시 필수로 전달해야 함
+    temperature: float = 0.0       # NFR-05: 같은 입력이면 같은 출력
+    seed: int | None = None
+    want_logprobs: bool = False    # 단말기 답변 신뢰도(answer_confidence) 계산에 필요
+
+
+@dataclass(frozen=True)
+class LlmOutput:
+    text: str
+    token_logprobs: list[float] | None   # want_logprobs=False거나 엔진이 지원하지 않으면 None. 설계서의 내용을 따라 list[float] | None 으로 구현했으나 GeneratedAnswer.token_logprobs는 이미 tuple[float, ...] | None이라, C-47의 from_output()을 만들 때 list를 tuple로 변환해야 함
+    elapsed_ms: float
+
+
+# ---------------------------------------------------------------- 답변
+
+@dataclass(frozen=True)
+class SourceRef:
+    """출처 한 건. 프롬프트에 넣은 chunk에서 만든다(NFR-06)."""
+
+    no: int
+    doc_name: str
+    version: str
+    page: int
+    section: str
+    chunk_id: str
+
+
+@dataclass(frozen=True)
+class GeneratedAnswer:
+    text: str
+    sources: tuple[SourceRef, ...]
+    mode: ProcessingMode
+    k: int
+    model_id: str
+    prompt: str
+    token_logprobs: tuple[float, ...] | None
+    seed: int | None
+
+
+@dataclass(frozen=True)
+class AnswerCheck:
+    method: AnswerCheckMethod
+    passed: bool
+    agreeing: int = 0
+    total: int = 0
+    timed_out: int = 0                  # 시간 초과·오류로 답하지 못한 모델 수
+    answer_confidence: float | None = None
+    regenerations: int = 0              # 설계서(v3): 0이면 재생성 없음(부록 A). 저장할 테이블 열도 NULL 허용하지 않음(7.2절, 7.3절)
+    chosen_answer: str | None = None    # V-19(대표 답변 출력)를 구현할 때 “chosen_answer가 None이면 첫 답변을 쓴다”는 처리 필요
+    fail_reason: AbstainReason | None = None
+
+
+@dataclass(frozen=True)
+class AbstainNotice:
+    reason: AbstainReason
+    message: str
+    next_action: str
+    equipment_candidates: tuple[str, ...] = ()
+    conflicts: tuple[ValueConflict, ...] = ()
+    evidence: tuple[RetrievedChunk, ...] = ()
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    query_id: str
+    status: QueryStatus
+    processing_mode: FinalProcessingMode
+    processed_by: ProcessedBy
+    operating_mode: OperatingMode
+    db_version: int
+    answer: str | None = None
+    sources: tuple[SourceRef, ...] = ()
+    abstain: AbstainNotice | None = None
+    answer_check: AnswerCheck | None = None
+
+
+# ---------------------------------------------------------------- 처리 문맥
+
+@dataclass
+class QueryContext:
+    """질문 1건이 파이프라인을 지나며 단계별 결과를 채워 가는 가변 객체 (4.4절)."""
+
+    query_id: str
+    question: str
+    asked_at: datetime
+    access_level: int
+    db_version: int
+    operating_mode: OperatingMode = OperatingMode.INTERNAL
+    device_id: str | None = None
+    switched_to_offline: bool = False
+
+    meta: QueryMeta | None = None
+    query_vector: np.ndarray | None = field(default=None, repr=False)
+    risk: RiskAssessment | None = None
+    first: RetrievalResult | None = None
+    confidence: ConfidenceAssessment | None = None
+    resource: ResourceSnapshot | None = None
+    decided_mode: ProcessingMode | None = None
+    processing_mode: FinalProcessingMode | None = None
+    expanded: str | None = None                      # SAFE 경로의 확장 질문
+    second: RetrievalResult | None = None
+    consistency: ConsistencyReport | None = None
+    evidence: tuple[RetrievedChunk, ...] = ()        # 프롬프트에 실제로 넣은 k개
+    answer: GeneratedAnswer | None = None
+    answer_check: AnswerCheck | None = None
+    abstain: AbstainNotice | None = None
+    timing_ms: dict[str, float] = field(default_factory=dict)
+    peak_rss_mb: float | None = None
+
+    @classmethod
+    def start(
+        cls,
+        question: str,
+        scope: SearchScope,
+        resource: ResourceSnapshot | None,
+    ) -> QueryContext:
+        # query_id 채번 규칙(srv-/dev- + 날짜 + 일련번호)은 호출 쪽 책임이므로 임시 고유값만 둔다.
+        return cls(
+            query_id=uuid.uuid4().hex,
+            question=question,
+            asked_at=datetime.now().astimezone(),
+            access_level=scope.access_level,
+            db_version=scope.db_version,
+            resource=resource,
+        )

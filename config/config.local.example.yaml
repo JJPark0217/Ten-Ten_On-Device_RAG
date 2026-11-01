@@ -1,0 +1,24 @@
+# config.local.example.yaml
+# 환경마다 다른 값. 이 파일을 복사해 config/config.local.yaml로 만들어 쓴다.
+# config.local.yaml은 커밋하지 않는다. 값이 비어 있으면 아직 미정(null).
+
+paths:
+  data_root: var/                 # T-25 데이터 기준 폴더. 아래에 db/, chroma/, originals/, rules/, logs/, uploads_tmp/가 생김 (이름 확정: Q-13)
+
+models:                           # T-26 모델 파일 위치 (저장소에 커밋하지 않음)
+  device_llm_path: models/llm/            # 단말기 sLLM GGUF
+  embedding_path: models/embedding/       # 임베딩 모델 (서버·단말기 같은 파일)
+  risk_classifier_path: models/risk_classifier/   # 위험도 분류기 joblib
+  tokenizer_path: models/tokenizer/       # 청킹용 토크나이저, 서버 (방식 확정: Q-17)
+
+tls:                              # T-27 인증서 위치 (저장소에 커밋하지 않음)
+  server_cert_path: certs/server/         # 서버 인증서
+  server_key_path: certs/server/          # 서버 개인 키
+  pinned_cert_path: certs/pinned/         # 단말기가 신뢰할 서버 인증서
+
+server:
+  https_port:                     # T-28 서버 HTTPS 포트 (Q-15)
+
+device:
+  server_url:                     # T-18 단말기가 접속할 서버 주소·포트 (A-02, 서버 설치 후)
+  ui_port:                        # T-28 단말기 로컬 화면 포트 (Q-15)

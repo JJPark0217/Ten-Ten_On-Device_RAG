@@ -1,0 +1,6 @@
+# config.yaml
+# 판정 기준값·가중치 등 환경과 무관한 값. 저장소에 커밋한다.
+# 환경마다 다른 값(경로·포트·서버 주소)은 config.local.yaml에 둔다(예시: config.local.example.yaml).
+
+ingest:
+  min_chars_per_page: 20          # 문서 등록(5.3절 4단계, S-10): 페이지당 평균 글자 수가 이 값 미만이면 NO_TEXT(스캔 이미지 PDF)로 실패 처리. 평균 = 전체 글자 수 ÷ 전체 페이지 수
