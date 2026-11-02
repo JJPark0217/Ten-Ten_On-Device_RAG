@@ -111,3 +111,54 @@ class PdfFailReason(_StrEnum):
 
     ENCRYPTED = "ENCRYPTED"   # 암호가 걸린 PDF
     CORRUPTED = "CORRUPTED"   # PDF를 열 수 없음
+
+
+# ---------------------------------------------------------------- API·상태값 (8장, 5.5절, 5.8절)
+
+class ErrorCode(_StrEnum):
+    """오류 응답 {"code": ..., "message": ...}의 code 값 (8.1절).
+
+    HTTP 상태와의 대응은 api_schemas.ERROR_HTTP_STATUS에 둔다.
+    """
+
+    TOKEN_INVALID = "TOKEN_INVALID"                         # 401 단말기 토큰이 없거나 틀림
+    SESSION_EXPIRED = "SESSION_EXPIRED"                     # 401 관리자 세션 만료
+    DEVICE_SUSPENDED = "DEVICE_SUSPENDED"                   # 403 사용 중지 단말기가 허용 밖 API 호출
+    ADMIN_PASSWORD_MISMATCH = "ADMIN_PASSWORD_MISMATCH"     # 403 승인·권한 수정·사용 중지 때 관리자 암호 불일치
+    NOT_FOUND = "NOT_FOUND"                                 # 404
+    DOC_DELETING = "DOC_DELETING"                           # 409 삭제 중인 문서
+    INVALID_INPUT = "INVALID_INPUT"                         # 422
+
+
+class DeviceStatus(_StrEnum):
+    """단말기 상태 (5.5절). 서버 devices.status와 단말기 device_status가 같은 값을 쓴다."""
+
+    PENDING = "PENDING"        # 승인 대기
+    ACTIVE = "ACTIVE"          # 사용 중
+    SUSPENDED = "SUSPENDED"    # 사용 중지
+
+
+class QueryJobStatus(_StrEnum):
+    """내부망 질의 작업의 진행 상태 (8.2절 GET /queries/{job_id})."""
+
+    RUNNING = "RUNNING"
+    DONE = "DONE"
+    FAILED = "FAILED"
+
+
+class DocStatus(_StrEnum):
+    """문서 상태 (7.2절 documents.status)."""
+
+    PROCESSING = "PROCESSING"
+    REGISTERED = "REGISTERED"
+    DELETING = "DELETING"
+
+
+class Verdict(_StrEnum):
+    """사후 검증 판정 5종 (5.8절)."""
+
+    MATCH = "MATCH"
+    MISMATCH = "MISMATCH"
+    NEW_ANSWER = "NEW_ANSWER"
+    BOTH_ABSTAINED = "BOTH_ABSTAINED"
+    SERVER_UNCONFIRMED = "SERVER_UNCONFIRMED"
