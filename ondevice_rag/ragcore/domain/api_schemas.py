@@ -1,0 +1,338 @@
+"""서버·단말기 API 요청·응답 스키마 (상세설계서 8장).
+
+서버 라우터(device_routes, admin_routes)와 단말기 ServerApiClient가 같은 모델을 import해
+필드 이름이 어긋나지 않게 한다. FastAPI의 요청·응답 검증에 그대로 쓰므로 이 파일만 pydantic에 의존한다
+(objects.py는 표준 라이브러리 dataclass만 쓴다).
+
+- 요청 모델은 모르는 필드를 거부하고(extra="forbid"), 응답 모델은 무시한다(서버가 필드를 늘려도 단말기가 깨지지 않게).
+- 설계서에 필드가 정해지지 않은 부분은 "가정"이라고 표시했다. 서비스를 구현하면서 확정하면 여기를 고친다.
+- 관리 화면의 목록형 응답(문서 목록, 단말기 목록, 업로드 진행, 사후 검증 결과)은 설계서가 내용만 적어 두어
+  서비스 구현 때 정의한다.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .enums import (
+    AbstainReason,
+    DeviceStatus,
+    ErrorCode,
+    FinalProcessingMode,
+    OperatingMode,
+    ProcessedBy,
+    QueryJobStatus,
+    QueryStatus,
+    Verdict,
+)
+from .objects import AnswerCheck, QueryResult, SourceRef, ValueConflict
+
+OFFLINE_UPLOAD_MAX = 50   # POST /offline-records 한 번에 보낼 수 있는 최대 건수 (8.2절, sync.upload_batch)
+
+
+class _Request(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _Response(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+# ---------------------------------------------------------------- 오류 (8.1절)
+
+# 오류 코드별 HTTP 상태. 422 INVALID_INPUT은 FastAPI 검증 오류도 이 형식으로 바꿔 돌려준다.
+ERROR_HTTP_STATUS: dict[ErrorCode, int] = {
+    ErrorCode.TOKEN_INVALID: 401,
+    ErrorCode.SESSION_EXPIRED: 401,
+    ErrorCode.DEVICE_SUSPENDED: 403,
+    ErrorCode.ADMIN_PASSWORD_MISMATCH: 403,
+    ErrorCode.NOT_FOUND: 404,
+    ErrorCode.DOC_DELETING: 409,
+    ErrorCode.INVALID_INPUT: 422,
+}
+
+
+class ErrorResponse(_Response):
+    code: ErrorCode
+    message: str
+
+
+# ---------------------------------------------------------------- 단말기 등록·인증 (5.5절)
+
+class RegisterRequest(_Request):
+    device_id: str
+    device_name: str
+    reg_secret: str
+
+
+class RegisterResponse(_Response):
+    status: DeviceStatus = DeviceStatus.PENDING
+
+
+class CredentialRequest(_Request):
+    reg_secret: str
+
+
+class CredentialResponse(_Response):
+    """승인 전이면 status만, 승인 뒤 첫 수령이면 device_token을 함께 보낸다. 토큰은 이 응답으로 한 번만 나간다."""
+
+    status: DeviceStatus
+    device_token: str | None = None
+
+
+# ---------------------------------------------------------------- heartbeat (FR-19, FR-23, FR-27)
+
+class HeartbeatQuery(_Request):
+    """GET 쿼리 파라미터. 단말기가 가진 DB 버전과 반영 등급."""
+
+    db_version: int
+    applied_level: int | None = None
+
+
+class HeartbeatReply(_Response):
+    device_status: DeviceStatus
+    access_level: int | None
+    server_db_version: int
+    sync_required: bool
+    wipe_required: bool
+    stale_warning_days: int
+    results_ready: bool
+
+
+# ---------------------------------------------------------------- 내부망 질의 (FR-20, FR-21)
+
+class QuerySubmitRequest(_Request):
+    question: str = Field(min_length=1)
+    client_query_id: str
+
+
+class QuerySubmitResponse(_Response):
+    """202 응답."""
+
+    job_id: str
+
+
+class AbstainBody(_Response):
+    """AbstainNotice의 전송용 형태. 근거 chunk 본문은 보내지 않고 출처만 보낸다."""
+
+    reason: AbstainReason
+    message: str
+    next_action: str
+    equipment_candidates: list[str] = Field(default_factory=list)
+    conflicts: list[ValueConflict] = Field(default_factory=list)
+    evidence: list[SourceRef] = Field(default_factory=list)
+
+
+class QueryResultBody(_Response):
+    """질의 결과(result). 필드는 8.2절 예시와 QueryResult를 따른다."""
+
+    query_id: str
+    status: QueryStatus
+    processed_by: ProcessedBy
+    operating_mode: OperatingMode
+    db_version: int
+    processing_mode: FinalProcessingMode
+    answer: str | None = None
+    sources: list[SourceRef] = Field(default_factory=list)
+    answer_check: AnswerCheck | None = None
+    abstain: AbstainBody | None = None
+
+    @classmethod
+    def from_domain(cls, result: QueryResult) -> QueryResultBody:
+        abstain = None
+        if result.abstain is not None:
+            a = result.abstain
+            abstain = AbstainBody(
+                reason=a.reason,
+                message=a.message,
+                next_action=a.next_action,
+                equipment_candidates=list(a.equipment_candidates),
+                conflicts=list(a.conflicts),
+                evidence=[
+                    SourceRef(no=i, doc_name=c.doc_name, version=c.version, page=c.page,
+                              section=c.section, chunk_id=c.chunk_id)
+                    for i, c in enumerate(a.evidence, start=1)
+                ],
+            )
+        return cls(
+            query_id=result.query_id,
+            status=result.status,
+            processed_by=result.processed_by,
+            operating_mode=result.operating_mode,
+            db_version=result.db_version,
+            processing_mode=result.processing_mode,
+            answer=result.answer,
+            sources=list(result.sources),
+            answer_check=result.answer_check,
+            abstain=abstain,
+        )
+
+
+class QueryJobResponse(_Response):
+    status: QueryJobStatus
+    stage: str | None = None                  # 진행 단계 이름. 값 목록은 QueryJobBoard 구현 때 정한다(가정)
+    result: QueryResultBody | None = None     # DONE일 때만. FAILED는 status=FAILED 결과를 담는다(가정)
+
+
+# ---------------------------------------------------------------- 동기화 (FR-23, FR-24)
+
+class SyncPlanRequest(_Request):
+    db_version: int
+    doc_ids: list[int]
+    applied_level: int | None
+    rules_version: int | None
+    embedding_model_id: str
+    catalog_damaged: bool = False
+
+
+class SyncDocEntry(_Response):
+    doc_id: int
+    doc_name: str
+    version: str
+    access_level: int
+    chunk_count: int
+
+
+class RuleRef(_Response):
+    version: int
+
+
+class SyncPlan(_Response):
+    target_db_version: int
+    full_resync: bool
+    applied_level: int
+    add: list[SyncDocEntry] = Field(default_factory=list)
+    remove: list[int] = Field(default_factory=list)
+    rules: RuleRef | None = None    # 단말기 규칙 버전이 같으면 None. 본문은 GET /sync/rules/{version}으로 받는다
+
+
+class ChunkItem(_Response):
+    """동기화로 내려보내는 chunk 한 건 (5.7절). ChunkWithVector의 전송용 형태."""
+
+    chunk_id: str
+    text: str
+    doc_id: int
+    doc_name: str
+    version: str
+    page: int
+    section: str
+    access_level: int
+    equipment: str
+    chunk_seq: int
+    embedding: str     # float32 리틀엔디언 배열을 Base64로 인코딩한 문자열
+
+
+class ChunkPage(_Response):
+    """chunk 페이지(gzip JSON). 봉투 필드는 설계서에 없어 가정했다: total로 끝을 판단한다."""
+
+    doc_id: int
+    offset: int
+    total: int
+    items: list[ChunkItem]
+
+
+class RuleBundle(_Response):
+    """위험 키워드·동의어·장비·측정 항목 사전 묶음 (RuleBundleService).
+
+    사전별 내부 구조는 rules/ 원본 형식이 정해질 때 확정한다(가정): 이름 → 내용으로 담는다.
+    """
+
+    version: int
+    dictionaries: dict[str, Any]
+
+
+class SyncCompleteRequest(_Request):
+    db_version: int
+    applied_level: int | None
+    doc_count: int
+    wiped: bool = False     # 사용 중지 단말기의 전체 삭제 완료 보고
+
+
+# ---------------------------------------------------------------- 오프라인 이력·사후 검증 (FR-25, FR-26)
+
+class OfflineRecord(_Request):
+    """단말기 offline_history 한 건 중 서버로 올리는 부분 (7.2절 offline_records)."""
+
+    record_id: str
+    asked_at: datetime
+    question: str
+    risk_level: str | None = None
+    processing_mode: FinalProcessingMode
+    answer_text: str | None = None          # 보류면 None
+    abstain_reason: AbstainReason | None = None
+    evidence: list[SourceRef]               # 서버 DB의 evidence_json
+    answer_confidence: float | None = None
+    regenerations: int = 0
+    db_version: int
+    access_level_at_query: int
+
+
+class OfflineRecordsRequest(_Request):
+    records: list[OfflineRecord] = Field(max_length=OFFLINE_UPLOAD_MAX)
+
+
+class OfflineRecordsResponse(_Response):
+    accepted: list[str]      # 새로 받은 record_id
+    duplicates: list[str]    # 이미 있던 record_id
+
+
+class PostVerificationResult(_Response):
+    """단말기로 전달하는 판정 결과 한 건 (7.3절 verification_inbox)."""
+
+    record_id: str
+    verdict: Verdict
+    server_answer: str | None = None
+    server_sources: list[SourceRef] = Field(default_factory=list)
+    verified_at: datetime
+
+
+class PostVerificationPage(_Response):
+    results: list[PostVerificationResult]
+    next_cursor: str | None = None
+
+
+# ---------------------------------------------------------------- 관리 화면 (8.3절)
+
+class SetupPasswordRequest(_Request):
+    new_password: str
+
+
+class LoginRequest(_Request):
+    password: str
+
+
+class ChangePasswordRequest(_Request):
+    current_password: str
+    new_password: str
+    confirm_password: str
+
+
+class DashboardResponse(_Response):
+    db_version: int
+    doc_count: int
+    connected_devices: int     # 15초 안에 heartbeat가 온 단말기 수 (SCR-A02)
+
+
+class UploadStartResponse(_Response):
+    batch_id: str
+
+
+class DeleteDocumentsRequest(_Request):
+    doc_ids: list[int] = Field(min_length=1)
+
+
+class ApproveDeviceRequest(_Request):
+    device_name: str
+    access_level: int = Field(ge=1, le=3)
+    admin_password: str
+
+
+class ChangeAccessLevelRequest(_Request):
+    access_level: int = Field(ge=1, le=3)
+    admin_password: str
+
+
+class SuspendDeviceRequest(_Request):
+    admin_password: str
