@@ -4,10 +4,18 @@
 """
 from __future__ import annotations
 
-from ondevice_rag.ragcore.domain.enums import DeviceStatus
+from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 
 # ---------------------------------------------------------------- 예외
+#
+# 서버 통신 예외는 '서버에 닿지 못함'과 '서버가 거절함'을 나눈다. 앞의 것은 오프라인으로 전환하고,
+# 뒤의 것은 오프라인으로 넘어가면 안 되기 때문이다.
+#
+#   ServerUnreachable      연결 실패
+#   ServerTimeout          제한 시간 안에 응답 없음
+#   ServerApiError         서버가 오류 응답을 보냄(또는 응답 본문을 해석할 수 없음)
+#   └── DeviceRejected     그중 403 DEVICE_SUSPENDED
 
 class ServerUnreachable(Exception):
     """서버에 연결하지 못했을 때 ServerApiClient가 던진다 (연결 거부·DNS 실패·TLS 검증 실패 등).
@@ -20,11 +28,33 @@ class ServerTimeout(Exception):
     """연결은 됐지만 요청별 제한 시간(heartbeat 2초, 일반 10초, chunk 30초) 안에 응답이 없을 때 던진다."""
 
 
-class DeviceRejected(Exception):
+class ServerApiError(Exception):
+    """서버가 오류 응답(4xx·5xx)을 보냈거나, 성공 응답의 본문을 해석할 수 없을 때 ServerApiClient가 던진다.
+
+    - 오류 응답: status는 HTTP 상태, code는 본문 {"code", "message"}의 code(8.1절).
+      본문이 이 형식이 아니면(5xx 등) code는 None이다.
+    - 본문 해석 실패: 깨진 JSON이나 api_schemas 모델과 맞지 않는 본문. status는 받은 HTTP 상태(2xx), code는 None.
+      pydantic·JSON 예외가 상위로 새지 않게 이 예외로 감싼다.
+
+    401 TOKEN_INVALID는 토큰을 다시 받아야 한다는 신호일 수 있으므로 호출 측이 code로 구분한다.
+    """
+
+    def __init__(self, status: int, code: ErrorCode | None, message: str) -> None:
+        super().__init__(f"{status} {code}: {message}" if code else f"{status}: {message}")
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+class DeviceRejected(ServerApiError):
     """서버가 403 DEVICE_SUSPENDED로 거절했을 때 ServerApiClient가 던진다 (질문 사이에 사용 중지된 경우).
 
     받은 쪽이 device_status를 SUSPENDED로 바꾸고 DeviceNotActive로 이어 알린다.
+    ServerApiError를 잡는 곳에서도 함께 잡힌다.
     """
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(403, ErrorCode.DEVICE_SUSPENDED, message)
 
 
 class DeviceNotActive(Exception):
