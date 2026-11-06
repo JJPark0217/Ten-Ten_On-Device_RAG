@@ -27,8 +27,25 @@ from ondevice_rag.device.models import (
     ServerTimeout,
     ServerUnreachable,
 )
+from ondevice_rag.ragcore.domain import api_paths
+from ondevice_rag.ragcore.domain.api_schemas import (
+    ChunkPage,
+    CredentialRequest,
+    CredentialResponse,
+    ErrorResponse,
+    HeartbeatQuery,
+    HeartbeatReply,
+    QueryJobResponse,
+    QuerySubmitRequest,
+    QuerySubmitResponse,
+    RegisterRequest,
+    RegisterResponse,
+    RuleBundle,
+    SyncCompleteRequest,
+    SyncPlan,
+    SyncPlanRequest,
+)
 from ondevice_rag.ragcore.domain.enums import ErrorCode
-from ondevice_rag.ragcore.domain.api_schemas import ErrorResponse
 
 # 요청별 제한 시간(초). 8.1절
 TIMEOUT_HEARTBEAT = 2.0
@@ -56,6 +73,9 @@ class ServerApiClient:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._token_provider = token_provider
+
+        # httpx.Client: 서버와 맺은 연결(TCP·TLS)을 열어 둔 채 재사용
+        # 생성자에서 한 번 만들어둔 뒤, 다 쓰면 self.close()에서 닫아야 함
         self._http = httpx.Client(
             base_url=base_url,
             verify=verify,
@@ -91,7 +111,10 @@ class ServerApiClient:
 
         response_model이 None이거나 응답이 204면 None을 돌려준다.
         본문이 깨졌거나 모델과 맞지 않으면 ServerApiError(상태, None, ...)로 감싼다.
+        params에서 값이 None인 항목은 뺀다(httpx는 None을 빈 문자열로 보내 서버 검증에서 422가 날 수 있다).
         """
+        if params is not None:
+            params = {k: v for k, v in params.items() if v is not None}
         response = self._request(
             method, path, timeout=timeout, auth=auth, params=params, body=body,
         )
@@ -164,3 +187,72 @@ class ServerApiClient:
         if response.status_code == 403 and err.code is ErrorCode.DEVICE_SUSPENDED:
             return DeviceRejected(err.message)
         return ServerApiError(response.status_code, err.code, err.message)
+
+    # ------------------------------------------------------------ 서버 API (D-11~D-14)
+    #
+    # 모두 경로를 채워 _call을 한 번 부르는 얇은 메서드다. 발생하는 예외는 _call/_request와 같다.
+    # upload_offline_records, fetch_verification_results(P-02)는 같은 방식으로 이후에 추가한다.
+
+    # D-11 등록·토큰 수령. 토큰이 생기기 전에 부르므로 토큰 헤더를 붙이지 않는다(auth=False).
+
+    def register_device(self, device_id: str, device_name: str, reg_secret: str) -> RegisterResponse:
+        """POST /devices/register. 등록을 요청한다(승인 대기 PENDING)."""
+        return self._call(
+            "POST", api_paths.DEVICE_REGISTER, RegisterResponse, auth=False,
+            body=RegisterRequest(device_id=device_id, device_name=device_name, reg_secret=reg_secret),
+        )
+
+    def pickup_credential(self, device_id: str, reg_secret: str) -> CredentialResponse:
+        """POST /devices/{device_id}/credential. 승인 뒤 첫 수령이면 device_token이 함께 온다(한 번만)."""
+        return self._call(
+            "POST", api_paths.DEVICE_CREDENTIAL.format(device_id=device_id), CredentialResponse, auth=False,
+            body=CredentialRequest(reg_secret=reg_secret),
+        )
+
+    # D-12 연결 확인
+
+    def heartbeat(self, db_version: int, applied_level: int | None = None) -> HeartbeatReply:
+        """GET /devices/me/heartbeat. 연결 확인과 단말기 상태·서버 DB 버전 조회(제한 시간 2초)."""
+        query = HeartbeatQuery(db_version=db_version, applied_level=applied_level)
+        return self._call(
+            "GET", api_paths.DEVICE_HEARTBEAT, HeartbeatReply, timeout=TIMEOUT_HEARTBEAT,
+            params=query.model_dump(),
+        )
+
+    # D-13 내부망 질의
+
+    def submit_query(self, question: str, client_query_id: str) -> QuerySubmitResponse:
+        """POST /queries. 질문을 제출한다(202, job_id)."""
+        return self._call(
+            "POST", api_paths.QUERIES, QuerySubmitResponse,
+            body=QuerySubmitRequest(question=question, client_query_id=client_query_id),
+        )
+
+    def poll_query(self, job_id: str) -> QueryJobResponse:
+        """GET /queries/{job_id}. 진행 단계와 결과를 조회한다(호출 측이 1초마다)."""
+        return self._call("GET", api_paths.QUERY_JOB.format(job_id=job_id), QueryJobResponse)
+
+    def cancel_query(self, job_id: str) -> None:
+        """DELETE /queries/{job_id}. 작업을 취소한다(204)."""
+        self._call("DELETE", api_paths.QUERY_JOB.format(job_id=job_id), None)
+
+    # D-14 동기화
+
+    def request_sync_plan(self, request: SyncPlanRequest) -> SyncPlan:
+        """POST /sync/plan. 동기화 계획을 요청한다."""
+        return self._call("POST", api_paths.SYNC_PLAN, SyncPlan, body=request)
+
+    def download_chunk_page(self, doc_id: int, offset: int, limit: int) -> ChunkPage:
+        """GET /sync/documents/{doc_id}/chunks. chunk 페이지를 내려받는다(gzip JSON, 제한 시간 30초)."""
+        return self._call(
+            "GET", api_paths.SYNC_CHUNKS.format(doc_id=doc_id), ChunkPage, timeout=TIMEOUT_CHUNK,
+            params={"offset": offset, "limit": limit},
+        )
+
+    def download_rule_bundle(self, version: int) -> RuleBundle:
+        """GET /sync/rules/{version}. 규칙·사전 묶음을 내려받는다."""
+        return self._call("GET", api_paths.SYNC_RULES.format(version=version), RuleBundle)
+
+    def report_sync_complete(self, request: SyncCompleteRequest) -> None:
+        """POST /sync/complete. 동기화 완료(또는 전체 삭제 완료 wiped=true)를 보고한다(204)."""
+        self._call("POST", api_paths.SYNC_COMPLETE, None, body=request)
