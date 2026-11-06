@@ -233,6 +233,60 @@ class _ThreadRecordingSensor(_FakeSensor):
         return super().read_cpu_percent()
 
 
+def test_restart_waits_for_fresh_snapshot(start_monitor):
+    monitor = start_monitor(_FakeSensor())
+    before = monitor.latest()
+    monitor.stop()
+    monitor.start()
+    assert monitor.latest() is not before  # 멈추기 전 값이 아니라 새로 잰 값
+
+
+class _GatedSensor(_FakeSensor):
+    """기준점과 첫 수집까지는 바로 답하고, 그 뒤 CPU 읽기는 gate가 열릴 때까지 멈춘다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = threading.Event()
+        self.cpu_reads = 0
+
+    def read_cpu_percent(self) -> float:
+        self.cpu_reads += 1
+        if self.cpu_reads > 2:
+            self.gate.wait(5.0)
+        return super().read_cpu_percent()
+
+
+def test_start_refuses_while_stuck_thread_is_still_running():
+    sensor = _GatedSensor()
+    monitor = ResourceMonitor(sensor, interval_s=FAST_S)
+    monitor.start()
+    assert _wait_until(lambda: sensor.cpu_reads >= 3)  # 수집 스레드가 센서에서 멈춤
+    monitor.stop(timeout_s=0.05)
+    try:
+        with pytest.raises(RuntimeError):
+            monitor.start()  # 수집 스레드가 둘이 되면 안 된다
+    finally:
+        sensor.gate.set()
+        monitor.stop()
+    assert monitor._thread is None
+
+
+def test_unexpected_error_does_not_end_collection(start_monitor, monkeypatch):
+    monitor = start_monitor(_FakeSensor())
+    original = monitor.classify
+    calls = {"n": 0}
+
+    def classify_failing_once(*args):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("예상하지 못한 오류")
+        return original(*args)
+
+    monkeypatch.setattr(monitor, "classify", classify_failing_once)
+    assert _wait_until(lambda: calls["n"] >= 3)  # 오류 뒤에도 계속 수집한다
+    assert monitor._thread.is_alive()
+
+
 def test_cpu_baseline_is_taken_in_collection_thread(start_monitor):
     # psutil 7은 cpu_percent(interval=None)의 직전 호출을 스레드마다 기억한다.
     # 기준점을 다른 스레드에서 잡으면 첫 스냅샷의 CPU 값이 의미 없는 0.0이 된다.

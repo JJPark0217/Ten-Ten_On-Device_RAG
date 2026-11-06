@@ -75,9 +75,14 @@ class ResourceMonitor:
 
         그래서 start() 이후의 latest()는 항상 값이 있다. 첫 스냅샷이
         수집 주기 3번 안에 나오지 않으면 센서 고장으로 보고 RuntimeError.
+        stop()이 끝내지 못한 이전 스레드가 아직 돌고 있어도 RuntimeError.
         """
-        if self._thread is not None:
+        thread = self._thread
+        if thread is not None and not self._stop.is_set():  # 이미 돌고 있음
             return
+        if thread is not None and thread.is_alive():
+            raise RuntimeError("이전 자원 수집 스레드가 아직 끝나지 않았습니다")
+        self._current = None  # 다시 켤 때는 멈추기 전 값이 아니라 새로 잰 값을 기다린다
         self._cpu_primed = False
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="resource-monitor", daemon=True)
@@ -92,10 +97,18 @@ class ResourceMonitor:
             raise RuntimeError("자원 센서에서 첫 스냅샷을 만들지 못했습니다")
 
     def stop(self, timeout_s: float = 2.0) -> None:
-        """수집 스레드를 멈춘다. 프로그램 종료와 시험에서 쓴다."""
+        """수집 스레드를 멈춘다. 프로그램 종료와 시험에서 쓴다.
+
+        timeout_s 안에 끝나지 않으면(센서 읽기가 걸려 있음) 경고를 남기고 스레드를 계속 기억해 둔다.
+        """
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout_s)
+        thread = self._thread
+        if thread is None:
+            return
+        thread.join(timeout_s)
+        if thread.is_alive():
+            logger.warning("자원 수집 스레드가 %.1f초 안에 끝나지 않았습니다", timeout_s)
+        else:
             self._thread = None
 
     def latest(self) -> ResourceSnapshot:
@@ -138,10 +151,13 @@ class ResourceMonitor:
         self._prime_cpu()
         next_tick = time.monotonic() + self._interval_s
         while not self._stop.wait(max(0.0, next_tick - time.monotonic())):
-            if self._cpu_primed:
-                self._collect_once()
-            else:
-                self._prime_cpu()
+            try:
+                if self._cpu_primed:
+                    self._collect_once()
+                else:
+                    self._prime_cpu()
+            except Exception:  # 안전망: 예상하지 못한 오류로 수집 스레드가 끝나지 않게 한다
+                logger.exception("자원 수집 중 예상하지 못한 오류가 났습니다. 다음 주기에 다시 수집합니다")
             next_tick += self._interval_s
             now = time.monotonic()
             if next_tick <= now:  # 수집이 한 주기 넘게 밀렸으면 지금부터 다시 센다

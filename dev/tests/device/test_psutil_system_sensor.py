@@ -41,6 +41,18 @@ def test_missing_temperature_file_gives_none_and_warns_once(tmp_path, caplog):
     assert len([r for r in caplog.records if "온도" in r.getMessage()]) == 1
 
 
+def test_warns_again_when_temperature_fails_after_recovering(tmp_path, caplog):
+    zone = tmp_path / "temp"
+    sensor = PsutilSystemSensor(thermal_zone_path=zone)
+    with caplog.at_level(logging.WARNING):
+        sensor.read_cpu_temp_c()  # 없음: 경고
+        zone.write_text("50000", encoding="ascii")
+        assert sensor.read_cpu_temp_c() == 50.0  # 다시 읽힘
+        zone.unlink()
+        sensor.read_cpu_temp_c()  # 또 없음: 다시 경고
+    assert len([r for r in caplog.records if "온도" in r.getMessage()]) == 2
+
+
 def test_unreadable_temperature_value_gives_none(tmp_path):
     zone = tmp_path / "temp"
     zone.write_text("not-a-number", encoding="ascii")

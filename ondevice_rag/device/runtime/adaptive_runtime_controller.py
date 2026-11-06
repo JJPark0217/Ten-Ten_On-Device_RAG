@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, OperatingMode
@@ -81,11 +82,14 @@ class AdaptiveRuntimeController:
         if snapshot is not None:
             return snapshot
 
+        latest = self._resource_monitor.latest()
+        age_s = (datetime.now(latest.measured_at.tzinfo) - latest.measured_at).total_seconds()
         logger.warning(
-            "생성 종료 뒤에 측정한 자원 스냅샷이 %.1f초 안에 나오지 않아 최신 값을 씁니다",
+            "생성 종료 뒤에 측정한 자원 스냅샷이 %.1f초 안에 나오지 않아 %.1f초 전 값을 씁니다",
             self._wait_limit_s,
+            age_s,
         )
-        return self._resource_monitor.latest()
+        return latest
 
     def mark_generation_finished(self, at: float | None = None) -> None:
         """sLLM 생성이 끝난 시각을 기록한다. at을 주지 않으면 지금 시각.

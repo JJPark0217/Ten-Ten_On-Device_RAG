@@ -37,9 +37,11 @@ class PsutilSystemSensor:
     def read_cpu_temp_c(self) -> float | None:
         """CPU 온도(°C). 온도 파일 값(밀리도)을 1000으로 나눈다. 읽지 못하면 None."""
         try:
-            return float(self._thermal_zone_path.read_text(encoding="ascii").strip()) / 1000
+            value = float(self._thermal_zone_path.read_text(encoding="ascii").strip()) / 1000
         except (OSError, ValueError) as error:
             if not self._temp_warned:
                 logger.warning("CPU 온도를 읽지 못해 CPU·RAM만으로 판정합니다: %s", error)
                 self._temp_warned = True
             return None
+        self._temp_warned = False  # 다시 읽히면, 나중에 또 못 읽을 때 다시 경고한다
+        return value

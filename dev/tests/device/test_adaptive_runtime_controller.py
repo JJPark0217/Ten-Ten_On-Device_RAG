@@ -80,7 +80,7 @@ def test_falls_back_to_latest_and_warns_when_wait_times_out(caplog):
     arc.mark_generation_finished(at=100.0)
     with caplog.at_level(logging.WARNING):
         assert arc.current_resource() is latest
-    assert "최신 값" in caplog.text
+    assert "초 전 값" in caplog.text  # 얼마나 오래된 값을 썼는지 남긴다
 
 
 def test_uses_second_snapshot_after_generation_end():

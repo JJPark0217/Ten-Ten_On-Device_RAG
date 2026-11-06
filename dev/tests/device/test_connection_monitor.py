@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout
 from ondevice_rag.device.runtime.adaptive_runtime_controller import AdaptiveRuntimeController
 from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor
 from ondevice_rag.ragcore.domain.api_schemas import HeartbeatReply
-from ondevice_rag.ragcore.domain.enums import DeviceStatus, OperatingMode
+from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode, OperatingMode
 
 ACTIVE, PENDING, SUSPENDED = DeviceStatus.ACTIVE, DeviceStatus.PENDING, DeviceStatus.SUSPENDED
 
@@ -250,13 +251,26 @@ def test_start_checks_at_once_and_repeats(running):
     assert _wait_until(lambda: len(api.calls) >= 3)
 
 
+def _wait_until_quiet(api: _Api, quiet_s: float = FAST_S * 5, timeout_s: float = 2.0) -> bool:
+    """quiet_s 동안 새 요청이 없을 때까지 기다린다(멈추는 사이에 나간 요청이 끝나기를 기다림)."""
+    deadline = time.monotonic() + timeout_s
+    count, since = len(api.calls), time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(0.005)
+        if len(api.calls) != count:
+            count, since = len(api.calls), time.monotonic()
+        elif time.monotonic() - since >= quiet_s:
+            return True
+    return False
+
+
 def test_pause_stops_heartbeats_and_start_resumes_at_once(running):
     api = _Api()
     monitor = running(_monitor(api=api, interval_s=FAST_S))
     assert _wait_until(lambda: len(api.calls) >= 2)
 
     monitor.pause()
-    time.sleep(FAST_S * 3)  # 멈추는 사이에 나간 요청이 끝나기를 기다린다
+    assert _wait_until_quiet(api)
     paused_calls = len(api.calls)
     time.sleep(FAST_S * 5)
     assert len(api.calls) == paused_calls
@@ -271,6 +285,162 @@ def test_stop_ends_thread(running):
     thread = monitor._thread
     monitor.stop()
     assert not thread.is_alive()
+
+
+def test_pause_during_a_notification_is_announced_after_it():
+    # 확인 스레드가 '연결됨'을 알리는 도중에 다른 스레드가 pause()를 불러도,
+    # '끊김' 알림이 '연결됨' 알림을 앞지르면 안 된다(마지막 알림 = 실제 상태)
+    monitor = _monitor()
+    entered, release = threading.Event(), threading.Event()
+    seen: list[tuple[LinkStatus, LinkStatus]] = []
+
+    def slow(previous, new):
+        if new.reachable:
+            entered.set()
+            release.wait(0.3)  # '연결됨' 알림을 처리하는 중
+
+    monitor.on_change(slow)
+    monitor.on_change(lambda previous, new: seen.append((previous, new)))
+    checker = threading.Thread(target=monitor._check_once)
+    checker.start()
+    assert entered.wait(1.0)
+    monitor.pause()  # 앞 알림이 끝날 때까지 기다린 뒤 끊김을 알린다
+    release.set()
+    checker.join()
+
+    assert [new.reachable for _, new in seen] == [True, False]
+    assert seen[1][0] == seen[0][1]
+    assert seen[-1][1] == monitor.current()
+
+
+def test_listener_may_pause_without_deadlock():
+    monitor = _monitor()
+    monitor.on_change(lambda previous, new: monitor.pause() if new.reachable else None)
+    monitor._check_once()  # 연결됨 알림 안에서 pause()
+    assert not monitor.current().reachable
+
+
+class _BlockingApi(_Api):
+    """첫 heartbeat에서 gate가 열릴 때까지 멈춘다(응답이 늦는 서버)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = threading.Event()
+
+    def heartbeat(self, *, db_version, applied_level):
+        self.gate.wait(5.0)
+        return super().heartbeat(db_version=db_version, applied_level=applied_level)
+
+
+def test_start_refuses_while_stuck_thread_is_still_running():
+    api = _BlockingApi()
+    monitor = _monitor(api=api, interval_s=FAST_S)
+    monitor.start()
+    monitor.stop(timeout_s=0.05)  # heartbeat가 걸려 있어 제때 끝나지 않음
+    try:
+        with pytest.raises(RuntimeError):
+            monitor.start()  # 확인 스레드가 둘이 되면 안 된다
+    finally:
+        api.gate.set()
+        monitor.stop()
+    assert monitor._thread is None
+
+
+def test_unexpected_error_does_not_end_checking(running, monkeypatch):
+    monitor = _monitor(interval_s=FAST_S)
+    original = monitor._check_once
+    calls = {"n": 0}
+
+    def check_failing_once():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("예상하지 못한 오류")
+        original()
+
+    monkeypatch.setattr(monitor, "_check_once", check_failing_once)
+    running(monitor)
+    assert _wait_until(lambda: monitor.current().reachable)
+    assert monitor._thread.is_alive()
+
+
+# ---------------------------------------------------------------- 오류 처리
+
+class _FlakySettings(_Settings):
+    """device_status 쓰기를 처음 fail_writes번 실패한다(DB 잠김 흉내)."""
+
+    def __init__(self, fail_writes: int = 1, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._fail_writes = fail_writes
+
+    @_Settings.device_status.setter
+    def device_status(self, value) -> None:
+        if self._fail_writes > 0:
+            self._fail_writes -= 1
+            raise RuntimeError("database is locked")
+        _Settings.device_status.fset(self, value)
+
+
+def test_status_save_failure_is_retried_next_time(caplog):
+    settings = _FlakySettings(fail_writes=1)
+    monitor = _monitor(settings)
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()  # 저장 실패: 예외를 밖으로 던지지 않는다
+    assert monitor.current() == LinkStatus(True, ACTIVE, server_db_version=57)
+    assert settings.status_writes == []
+    assert "저장하지 못했습니다" in caplog.text
+
+    monitor._check_once()  # 다음 확인 때 다시 저장
+    assert settings.status_writes == [ACTIVE]
+
+
+def test_unsynced_device_sends_db_version_zero():
+    api = _Api()
+    _monitor(_Settings(db_version=None, applied_level=None), api)._check_once()
+    assert api.calls == [(0, None)]
+
+
+class _BrokenSettings(_Settings):
+    """device_token 읽기가 실패하는 설정(DB 잠김 흉내)."""
+
+    broken = False
+
+    @property
+    def device_token(self):
+        if self.broken:
+            raise RuntimeError("database is locked")
+        return "token"
+
+    @device_token.setter
+    def device_token(self, value) -> None:
+        pass
+
+
+def test_settings_read_failure_is_not_a_connection_failure(caplog):
+    settings = _BrokenSettings()
+    monitor = _monitor(settings)
+    monitor._check_once()
+    settings.broken = True
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+        monitor._check_once()
+    assert monitor.current().reachable  # 서버 탓이 아니므로 끊김으로 바꾸지 않는다
+    assert "설정을 읽지 못해" in caplog.text
+
+
+def test_invalid_token_is_logged_as_needing_admin(caplog):
+    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "invalid token")
+    monitor = _monitor(api=_Api(error))
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    assert "관리자 확인이 필요합니다" in caplog.text
+
+
+def test_repeated_failures_are_logged_once_per_streak(caplog):
+    monitor = _monitor(api=_Api(ServerApiError(500, None, "서버 오류")))
+    with caplog.at_level(logging.WARNING):
+        for _ in range(5):
+            monitor._check_once()
+    assert len([r for r in caplog.records if r.levelno >= logging.WARNING and "서버 오류" in r.getMessage()]) == 1
 
 
 # ---------------------------------------------------------------- D-01과 함께
