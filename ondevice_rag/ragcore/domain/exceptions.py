@@ -16,3 +16,10 @@ class PdfExtractionError(Exception):
         super().__init__(f"{reason}: {detail}" if detail else str(reason))
         self.reason = reason
         self.detail = detail   # 라이브러리가 낸 원래 오류 메시지 등. 로그용이며 화면에는 쓰지 않는다
+
+
+class GenerationCancelled(Exception):
+    """사용자가 로딩 화면에서 '취소'를 눌러 LLM 생성을 멈췄을 때 LlmEngine이 던진다 (C-31, 6.3절).
+
+    처리 실패(ERROR)와 구분하기 위한 예외다. 만들던 답변은 버린다.
+    """
