@@ -119,9 +119,22 @@ def test_cancel_stops_generation_at_next_token():
 
 def test_already_cancelled_does_not_start_generation():
     llama = _FakeLlama()
+    ended = []
+    engine = _engine(llama, cancel_requested=lambda: True, on_generation_end=lambda: ended.append(1))
     with pytest.raises(GenerationCancelled):
-        _engine(llama, cancel_requested=lambda: True).generate("p", OPTIONS)
+        engine.generate("p", OPTIONS)
     assert llama.calls == []
+    assert ended == []  # 생성하지 않았으므로 '생성 끝'도 알리지 않는다(D-02가 괜히 기다리지 않게)
+
+
+def test_logprobs_request_fails_loudly_until_v06():
+    llama = _FakeLlama()
+    ended = []
+    engine = _engine(llama, on_generation_end=lambda: ended.append(1))
+    with pytest.raises(NotImplementedError):
+        engine.generate("p", GenerationOptions(max_tokens=10, want_logprobs=True))
+    assert llama.calls == []
+    assert ended == []
 
 
 # ---------------------------------------------------------------- 생성 종료 알림 (D-02와 연결)
@@ -154,10 +167,10 @@ def test_failing_end_callback_does_not_break_generation(caplog):
 
 # ---------------------------------------------------------------- 모델 적재
 
-def test_from_path_loads_single_gguf_in_folder(tmp_path, monkeypatch):
-    model_file = tmp_path / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
-    model_file.write_bytes(b"GGUF")
-    created = {}
+@pytest.fixture
+def fake_llama_cpp(monkeypatch):
+    """llama_cpp 모듈 자리에 가짜를 넣고, Llama 생성 인자를 기록한다."""
+    created: dict = {}
 
     class FakeLlamaClass(_FakeLlama):
         def __init__(self, **kwargs):
@@ -165,20 +178,54 @@ def test_from_path_loads_single_gguf_in_folder(tmp_path, monkeypatch):
             super().__init__()
 
     monkeypatch.setitem(sys.modules, "llama_cpp", types.SimpleNamespace(Llama=FakeLlamaClass))
+    return created
+
+
+def test_from_path_loads_single_gguf_in_folder(tmp_path, fake_llama_cpp):
+    model_file = tmp_path / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+    model_file.write_bytes(b"GGUF")
     ended = []
     engine = LlamaCppEngine.from_path(tmp_path, on_generation_end=lambda: ended.append(1))
 
-    assert created["model_path"] == str(model_file)
-    assert created["n_ctx"] == N_CTX == 4096
-    assert created["verbose"] is False
+    assert fake_llama_cpp["model_path"] == str(model_file)
+    assert fake_llama_cpp["n_ctx"] == N_CTX == 4096
+    assert fake_llama_cpp["verbose"] is False
     assert engine.model_id == "qwen2.5-1.5b-instruct-q4_k_m"
     engine.generate("p", OPTIONS)
     assert ended == [1]
 
 
-@pytest.mark.parametrize("names", [[], ["a.gguf", "b.gguf"]])
-def test_folder_must_hold_exactly_one_gguf(tmp_path, names):
+def test_from_path_uses_all_cpu_cores_by_default(tmp_path, fake_llama_cpp, monkeypatch):
+    # llama-cpp-python 기본값은 코어의 절반이라 Pi 5(4코어)에서 2개만 쓴다
+    monkeypatch.setattr("os.cpu_count", lambda: 4)
+    (tmp_path / "m.gguf").write_bytes(b"GGUF")
+    LlamaCppEngine.from_path(tmp_path)
+    assert fake_llama_cpp["n_threads"] == 4
+
+
+def test_from_path_keeps_explicit_thread_count(tmp_path, fake_llama_cpp):
+    (tmp_path / "m.gguf").write_bytes(b"GGUF")
+    LlamaCppEngine.from_path(tmp_path, n_threads=3)
+    assert fake_llama_cpp["n_threads"] == 3
+
+
+@pytest.mark.parametrize("names", [[], ["a.gguf", "b.gguf"], ["a-00001-of-00002.gguf", "b.gguf"]])
+def test_folder_must_hold_exactly_one_model(tmp_path, names):
     for name in names:
         (tmp_path / name).write_bytes(b"GGUF")
     with pytest.raises(FileNotFoundError):
         _resolve_gguf(tmp_path)
+
+
+def test_uppercase_extension_is_found(tmp_path):
+    model_file = tmp_path / "Qwen2.5-1.5B-Instruct-Q4_K_M.GGUF"
+    model_file.write_bytes(b"GGUF")
+    assert _resolve_gguf(tmp_path) == model_file
+
+
+def test_split_model_loads_from_first_part(tmp_path, fake_llama_cpp):
+    for part in ("00001", "00002"):
+        (tmp_path / f"qwen2.5-1.5b-instruct-q4_k_m-{part}-of-00002.gguf").write_bytes(b"GGUF")
+    engine = LlamaCppEngine.from_path(tmp_path)
+    assert fake_llama_cpp["model_path"].endswith("-00001-of-00002.gguf")
+    assert engine.model_id == "qwen2.5-1.5b-instruct-q4_k_m"  # 조각 번호는 모델 이름에서 뺀다
