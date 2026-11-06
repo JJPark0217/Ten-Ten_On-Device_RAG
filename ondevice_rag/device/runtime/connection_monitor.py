@@ -1,0 +1,227 @@
+"""
+ConnectionMonitor: 5초마다 서버 heartbeat로 연결 상태·단말기 상태·서버 DB 버전을 확인한다
+(D-07, D-08, D-09, 설계서 6.1절·6.3절·9.2절).
+
+토큰이 없으면 heartbeat 대신 토큰 수령 요청으로 서버 연결과 승인 여부를 확인한다(5.5절 5번).
+heartbeat가 2회 연속 실패하면 '연결 끊김', 1회 성공하면 '연결됨'으로 바꾼다.
+
+관련 클래스: ServerApiClient(D-10~D-12), DeviceIdentityStore(D-16), DeviceSettingsRepository(D-37),
+연결 상태를 쓰는 AdaptiveRuntimeController(D-01)·DeviceSyncAgent(D-21)·단말기 화면
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from ondevice_rag.device.models import LinkStatus, ServerTimeout, ServerUnreachable
+from ondevice_rag.ragcore.domain.enums import DeviceStatus
+
+if TYPE_CHECKING:
+    from ondevice_rag.device.remote.device_identity_store import DeviceIdentityStore  # D-15, D-16
+    from ondevice_rag.device.remote.server_api_client import ServerApiClient  # D-10~D-14
+    from ondevice_rag.device.storage.device_settings_repository import (  # D-37
+        DeviceSettingsRepository,
+    )
+    from ondevice_rag.ragcore.domain.api_schemas import HeartbeatReply
+
+logger = logging.getLogger(__name__)
+
+LinkListener = Callable[[LinkStatus, LinkStatus], None]  # (이전 상태, 새 상태)
+
+
+class ConnectionMonitor:
+    """서버 연결을 주기적으로 확인하고, 상태가 바뀌면 등록된 쪽에 알린다.
+
+    다른 담당 항목에서 쓰는 것(설계서 이름 그대로):
+    - api.heartbeat(db_version=, applied_level=) -> HeartbeatReply (D-12)
+    - identity.try_pickup_credential() -> bool: 승인 전이면 False, 토큰을 받으면 True (D-16)
+    - settings.device_token·db_version·applied_level 읽기, settings.device_status 읽기·쓰기
+      (D-37, device_settings 테이블)
+    """
+
+    def __init__(
+        self,
+        settings: DeviceSettingsRepository,
+        api: ServerApiClient,
+        identity: DeviceIdentityStore,
+        interval_s: float = 5.0,  # device.heartbeat_interval_s
+        failures_to_disconnect: int = 2,
+    ) -> None:
+        self._settings = settings
+        self._api = api
+        self._identity = identity
+        self._interval_s = interval_s
+        self._failures_to_disconnect = failures_to_disconnect
+
+        # 처음 실행해 아직 확인하지 못했으면 PENDING(D-08). 연결은 확인 전이므로 끊김으로 시작한다.
+        self._saved_status = settings.device_status  # 저장된 값. 한 번도 확인하지 않았으면 None
+        initial_status = DeviceStatus(self._saved_status or DeviceStatus.PENDING)
+        self._current = LinkStatus(reachable=False, device_status=initial_status)
+        self._failures = 0
+        self._paused = False
+        self._listeners: list[LinkListener] = []
+        self._lock = threading.Lock()  # 상태 교체용. current()는 잠그지 않고 읽는다
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------ 바깥에서 쓰는 메서드 (D-07, D-09)
+
+    def start(self) -> None:
+        """heartbeat를 시작한다(D-07). 첫 확인은 바로 한다.
+
+        pause()로 멈춘 뒤 다시 부르면 즉시 heartbeat를 재개한다(오프라인 모드 고정 해제).
+        단말기를 오프라인 고정 상태로 켰다면 start()를 부르지 않는다.
+        """
+        with self._lock:
+            self._paused = False
+        if self._thread is None:
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="connection-monitor", daemon=True)
+            self._thread.start()
+        else:
+            self._wake.set()
+
+    def pause(self) -> None:
+        """heartbeat를 멈춘다(D-09, 오프라인 모드 고정). 서버와 통신하지 않으므로 '연결 끊김'으로 둔다."""
+        with self._lock:
+            self._paused = True
+            self._failures = 0
+            changed = self._swap(self._disconnected())
+        self._notify(changed)
+
+    def stop(self, timeout_s: float = 3.0) -> None:
+        """확인 스레드를 끝낸다. 프로그램 종료와 시험에서 쓴다."""
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout_s)
+            self._thread = None
+
+    def current(self) -> LinkStatus:
+        """현재 연결 상태(D-09). 잠그지 않고 읽는다."""
+        return self._current
+
+    def on_change(self, listener: LinkListener) -> None:
+        """상태가 바뀔 때마다 listener(이전 상태, 새 상태)를 부르게 등록한다(D-09).
+
+        확인 스레드 또는 pause()를 부른 스레드에서 불린다. 오래 걸리는 일은 listener 쪽에서 넘겨서 한다.
+        """
+        with self._lock:
+            self._listeners.append(listener)
+
+    # ------------------------------------------------------------ 확인 루프
+
+    def _run(self) -> None:
+        """멈춤 상태가 아니면 interval_s마다 한 번 확인한다. 멈춘 동안에는 start()·stop()을 기다린다."""
+        while not self._stop.is_set():
+            started = time.monotonic()
+            if not self._paused:
+                self._check_once()
+            timeout = None if self._paused else max(0.0, started + self._interval_s - time.monotonic())
+            self._wake.wait(timeout)
+            self._wake.clear()
+
+    def _check_once(self) -> None:
+        """서버에 한 번 물어보고 결과를 반영한다."""
+        reply: HeartbeatReply | None = None
+        try:
+            if self._settings.device_token:
+                reply = self._api.heartbeat(
+                    db_version=self._settings.db_version,
+                    applied_level=self._settings.applied_level,
+                )
+                status = reply.device_status
+            else:  # 승인 전: 토큰 수령 요청으로 연결과 승인 여부를 확인한다(5.5절)
+                approved = self._identity.try_pickup_credential()
+                status = DeviceStatus.ACTIVE if approved else DeviceStatus.PENDING
+        except (ServerUnreachable, ServerTimeout) as error:
+            self._failed(error, expected=True)
+            return
+        except Exception as error:  # 서버 오류 응답(ServerApiError) 등. 연결 확인 실패로 센다
+            self._failed(error, expected=False)
+            return
+        self._succeeded(DeviceStatus(status), reply)
+
+    def _succeeded(self, status: DeviceStatus, reply: HeartbeatReply | None) -> None:
+        with self._lock:
+            if self._paused:  # 확인하는 사이에 오프라인 고정이 켜졌으면 결과를 버린다
+                return
+            self._failures = 0
+            previous = self._current
+            if status != self._saved_status:
+                self._settings.device_status = status  # D-08: 마지막으로 확인한 단말기 상태 저장
+                self._saved_status = status
+            if reply is None:
+                new = LinkStatus(
+                    reachable=True,
+                    device_status=status,
+                    server_db_version=previous.server_db_version,
+                )
+            else:
+                new = LinkStatus(
+                    reachable=True,
+                    device_status=status,
+                    server_db_version=reply.server_db_version,
+                    sync_required=reply.sync_required,
+                    wipe_required=reply.wipe_required,
+                    results_ready=reply.results_ready,
+                )
+            changed = self._swap(new)
+        if changed and not changed[0].reachable:
+            logger.info("서버에 연결되었습니다")
+        self._notify(changed)
+
+    def _failed(self, error: Exception, expected: bool) -> None:
+        with self._lock:
+            if self._paused:
+                return
+            self._failures += 1
+            failures = self._failures
+            changed = None
+            if failures >= self._failures_to_disconnect:
+                changed = self._swap(self._disconnected())
+        if expected:
+            logger.debug("서버 연결 확인 실패(%d회 연속): %s", failures, error)
+        else:
+            logger.warning("서버 연결 확인 중 오류(%d회 연속): %s", failures, error)
+        if changed:
+            logger.info("서버 연결이 끊겼습니다")
+        self._notify(changed)
+
+    # ------------------------------------------------------------ 내부 보조
+
+    def _disconnected(self) -> LinkStatus:
+        """끊긴 상태. 단말기 상태와 서버 DB 버전은 마지막 값을 남긴다."""
+        return replace(
+            self._current,
+            reachable=False,
+            sync_required=False,
+            wipe_required=False,
+            results_ready=False,
+        )
+
+    def _swap(self, new: LinkStatus) -> tuple[LinkStatus, LinkStatus] | None:
+        """잠금 안에서 부른다. 바뀌었으면 (이전, 새 상태)를, 같으면 None을 돌려준다."""
+        previous = self._current
+        if new == previous:
+            return None
+        self._current = new
+        return previous, new
+
+    def _notify(self, changed: tuple[LinkStatus, LinkStatus] | None) -> None:
+        """잠금 밖에서 부른다. listener 하나가 실패해도 나머지와 확인 스레드는 계속 돈다."""
+        if changed is None:
+            return
+        with self._lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener(*changed)
+            except Exception:
+                logger.exception("연결 상태 알림을 처리하지 못했습니다")
