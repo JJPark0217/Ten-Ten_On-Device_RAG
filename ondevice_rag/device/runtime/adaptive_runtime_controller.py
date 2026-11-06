@@ -1,0 +1,82 @@
+"""
+AdaptiveRuntimeController(ARC): 질문마다 운용 모드를 정하고(D-01), 처리 모드 판정에 쓸
+자원 스냅샷을 준다(D-02). 설계서 6.1~6.3절.
+
+관련 클래스: ResourceMonitor(D-05), ConnectionMonitor(D-07), DeviceSettingsRepository(D-37),
+생성 종료 시각을 알려 주는 LlamaCppEngine(C-30)
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from ondevice_rag.ragcore.domain.enums import OperatingMode
+from ondevice_rag.ragcore.domain.objects import ResourceSnapshot
+
+if TYPE_CHECKING:
+    from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor  # D-07
+    from ondevice_rag.device.runtime.resource_monitor import ResourceMonitor
+    from ondevice_rag.device.storage.device_settings_repository import (  # D-37
+        DeviceSettingsRepository,
+    )
+
+logger = logging.getLogger(__name__)
+
+
+class AdaptiveRuntimeController:
+    """질문마다 운용 모드를 정하고, 처리 모드 판정에 쓸 자원 스냅샷을 준다."""
+
+    def __init__(
+        self,
+        settings: DeviceSettingsRepository,
+        connection_monitor: ConnectionMonitor,
+        resource_monitor: ResourceMonitor,
+        wait_limit_s: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._settings = settings
+        self._connection_monitor = connection_monitor
+        self._resource_monitor = resource_monitor
+        self._wait_limit_s = wait_limit_s
+        self._clock = clock  # ResourceMonitor와 같은 시계(time.monotonic)여야 한다
+        self._last_generation_end: float | None = None  # 생성 이력이 없으면 None
+
+    def decide_operating_mode(self) -> OperatingMode:
+        """오프라인 고정이면 OFFLINE_LOCKED, 연결됨·ACTIVE면 INTERNAL, 그 밖에 OFFLINE(D-01)."""
+        raise NotImplementedError
+
+    def current_resource(self) -> ResourceSnapshot:
+        """처리 모드 판정에 쓸 자원 스냅샷(D-02).
+
+        측정 구간 전체가 직전 sLLM 생성이 끝난 뒤인 스냅샷을 돌려준다.
+        생성 중 CPU 값은 거의 항상 CRITICAL이라(설계서 10.7절), 그 값을 쓰면
+        단말기 자신의 부하 때문에 다음 질문이 ECO로 내려가기 때문이다.
+
+        수집 주기가 1초라 생성 종료 후 두 번째 스냅샷이 2초 안에 나온다.
+        그 안에 나오지 않으면(수집 지연) 경고 로그를 남기고 최신 스냅샷을 쓴다.
+        """
+        generation_end = self._last_generation_end
+        if generation_end is None:
+            return self._resource_monitor.latest()
+
+        snapshot = self._resource_monitor.wait_snapshot_after(generation_end, self._wait_limit_s)
+        if snapshot is not None:
+            return snapshot
+
+        logger.warning(
+            "생성 종료 뒤에 측정한 자원 스냅샷이 %.1f초 안에 나오지 않아 최신 값을 씁니다",
+            self._wait_limit_s,
+        )
+        return self._resource_monitor.latest()
+
+    def mark_generation_finished(self, at: float | None = None) -> None:
+        """sLLM 생성이 끝난 시각을 기록한다. at을 주지 않으면 지금 시각.
+
+        단말기 조립(D-40)에서 LlamaCppEngine(C-30)의 생성 종료 콜백으로 연결한다.
+        취소·오류로 끝난 생성도 CPU를 썼으므로 기록한다(엔진의 finally에서 호출).
+        재확인의 재생성도 같은 엔진을 쓰므로 함께 잡힌다.
+        """
+        self._last_generation_end = self._clock() if at is None else at
