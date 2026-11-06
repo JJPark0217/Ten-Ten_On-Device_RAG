@@ -67,6 +67,7 @@ class ResourceMonitor:
         self._changed = threading.Condition()  # 새 스냅샷을 기다리는 쪽(start, D-02)만 쓴다
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._cpu_primed = False  # 수집 스레드에서 CPU 사용률 기준점을 잡았는지
         self._last_cpu_read_at = 0.0  # 다음 스냅샷의 측정 구간 시작 시각
 
     def start(self) -> None:
@@ -77,9 +78,7 @@ class ResourceMonitor:
         """
         if self._thread is not None:
             return
-        # psutil의 cpu_percent(interval=None)는 직전 호출과 비교한 값이라 첫 호출 값은 버리고 기준점만 잡는다
-        self._sensor.read_cpu_percent()
-        self._last_cpu_read_at = time.monotonic()
+        self._cpu_primed = False
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="resource-monitor", daemon=True)
         self._thread.start()
@@ -136,13 +135,31 @@ class ResourceMonitor:
 
     def _run(self) -> None:
         """수집 루프. 처리 시간 때문에 주기가 밀리지 않도록 정해진 시각마다 수집한다."""
-        next_tick = self._last_cpu_read_at + self._interval_s
+        self._prime_cpu()
+        next_tick = time.monotonic() + self._interval_s
         while not self._stop.wait(max(0.0, next_tick - time.monotonic())):
-            self._collect_once()
+            if self._cpu_primed:
+                self._collect_once()
+            else:
+                self._prime_cpu()
             next_tick += self._interval_s
             now = time.monotonic()
             if next_tick <= now:  # 수집이 한 주기 넘게 밀렸으면 지금부터 다시 센다
                 next_tick = now + self._interval_s
+
+    def _prime_cpu(self) -> None:
+        """CPU 사용률 기준점만 잡고 값은 버린다. 실패하면 다음 주기에 다시 잡는다.
+
+        psutil의 cpu_percent(interval=None)는 직전 호출과 비교한 값이고, psutil 7은 직전 호출을
+        스레드마다 따로 기억한다. 그래서 기준점은 반드시 이 수집 스레드 안에서 잡아야 한다.
+        """
+        try:
+            self._sensor.read_cpu_percent()
+        except Exception:
+            logger.exception("CPU 사용률 기준점을 잡지 못해 다음 주기에 다시 시도합니다")
+            return
+        self._last_cpu_read_at = time.monotonic()
+        self._cpu_primed = True
 
     def _collect_once(self) -> None:
         """센서를 한 번 읽어 스냅샷을 만든다. 실패해도 스레드는 멈추지 않고 이번 수집만 건너뛴다."""

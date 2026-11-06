@@ -219,3 +219,24 @@ def test_second_start_is_ignored(start_monitor):
     thread = monitor._thread
     monitor.start()
     assert monitor._thread is thread
+
+
+class _ThreadRecordingSensor(_FakeSensor):
+    """read_cpu_percent()를 부른 스레드를 기록한다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cpu_threads: list[int] = []
+
+    def read_cpu_percent(self) -> float:
+        self.cpu_threads.append(threading.get_ident())
+        return super().read_cpu_percent()
+
+
+def test_cpu_baseline_is_taken_in_collection_thread(start_monitor):
+    # psutil 7은 cpu_percent(interval=None)의 직전 호출을 스레드마다 기억한다.
+    # 기준점을 다른 스레드에서 잡으면 첫 스냅샷의 CPU 값이 의미 없는 0.0이 된다.
+    sensor = _ThreadRecordingSensor()
+    monitor = start_monitor(sensor)
+    assert _wait_until(lambda: len(sensor.cpu_threads) >= 3)
+    assert set(sensor.cpu_threads) == {monitor._thread.ident}
