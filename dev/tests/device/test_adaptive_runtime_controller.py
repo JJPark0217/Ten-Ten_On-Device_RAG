@@ -1,14 +1,17 @@
-"""AdaptiveRuntimeController 시험. 지금은 current_resource()(D-02)만 다룬다."""
+"""AdaptiveRuntimeController 시험(D-01 운용 모드 결정, D-02 판정용 자원 스냅샷)."""
 
 from __future__ import annotations
 
 import logging
 import threading
 from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
 
 from ondevice_rag.device.runtime.adaptive_runtime_controller import AdaptiveRuntimeController
 from ondevice_rag.device.runtime.resource_monitor import ResourceMonitor
-from ondevice_rag.ragcore.domain.enums import ResourceLevel
+from ondevice_rag.ragcore.domain.enums import DeviceStatus, OperatingMode, ResourceLevel
 from ondevice_rag.ragcore.domain.objects import ResourceSnapshot
 
 
@@ -100,3 +103,53 @@ def test_uses_second_snapshot_after_generation_end():
         assert arc.current_resource() is clean
     finally:
         timer.join()
+
+
+# ---------------------------------------------------------------- D-01 운용 모드 결정
+
+class _FakeConnectionMonitor:
+    """current()만 흉내 내는 가짜 연결 모니터. 불린 횟수를 센다."""
+
+    def __init__(self, reachable: bool, device_status) -> None:
+        self._link = SimpleNamespace(reachable=reachable, device_status=device_status)
+        self.calls = 0
+
+    def current(self):
+        self.calls += 1
+        return self._link
+
+
+def _mode_arc(offline_locked: bool, link: _FakeConnectionMonitor) -> AdaptiveRuntimeController:
+    return AdaptiveRuntimeController(
+        settings=SimpleNamespace(offline_locked=offline_locked),
+        connection_monitor=link,
+        resource_monitor=None,  # D-01은 자원 모니터를 쓰지 않는다
+    )
+
+
+def test_offline_lock_wins_without_checking_connection():
+    link = _FakeConnectionMonitor(reachable=True, device_status=DeviceStatus.ACTIVE)
+    assert _mode_arc(True, link).decide_operating_mode() is OperatingMode.OFFLINE_LOCKED
+    assert link.calls == 0
+
+
+def test_connected_active_device_goes_internal():
+    link = _FakeConnectionMonitor(reachable=True, device_status=DeviceStatus.ACTIVE)
+    assert _mode_arc(False, link).decide_operating_mode() is OperatingMode.INTERNAL
+
+
+def test_disconnected_device_goes_offline():
+    link = _FakeConnectionMonitor(reachable=False, device_status=DeviceStatus.ACTIVE)
+    assert _mode_arc(False, link).decide_operating_mode() is OperatingMode.OFFLINE
+
+
+@pytest.mark.parametrize("status", [DeviceStatus.PENDING, DeviceStatus.SUSPENDED])
+def test_connected_but_not_active_goes_offline(status):
+    link = _FakeConnectionMonitor(reachable=True, device_status=status)
+    assert _mode_arc(False, link).decide_operating_mode() is OperatingMode.OFFLINE
+
+
+def test_status_read_back_as_plain_string_still_counts():
+    # device_settings는 문자열로 저장하므로, 읽어 온 값이 열거형이 아니어도 같게 본다
+    link = _FakeConnectionMonitor(reachable=True, device_status="ACTIVE")
+    assert _mode_arc(False, link).decide_operating_mode() is OperatingMode.INTERNAL

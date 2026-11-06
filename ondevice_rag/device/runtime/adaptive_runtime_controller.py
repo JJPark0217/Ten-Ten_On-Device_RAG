@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from ondevice_rag.ragcore.domain.enums import OperatingMode
+from ondevice_rag.ragcore.domain.enums import DeviceStatus, OperatingMode
 from ondevice_rag.ragcore.domain.objects import ResourceSnapshot
 
 if TYPE_CHECKING:
@@ -27,7 +27,12 @@ logger = logging.getLogger(__name__)
 
 
 class AdaptiveRuntimeController:
-    """질문마다 운용 모드를 정하고, 처리 모드 판정에 쓸 자원 스냅샷을 준다."""
+    """질문마다 운용 모드를 정하고, 처리 모드 판정에 쓸 자원 스냅샷을 준다.
+
+    운용 모드 결정(D-01)에 쓰는 것은 설계서 6.3절 코드와 같다.
+    - settings.offline_locked: 오프라인 모드 고정 여부(bool, device_settings.offline_locked)
+    - connection_monitor.current(): LinkStatus. reachable(bool)과 device_status(DeviceStatus)를 쓴다
+    """
 
     def __init__(
         self,
@@ -45,8 +50,18 @@ class AdaptiveRuntimeController:
         self._last_generation_end: float | None = None  # 생성 이력이 없으면 None
 
     def decide_operating_mode(self) -> OperatingMode:
-        """오프라인 고정이면 OFFLINE_LOCKED, 연결됨·ACTIVE면 INTERNAL, 그 밖에 OFFLINE(D-01)."""
-        raise NotImplementedError
+        """질문마다 운용 모드를 정한다(D-01).
+
+        오프라인 모드 고정이면 서버 연결과 무관하게 OFFLINE_LOCKED, 서버에 연결돼 있고
+        단말기가 ACTIVE면 INTERNAL, 그 밖(연결 끊김·승인 대기·사용 중지)에는 OFFLINE.
+        승인 대기·사용 중지 단말기의 질문 거부는 DeviceQueryCoordinator(D-17)가 따로 한다.
+        """
+        if self._settings.offline_locked:
+            return OperatingMode.OFFLINE_LOCKED
+        link = self._connection_monitor.current()
+        if link.reachable and link.device_status == DeviceStatus.ACTIVE:
+            return OperatingMode.INTERNAL
+        return OperatingMode.OFFLINE
 
     def current_resource(self) -> ResourceSnapshot:
         """처리 모드 판정에 쓸 자원 스냅샷(D-02).
