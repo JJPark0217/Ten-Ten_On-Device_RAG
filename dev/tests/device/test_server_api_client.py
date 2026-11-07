@@ -1,6 +1,8 @@
 """ServerApiClient 공통 요청 처리(D-10) 테스트. httpx.MockTransport로 서버 없이 확인한다."""
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -16,7 +18,12 @@ from ondevice_rag.device.remote.server_api_client import (
     TIMEOUT_HEARTBEAT,
     ServerApiClient,
 )
-from ondevice_rag.ragcore.domain.api_schemas import HeartbeatReply, RegisterRequest
+from ondevice_rag.ragcore.domain.api_schemas import (
+    HeartbeatReply,
+    RegisterRequest,
+    SyncCompleteRequest,
+    SyncPlanRequest,
+)
 from ondevice_rag.ragcore.domain.enums import ErrorCode
 
 HEARTBEAT_JSON = {
@@ -179,110 +186,136 @@ def test_with_문을_나가면_연결을_닫는다():
 
 
 # ---------------------------------------------------------------- D-11~D-14 개별 API
+#
+# 개별 메서드는 경로를 채워 _call을 한 번 부르는 얇은 메서드라서, 메서드마다 테스트를 따로 쓰지 않고
+# 표 하나로 확인한다: HTTP 메서드, 경로, 쿼리, 본문, 제한 시간, 토큰 헤더, 응답 파싱.
+# 가짜 서버(MockTransport)로 확인하는 것이라 서버와의 일치는 보장하지 못한다. 서버 라우터가 생기면
+# TestClient로 실제 라우터와 붙여 보는 테스트로 바꾼다.
+
+CHUNK_PAGE = {"doc_id": 12, "offset": 0, "total": 0, "items": []}
+SYNC_PLAN_JSON = {"target_db_version": 8, "full_resync": False, "applied_level": 2}
+SYNC_PLAN_REQ = SyncPlanRequest(
+    db_version=7, doc_ids=[1, 2], applied_level=2, rules_version=None, embedding_model_id="m",
+)
+SYNC_COMPLETE_REQ = SyncCompleteRequest(db_version=8, applied_level=2, doc_count=10)
+
+# id, 호출, 응답, (HTTP 메서드, 경로), 쿼리, 본문, 제한 시간, 토큰 헤더 여부, 응답 확인
+API_CASES = [
+    pytest.param(
+        lambda c: c.register_device("d1", "단말1", "secret"),
+        httpx.Response(200, json={"status": "PENDING"}),
+        ("POST", "/api/v1/devices/register"), {},
+        {"device_id": "d1", "device_name": "단말1", "reg_secret": "secret"},
+        TIMEOUT_DEFAULT, False, lambda r: r.status.value == "PENDING",
+        id="register_device",
+    ),
+    pytest.param(
+        lambda c: c.pickup_credential("d1", "secret"),
+        httpx.Response(200, json={"status": "ACTIVE", "device_token": "T"}),
+        ("POST", "/api/v1/devices/d1/credential"), {},
+        {"reg_secret": "secret"},
+        TIMEOUT_DEFAULT, False, lambda r: r.device_token == "T",
+        id="pickup_credential",
+    ),
+    pytest.param(
+        lambda c: c.heartbeat(db_version=5, applied_level=2),
+        httpx.Response(200, json=HEARTBEAT_JSON),
+        ("GET", "/api/v1/devices/me/heartbeat"), {"db_version": "5", "applied_level": "2"},
+        None,
+        TIMEOUT_HEARTBEAT, True, lambda r: r.server_db_version == 7,
+        id="heartbeat",
+    ),
+    pytest.param(
+        lambda c: c.submit_query("질문", "cq-1"),
+        httpx.Response(202, json={"job_id": "j1"}),
+        ("POST", "/api/v1/queries"), {},
+        {"question": "질문", "client_query_id": "cq-1"},
+        TIMEOUT_DEFAULT, True, lambda r: r.job_id == "j1",
+        id="submit_query",
+    ),
+    pytest.param(
+        lambda c: c.poll_query("j1"),
+        httpx.Response(200, json={"status": "RUNNING", "stage": "RETRIEVE"}),
+        ("GET", "/api/v1/queries/j1"), {},
+        None,
+        TIMEOUT_DEFAULT, True, lambda r: r.status.value == "RUNNING",
+        id="poll_query",
+    ),
+    pytest.param(
+        lambda c: c.cancel_query("j1"),
+        httpx.Response(204),
+        ("DELETE", "/api/v1/queries/j1"), {},
+        None,
+        TIMEOUT_DEFAULT, True, lambda r: r is None,
+        id="cancel_query",
+    ),
+    pytest.param(
+        lambda c: c.request_sync_plan(SYNC_PLAN_REQ),
+        httpx.Response(200, json=SYNC_PLAN_JSON),
+        ("POST", "/api/v1/sync/plan"), {},
+        {"db_version": 7, "doc_ids": [1, 2], "applied_level": 2, "rules_version": None,
+         "embedding_model_id": "m", "catalog_damaged": False},
+        TIMEOUT_DEFAULT, True, lambda r: r.target_db_version == 8,
+        id="request_sync_plan",
+    ),
+    pytest.param(
+        lambda c: c.download_chunk_page(12, offset=400, limit=200),   # offset과 limit을 다른 값으로 둔다
+        httpx.Response(200, json=CHUNK_PAGE),
+        ("GET", "/api/v1/sync/documents/12/chunks"), {"offset": "400", "limit": "200"},
+        None,
+        TIMEOUT_CHUNK, True, lambda r: r.doc_id == 12,
+        id="download_chunk_page",
+    ),
+    pytest.param(
+        lambda c: c.download_rule_bundle(3),
+        httpx.Response(200, json={"version": 3, "dictionaries": {}}),
+        ("GET", "/api/v1/sync/rules/3"), {},
+        None,
+        TIMEOUT_DEFAULT, True, lambda r: r.version == 3,
+        id="download_rule_bundle",
+    ),
+    pytest.param(
+        lambda c: c.report_sync_complete(SYNC_COMPLETE_REQ),
+        httpx.Response(204),
+        ("POST", "/api/v1/sync/complete"), {},
+        {"db_version": 8, "applied_level": 2, "doc_count": 10, "wiped": False},
+        TIMEOUT_DEFAULT, True, lambda r: r is None,
+        id="report_sync_complete",
+    ),
+]
 
 
-def recorder(response: httpx.Response):
-    """요청을 기록하고 정해진 응답을 돌려주는 핸들러. seen에 마지막 요청이 담긴다."""
+@pytest.mark.parametrize(
+    "call, response, route, query, body, timeout, with_token, check", API_CASES,
+)
+def test_서버_API_메서드가_보내는_요청과_응답_처리(call, response, route, query, body, timeout, with_token, check):
     seen: dict = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
         seen["req"] = req
         return response
 
-    return handler, seen
+    # 토큰이 필요 없는 메서드는 토큰이 없는 클라이언트로도 호출돼야 한다
+    reply = call(make_client(handler, token="tok" if with_token else None))
 
-
-def test_register_device는_토큰_없이_POST():
-    handler, seen = recorder(httpx.Response(200, json={"status": "PENDING"}))
-    client = make_client(handler, token=None)   # 토큰이 없어도 호출할 수 있어야 한다
-    reply = client.register_device("d1", "단말1", "secret")
     req = seen["req"]
-    assert (req.method, req.url.path) == ("POST", "/api/v1/devices/register")
-    assert "Authorization" not in req.headers
-    assert reply.status.value == "PENDING"
-
-
-def test_pickup_credential은_경로에_device_id를_채우고_토큰_없이_POST():
-    handler, seen = recorder(httpx.Response(200, json={"status": "ACTIVE", "device_token": "T"}))
-    reply = make_client(handler, token=None).pickup_credential("d1", "secret")
-    req = seen["req"]
-    assert (req.method, req.url.path) == ("POST", "/api/v1/devices/d1/credential")
-    assert reply.device_token == "T"
-
-
-def test_heartbeat는_GET이고_제한_시간_2초():
-    handler, seen = recorder(httpx.Response(200, json=HEARTBEAT_JSON))
-    reply = make_client(handler).heartbeat(db_version=5, applied_level=2)
-    req = seen["req"]
-    assert (req.method, req.url.path) == ("GET", "/api/v1/devices/me/heartbeat")
-    assert dict(req.url.params) == {"db_version": "5", "applied_level": "2"}
-    assert req.extensions["timeout"]["read"] == TIMEOUT_HEARTBEAT
-    assert reply.server_db_version == 7
+    assert (req.method, req.url.path) == route
+    assert dict(req.url.params) == query
+    assert req.extensions["timeout"]["read"] == timeout
+    assert req.headers.get("Authorization") == ("Bearer tok" if with_token else None)
+    if body is None:
+        assert req.content == b""
+    else:
+        assert json.loads(req.content) == body
+    assert check(reply)
 
 
 def test_heartbeat는_applied_level이_None이면_쿼리에서_뺀다():
-    handler, seen = recorder(httpx.Response(200, json=HEARTBEAT_JSON))
+    seen: dict = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["req"] = req
+        return httpx.Response(200, json=HEARTBEAT_JSON)
+
     make_client(handler).heartbeat(db_version=5)
     assert dict(seen["req"].url.params) == {"db_version": "5"}
-
-
-def test_submit_query는_POST_본문을_보낸다():
-    handler, seen = recorder(httpx.Response(202, json={"job_id": "j1"}))
-    reply = make_client(handler).submit_query("질문", "cq-1")
-    req = seen["req"]
-    assert (req.method, req.url.path) == ("POST", "/api/v1/queries")
-    assert b"cq-1" in req.content
-    assert reply.job_id == "j1"
-
-
-def test_poll_query는_GET_경로에_job_id를_채운다():
-    handler, seen = recorder(httpx.Response(200, json={"status": "RUNNING", "stage": "RETRIEVE"}))
-    reply = make_client(handler).poll_query("j1")
-    assert (seen["req"].method, seen["req"].url.path) == ("GET", "/api/v1/queries/j1")
-    assert reply.status.value == "RUNNING"
-
-
-def test_cancel_query는_DELETE_204면_None():
-    handler, seen = recorder(httpx.Response(204))
-    assert make_client(handler).cancel_query("j1") is None
-    assert (seen["req"].method, seen["req"].url.path) == ("DELETE", "/api/v1/queries/j1")
-
-
-def test_request_sync_plan은_POST():
-    from ondevice_rag.ragcore.domain.api_schemas import SyncPlanRequest
-
-    plan = {"target_db_version": 8, "full_resync": False, "applied_level": 2}
-    handler, seen = recorder(httpx.Response(200, json=plan))
-    request = SyncPlanRequest(
-        db_version=7, doc_ids=[1, 2], applied_level=2, rules_version=None, embedding_model_id="m",
-    )
-    reply = make_client(handler).request_sync_plan(request)
-    assert (seen["req"].method, seen["req"].url.path) == ("POST", "/api/v1/sync/plan")
-    assert reply.target_db_version == 8
-
-
-def test_download_chunk_page는_제한_시간_30초와_offset_limit():
-    page = {"doc_id": 12, "offset": 0, "total": 0, "items": []}
-    handler, seen = recorder(httpx.Response(200, json=page))
-    reply = make_client(handler).download_chunk_page(12, offset=200, limit=200)
-    req = seen["req"]
-    assert req.url.path == "/api/v1/sync/documents/12/chunks"
-    assert dict(req.url.params) == {"offset": "200", "limit": "200"}
-    assert req.extensions["timeout"]["read"] == TIMEOUT_CHUNK
-    assert reply.doc_id == 12
-
-
-def test_download_rule_bundle은_GET_경로에_version을_채운다():
-    handler, seen = recorder(httpx.Response(200, json={"version": 3, "dictionaries": {}}))
-    reply = make_client(handler).download_rule_bundle(3)
-    assert seen["req"].url.path == "/api/v1/sync/rules/3"
-    assert reply.version == 3
-
-
-def test_report_sync_complete는_POST_204면_None():
-    from ondevice_rag.ragcore.domain.api_schemas import SyncCompleteRequest
-
-    handler, seen = recorder(httpx.Response(204))
-    request = SyncCompleteRequest(db_version=8, applied_level=2, doc_count=10)
-    assert make_client(handler).report_sync_complete(request) is None
-    assert (seen["req"].method, seen["req"].url.path) == ("POST", "/api/v1/sync/complete")
