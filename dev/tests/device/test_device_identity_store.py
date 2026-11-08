@@ -1,9 +1,8 @@
-"""DeviceIdentityStore(D-15, D-16) 테스트. httpx.MockTransport로 서버 없이 확인한다."""
+"""DeviceIdentityStore(D-15, D-16) 테스트. httpx.MockTransport로 서버 없이, 실제 schema.sql DB로 확인한다."""
 from __future__ import annotations
 
 import json
-import os
-import stat
+import sqlite3
 import uuid
 
 import httpx
@@ -12,6 +11,7 @@ import pytest
 from ondevice_rag.device.models import ServerApiError
 from ondevice_rag.device.remote.device_identity_store import DeviceIdentityStore
 from ondevice_rag.device.remote.server_api_client import ServerApiClient
+from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
 
 
 class FakeServer:
@@ -46,68 +46,104 @@ def server():
     return FakeServer()
 
 
-def make_store(tmp_path, server) -> DeviceIdentityStore:
+def make_store(connect, server) -> DeviceIdentityStore:
     store = None
     api = ServerApiClient(
         "https://server.test",
         token_provider=lambda: store.token,
         transport=httpx.MockTransport(server),
     )
-    store = DeviceIdentityStore(tmp_path / "identity.json", api, device_name="pc-1")
+    store = DeviceIdentityStore(connect, api, device_name="pc-1")
     return store
+
+
+def saved_settings(connect) -> dict[str, str]:
+    """device_settings에 실제로 저장된 내용."""
+    with connect() as conn:
+        return {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM device_settings")}
 
 
 # ---------------------------------------------------------------- D-15
 
-def test_처음_실행하면_UUID와_32바이트_비밀값을_만든다(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_처음_실행하면_UUID와_32바이트_비밀값을_device_settings에_저장한다(connect, server):
+    store = make_store(connect, server)
     store.ensure_identity()
-    data = json.loads((tmp_path / "identity.json").read_text(encoding="utf-8"))
-    assert str(uuid.UUID(data["device_id"])) == data["device_id"]
-    assert len(bytes.fromhex(data["reg_secret"])) == 32
-    assert store.device_id == data["device_id"]
+    saved = saved_settings(connect)
+    assert str(uuid.UUID(saved["device_id"])) == saved["device_id"]
+    assert len(bytes.fromhex(saved["reg_secret"])) == 32
+    assert saved["device_name"] == "pc-1"
+    assert saved["registered"] == "0"
+    assert "device_token" not in saved
+    assert store.device_id == saved["device_id"]
 
 
-def test_여러_번_불러도_같은_값이_유지된다(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_여러_번_불러도_같은_값이_유지된다(connect, server):
+    store = make_store(connect, server)
     store.ensure_identity()
-    first = (store.device_id, (tmp_path / "identity.json").read_text(encoding="utf-8"))
+    first = (store.device_id, saved_settings(connect))
     store.ensure_identity()
-    assert (store.device_id, (tmp_path / "identity.json").read_text(encoding="utf-8")) == first
+    assert (store.device_id, saved_settings(connect)) == first
 
 
-def test_다시_실행해도_파일의_값을_이어_쓴다(tmp_path, server):
-    first = make_store(tmp_path, server)
+def test_다시_실행해도_저장된_값을_이어_쓴다(connect, server):
+    first = make_store(connect, server)
     first.ensure_identity()
-    second = make_store(tmp_path, server)
+    second = make_store(connect, server)
     second.ensure_identity()
     assert second.device_id == first.device_id
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows는 600 권한 개념이 없다")
-def test_파일_권한은_소유자만_읽고_쓴다(tmp_path, server):
-    make_store(tmp_path, server).ensure_identity()
-    assert stat.S_IMODE((tmp_path / "identity.json").stat().st_mode) == 0o600
-
-
-def test_파일이_깨졌으면_덮어쓰지_않고_오류를_낸다(tmp_path, server):
-    path = tmp_path / "identity.json"
-    path.write_text("not json", encoding="utf-8")
+def test_저장된_신원이_불완전하면_덮어쓰지_않고_오류를_낸다(connect, server):
+    with connect() as conn:
+        conn.execute("INSERT INTO device_settings VALUES ('device_id', 'only-id')")
+    before = saved_settings(connect)
     with pytest.raises(ValueError):
-        make_store(tmp_path, server).ensure_identity()
-    assert path.read_text(encoding="utf-8") == "not json"
+        make_store(connect, server).ensure_identity()
+    assert saved_settings(connect) == before
+
+
+def test_세_값은_한_트랜잭션으로_저장돼_일부만_남지_않는다(db_path, server):
+    """저장 도중 실패하면 device_id만 남는 일이 없어야 한다."""
+    from contextlib import contextmanager
+
+    class Boom(Exception):
+        pass
+
+    class FailingSettings(DeviceSettingsRepository):
+        def set_many(self, conn, values):
+            conn.execute("INSERT INTO device_settings VALUES ('device_id', 'x')")
+            raise Boom
+
+    @contextmanager
+    def connect():
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    api = ServerApiClient("https://server.test", transport=httpx.MockTransport(server))
+    store = DeviceIdentityStore(connect, api, settings=FailingSettings())
+    with pytest.raises(Boom):
+        store.ensure_identity()
+    assert saved_settings(connect) == {}
 
 
 # ---------------------------------------------------------------- D-16
 
-def test_승인_전에는_False이고_토큰이_없다(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_승인_전에는_False이고_토큰이_없다(connect, server):
+    store = make_store(connect, server)
     assert store.try_pickup_credential() is False
     assert store.token is None
 
 
-def test_등록_요청에_device_id_이름_비밀값을_보낸다(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_등록_요청에_device_id_이름_비밀값을_보낸다(connect, server):
+    store = make_store(connect, server)
     store.try_pickup_credential()
     path, body = server.calls[0]
     assert path.endswith("/register")
@@ -116,23 +152,30 @@ def test_등록_요청에_device_id_이름_비밀값을_보낸다(tmp_path, serv
     assert len(bytes.fromhex(body["reg_secret"])) == 32
 
 
-def test_등록은_한_번만_보내고_수령_요청은_계속_보낸다(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_등록은_한_번만_보내고_수령_요청은_계속_보낸다(connect, server):
+    store = make_store(connect, server)
     store.try_pickup_credential()
     store.try_pickup_credential()
     assert server.paths() == ["register", "credential", "credential"]
 
 
-def test_승인_뒤에는_토큰을_받아_보관하고_True(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_등록을_마치면_registered가_1로_저장된다(connect, server):
+    store = make_store(connect, server)
+    store.try_pickup_credential()
+    assert saved_settings(connect)["registered"] == "1"
+
+
+def test_승인_뒤에는_토큰을_받아_보관하고_True(connect, server):
+    store = make_store(connect, server)
     store.try_pickup_credential()
     server.approved = True
     assert store.try_pickup_credential() is True
     assert store.token == "tok-1"
+    assert saved_settings(connect)["device_token"] == "tok-1"
 
 
-def test_토큰이_있으면_서버에_묻지_않고_True(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_토큰이_있으면_서버에_묻지_않고_True(connect, server):
+    store = make_store(connect, server)
     server.approved = True
     store.try_pickup_credential()
     count = len(server.calls)
@@ -140,28 +183,38 @@ def test_토큰이_있으면_서버에_묻지_않고_True(tmp_path, server):
     assert len(server.calls) == count
 
 
-def test_다시_실행해도_토큰과_등록_표시가_남아_있다(tmp_path, server):
-    first = make_store(tmp_path, server)
+def test_다시_실행해도_토큰과_등록_표시가_남아_있다(connect, server):
+    first = make_store(connect, server)
     server.approved = True
     first.try_pickup_credential()
     server.calls.clear()
 
-    second = make_store(tmp_path, server)
+    second = make_store(connect, server)
     assert second.try_pickup_credential() is True
     assert second.token == "tok-1"
     assert server.calls == []  # 서버에 아무것도 보내지 않았다
 
 
-def test_토큰을_잃은_채_이미_수령된_경우는_False(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_등록만_마치고_재시작하면_등록_요청을_다시_보내지_않는다(connect, server):
+    first = make_store(connect, server)
+    first.try_pickup_credential()      # 승인 전: register + credential
+    server.calls.clear()
+
+    second = make_store(connect, server)
+    assert second.try_pickup_credential() is False
+    assert server.paths() == ["credential"]
+
+
+def test_토큰을_잃은_채_이미_수령된_경우는_False(connect, server):
+    store = make_store(connect, server)
     server.approved = True
     server.picked_up = True
     assert store.try_pickup_credential() is False
     assert store.token is None
 
 
-def test_서버에_연결하지_못하면_예외_없이_False이고_나중에_이어간다(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_서버에_연결하지_못하면_예외_없이_False이고_나중에_이어간다(connect, server):
+    store = make_store(connect, server)
     server.down = True
     assert store.try_pickup_credential() is False
     assert server.calls == []
@@ -172,17 +225,17 @@ def test_서버에_연결하지_못하면_예외_없이_False이고_나중에_�
     assert server.paths() == ["register", "credential"]  # 실패했던 등록을 이번에 보냄
 
 
-def test_서버가_오류_응답을_보내면_그대로_올린다(tmp_path):
+def test_서버가_오류_응답을_보내면_그대로_올린다(connect):
     def reject(request):
         return httpx.Response(422, json={"code": "INVALID_INPUT", "message": "bad"})
 
-    store = make_store(tmp_path, reject)
+    store = make_store(connect, reject)
     with pytest.raises(ServerApiError):
         store.try_pickup_credential()
 
 
-def test_토큰을_ServerApiClient가_요청마다_읽어_간다(tmp_path, server):
-    store = make_store(tmp_path, server)
+def test_토큰을_ServerApiClient가_요청마다_읽어_간다(connect, server):
+    store = make_store(connect, server)
     with pytest.raises(ServerApiError):  # 토큰 받기 전
         store._api._auth_headers()
     server.approved = True
