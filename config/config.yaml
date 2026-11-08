@@ -7,7 +7,8 @@ ingest:
 
 # 아래 models·device·server는 config.local.yaml에도 같은 이름의 섹션이 있다(*_path, server_url, 포트).
 # 두 파일은 섹션 안쪽까지 합쳐 읽는다(T-08). 같은 키가 양쪽에 있으면 config.local.yaml 값이 이긴다.
-# 주의: config.local.yaml에서 섹션이나 값을 비워 두면(null) 이 파일의 기본값까지 지워질 수 있다. 쓰지 않는 키는 local에서 아예 지운다.
+# 주의: config.local.yaml에서 값이나 섹션을 비워 두면(null) 이 파일의 기본값까지 지워질 수 있다. 키를 지워 섹션 머리(예: server:)만 남은 경우도 같다.
+#       쓰지 않는 키는 local에서 지우고, 그 섹션에 남는 키가 없으면 섹션 머리까지 함께 지운다.
 
 models:                           # T-09 모델 식별자(7.5절). 파일 위치는 config.local.yaml의 models.*_path가 맡는다
   device_llm: qwen2.5-1.5b-instruct-q4_k_m  # 단말기 sLLM. 설계서 표기 Qwen2.5-1.5B-Instruct(Q4_K_M), 4bit GGUF. LlamaCppEngine이 로그·GeneratedAnswer.model_id에 쓴다(C-30). 단말기 조립(D-40)은 파일 이름이 아니라 이 값을 model_id로 넘긴다
