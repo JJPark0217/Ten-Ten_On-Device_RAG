@@ -49,5 +49,6 @@ CREATE TABLE IF NOT EXISTS device_settings (key TEXT PRIMARY KEY, value TEXT NOT
 *
 *   device_id, reg_secret, device_token, device_status, device_name, applied_level, db_version,
 *   synced_at, offline_locked, stale_warning_days, active_collection,
-*   rules_version, embedding_model_id, verification_cursor
+*   rules_version, embedding_model_id, verification_cursor,
+*   registered (등록 요청을 서버에 이미 보냈는지. DeviceIdentityStore가 쓴다. '1'/'0')
 */
