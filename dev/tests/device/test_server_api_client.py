@@ -1,6 +1,8 @@
 """ServerApiClient 공통 요청 처리(D-10) 테스트. httpx.MockTransport로 서버 없이 확인한다."""
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -16,7 +18,12 @@ from ondevice_rag.device.remote.server_api_client import (
     TIMEOUT_HEARTBEAT,
     ServerApiClient,
 )
-from ondevice_rag.ragcore.domain.api_schemas import HeartbeatReply, RegisterRequest
+from ondevice_rag.ragcore.domain.api_schemas import (
+    HeartbeatReply,
+    RegisterRequest,
+    SyncCompleteRequest,
+    SyncPlanRequest,
+)
 from ondevice_rag.ragcore.domain.enums import ErrorCode
 
 HEARTBEAT_JSON = {
@@ -176,3 +183,139 @@ def test_with_문을_나가면_연결을_닫는다():
     with make_client(lambda req: httpx.Response(200, json=HEARTBEAT_JSON)) as client:
         get_heartbeat(client)
     assert client._http.is_closed
+
+
+# ---------------------------------------------------------------- D-11~D-14 개별 API
+#
+# 개별 메서드는 경로를 채워 _call을 한 번 부르는 얇은 메서드라서, 메서드마다 테스트를 따로 쓰지 않고
+# 표 하나로 확인한다: HTTP 메서드, 경로, 쿼리, 본문, 제한 시간, 토큰 헤더, 응답 파싱.
+# 가짜 서버(MockTransport)로 확인하는 것이라 서버와의 일치는 보장하지 못한다. 서버 라우터가 생기면
+# TestClient로 실제 라우터와 붙여 보는 테스트로 바꾼다.
+
+CHUNK_PAGE = {"doc_id": 12, "offset": 0, "total": 0, "items": []}
+SYNC_PLAN_JSON = {"target_db_version": 8, "full_resync": False, "applied_level": 2}
+SYNC_PLAN_REQ = SyncPlanRequest(
+    db_version=7, doc_ids=[1, 2], applied_level=2, rules_version=None, embedding_model_id="m",
+)
+SYNC_COMPLETE_REQ = SyncCompleteRequest(db_version=8, applied_level=2, doc_count=10)
+
+# id, 호출, 응답, (HTTP 메서드, 경로), 쿼리, 본문, 제한 시간, 토큰 헤더 여부, 응답 확인
+API_CASES = [
+    pytest.param(
+        lambda c: c.register_device("d1", "단말1", "secret"),
+        httpx.Response(200, json={"status": "PENDING"}),
+        ("POST", "/api/v1/devices/register"), {},
+        {"device_id": "d1", "device_name": "단말1", "reg_secret": "secret"},
+        TIMEOUT_DEFAULT, False, lambda r: r.status.value == "PENDING",
+        id="register_device",
+    ),
+    pytest.param(
+        lambda c: c.pickup_credential("d1", "secret"),
+        httpx.Response(200, json={"status": "ACTIVE", "device_token": "T"}),
+        ("POST", "/api/v1/devices/d1/credential"), {},
+        {"reg_secret": "secret"},
+        TIMEOUT_DEFAULT, False, lambda r: r.device_token == "T",
+        id="pickup_credential",
+    ),
+    pytest.param(
+        lambda c: c.heartbeat(db_version=5, applied_level=2),
+        httpx.Response(200, json=HEARTBEAT_JSON),
+        ("GET", "/api/v1/devices/me/heartbeat"), {"db_version": "5", "applied_level": "2"},
+        None,
+        TIMEOUT_HEARTBEAT, True, lambda r: r.server_db_version == 7,
+        id="heartbeat",
+    ),
+    pytest.param(
+        lambda c: c.submit_query("질문", "cq-1"),
+        httpx.Response(202, json={"job_id": "j1"}),
+        ("POST", "/api/v1/queries"), {},
+        {"question": "질문", "client_query_id": "cq-1"},
+        TIMEOUT_DEFAULT, True, lambda r: r.job_id == "j1",
+        id="submit_query",
+    ),
+    pytest.param(
+        lambda c: c.poll_query("j1"),
+        httpx.Response(200, json={"status": "RUNNING", "stage": "RETRIEVE"}),
+        ("GET", "/api/v1/queries/j1"), {},
+        None,
+        TIMEOUT_DEFAULT, True, lambda r: r.status.value == "RUNNING",
+        id="poll_query",
+    ),
+    pytest.param(
+        lambda c: c.cancel_query("j1"),
+        httpx.Response(204),
+        ("DELETE", "/api/v1/queries/j1"), {},
+        None,
+        TIMEOUT_DEFAULT, True, lambda r: r is None,
+        id="cancel_query",
+    ),
+    pytest.param(
+        lambda c: c.request_sync_plan(SYNC_PLAN_REQ),
+        httpx.Response(200, json=SYNC_PLAN_JSON),
+        ("POST", "/api/v1/sync/plan"), {},
+        {"db_version": 7, "doc_ids": [1, 2], "applied_level": 2, "rules_version": None,
+         "embedding_model_id": "m", "catalog_damaged": False},
+        TIMEOUT_DEFAULT, True, lambda r: r.target_db_version == 8,
+        id="request_sync_plan",
+    ),
+    pytest.param(
+        lambda c: c.download_chunk_page(12, offset=400, limit=200),   # offset과 limit을 다른 값으로 둔다
+        httpx.Response(200, json=CHUNK_PAGE),
+        ("GET", "/api/v1/sync/documents/12/chunks"), {"offset": "400", "limit": "200"},
+        None,
+        TIMEOUT_CHUNK, True, lambda r: r.doc_id == 12,
+        id="download_chunk_page",
+    ),
+    pytest.param(
+        lambda c: c.download_rule_bundle(3),
+        httpx.Response(200, json={"version": 3, "dictionaries": {}}),
+        ("GET", "/api/v1/sync/rules/3"), {},
+        None,
+        TIMEOUT_DEFAULT, True, lambda r: r.version == 3,
+        id="download_rule_bundle",
+    ),
+    pytest.param(
+        lambda c: c.report_sync_complete(SYNC_COMPLETE_REQ),
+        httpx.Response(204),
+        ("POST", "/api/v1/sync/complete"), {},
+        {"db_version": 8, "applied_level": 2, "doc_count": 10, "wiped": False},
+        TIMEOUT_DEFAULT, True, lambda r: r is None,
+        id="report_sync_complete",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "call, response, route, query, body, timeout, with_token, check", API_CASES,
+)
+def test_서버_API_메서드가_보내는_요청과_응답_처리(call, response, route, query, body, timeout, with_token, check):
+    seen: dict = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["req"] = req
+        return response
+
+    # 토큰이 필요 없는 메서드는 토큰이 없는 클라이언트로도 호출돼야 한다
+    reply = call(make_client(handler, token="tok" if with_token else None))
+
+    req = seen["req"]
+    assert (req.method, req.url.path) == route
+    assert dict(req.url.params) == query
+    assert req.extensions["timeout"]["read"] == timeout
+    assert req.headers.get("Authorization") == ("Bearer tok" if with_token else None)
+    if body is None:
+        assert req.content == b""
+    else:
+        assert json.loads(req.content) == body
+    assert check(reply)
+
+
+def test_heartbeat는_applied_level이_None이면_쿼리에서_뺀다():
+    seen: dict = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["req"] = req
+        return httpx.Response(200, json=HEARTBEAT_JSON)
+
+    make_client(handler).heartbeat(db_version=5)
+    assert dict(seen["req"].url.params) == {"db_version": "5"}
