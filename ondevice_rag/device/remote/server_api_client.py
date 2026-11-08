@@ -163,6 +163,8 @@ class ServerApiClient:
                 content=body.model_dump_json() if body is not None else None,
                 timeout=timeout,
             )
+        except httpx.ConnectTimeout as e:   # 서버와 연결 자체가 안 된 것이므로 TimeoutException보다 먼저 잡는다
+            raise ServerUnreachable(f"{method} {path}: 서버에 연결하지 못했습니다 (접속 시간 초과)") from e
         except httpx.TimeoutException as e:   # TransportError의 하위이므로 먼저 잡는다
             raise ServerTimeout(f"{method} {path}: {timeout}초 안에 응답이 없습니다") from e
         except httpx.TransportError as e:

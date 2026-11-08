@@ -108,9 +108,19 @@ def test_연결_실패는_ServerUnreachable():
         get_heartbeat(make_client(handler))
 
 
-def test_제한_시간_초과는_ServerTimeout():
+def test_접속_시간_초과는_ServerUnreachable():
     def handler(req):
-        raise httpx.ReadTimeout("slow")
+        raise httpx.ConnectTimeout("no route")
+
+    with pytest.raises(ServerUnreachable) as e:
+        get_heartbeat(make_client(handler))
+    assert isinstance(e.value.__cause__, httpx.ConnectTimeout)
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout])
+def test_제한_시간_초과는_ServerTimeout(exc):
+    def handler(req):
+        raise exc("slow")
 
     with pytest.raises(ServerTimeout):
         get_heartbeat(make_client(handler))
