@@ -4,3 +4,25 @@
 
 ingest:
   min_chars_per_page: 20          # 문서 등록(5.3절 4단계, S-10): 페이지당 평균 글자 수가 이 값 미만이면 NO_TEXT(스캔 이미지 PDF)로 실패 처리. 평균 = 전체 글자 수 ÷ 전체 페이지 수
+
+# 아래 models·device·server는 config.local.yaml에도 같은 이름의 섹션이 있다(*_path, server_url, 포트).
+# 두 파일은 섹션 안쪽까지 합쳐 읽는다(T-08). 같은 키가 양쪽에 있으면 config.local.yaml 값이 이긴다.
+# 주의: config.local.yaml에서 섹션이나 값을 비워 두면(null) 이 파일의 기본값까지 지워질 수 있다. 쓰지 않는 키는 local에서 아예 지운다.
+
+models:                           # T-09 모델 식별자(7.5절). 파일 위치는 config.local.yaml의 models.*_path가 맡는다
+  device_llm: qwen2.5-1.5b-instruct-q4_k_m  # 단말기 sLLM. 설계서 표기 Qwen2.5-1.5B-Instruct(Q4_K_M), 4bit GGUF. LlamaCppEngine이 로그·GeneratedAnswer.model_id에 쓴다(C-30). 단말기 조립(D-40)은 파일 이름이 아니라 이 값을 model_id로 넘긴다
+  embedding: multilingual-e5-small          # 임베딩 모델(서버·단말기가 같은 모델). SentenceTransformerEmbedder. 동기화 판정의 embedding_model_id로도 쓰인다(7.5절). 교체 절차(서버 재임베딩, EMBEDDING_CHANGED 기록)는 Q-08에서 정하므로 이 값만 바꾸지 않는다
+
+device:                           # T-15 (7.5절)
+  heartbeat_interval_s: 5         # 서버 연결 확인(heartbeat) 주기, 초. ConnectionMonitor(D-07). 연속 실패 2회면 '연결 끊김'(이 횟수는 설정이 아니라 ConnectionMonitor의 기본값)
+  server_timeout_s: 30            # 내부망 질의 결과 대기 한도, 초. DeviceQueryCoordinator(D-18, NFR-15). 넘기면 cancel_query 후 오프라인으로 처리. 서버 최악 처리 시간(앙상블 포함 약 26초, 5.6절·6.8절)보다 길게 둔다
+
+sync:                             # T-16 (7.5절)
+  page_size: 200                  # 동기화 chunk 페이지 크기. ChunkPackageExporter(S-34). 단말기는 이 값을 limit 인자로 보낸다
+  upload_batch: 50                # 오프라인 이력 업로드 1회 건수. OfflineHistoryUploader(P-01). 서버 API 최대치(api_schemas.OFFLINE_UPLOAD_MAX = 50, 8.2절)보다 크게 두지 않는다
+
+admin:                            # T-17 (7.5절)
+  session_idle_min: 10            # 관리 화면 세션 무조작 만료 시간, 분. AdminSessionStore(S-04)
+
+server:                           # T-17 (7.5절)
+  query_workers: 4                # 내부망 질의 처리 풀 스레드 수. QueryJobBoard(S-29, NFR-18)
