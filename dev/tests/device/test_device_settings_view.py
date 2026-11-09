@@ -2,6 +2,7 @@
 그리고 속성마다 따로 commit된다는 한계가 의도대로인지 확인한다. 실제 파일 DB를 쓴다."""
 from __future__ import annotations
 
+import logging
 import sqlite3
 from contextlib import contextmanager
 
@@ -12,6 +13,9 @@ from ondevice_rag.device.storage.device_settings_repository import (
     DeviceSettingsView,
 )
 from ondevice_rag.ragcore.domain.enums import DeviceStatus
+
+
+REPO_LOGGER = "ondevice_rag.device.storage.device_settings_repository"
 
 
 @pytest.fixture
@@ -60,23 +64,86 @@ def test_다른_연결에서_바뀐_값을_다음_읽기에서_본다(connect, v
     assert view.db_version == 2
 
 
-@pytest.mark.parametrize("key, attr", [("db_version", "db_version"), ("applied_level", "applied_level")])
-def test_정수가_아닌_값은_조용히_넘기지_않고_오류(connect, view, key, attr):
-    put(connect, **{key: "abc"})
-    with pytest.raises(ValueError):
-        getattr(view, attr)
+# ---------------------------------------------------------------- 깨진 저장값: 예외 대신 안전한 기본값 + 경고
+
+@pytest.mark.parametrize("attr", ["db_version", "applied_level"])
+def test_정수가_아닌_값은_None으로_읽고_경고한다(connect, view, caplog, attr):
+    put(connect, **{attr: "abc"})
+    with caplog.at_level(logging.WARNING, logger=REPO_LOGGER):
+        assert getattr(view, attr) is None
+    assert f"'{attr}'" in caplog.text and "'abc'" in caplog.text
 
 
-def test_모르는_device_status는_오류(connect, view):
+def test_모르는_device_status는_None으로_읽고_경고한다(connect, view, caplog):
     put(connect, device_status="FOO")
-    with pytest.raises(ValueError):
-        view.device_status
+    with caplog.at_level(logging.WARNING, logger=REPO_LOGGER):
+        assert view.device_status is None
+    assert "device_status" in caplog.text and "'FOO'" in caplog.text
 
 
-def test_bool이_아닌_offline_locked는_오류(connect, view):
+def test_bool이_아닌_offline_locked는_고정으로_간주하고_경고한다(connect, view, caplog):
+    """사용자가 일부러 고정했을 수 있어 서버에 접속하는 쪽보다 접속하지 않는 쪽이 안전하다."""
     put(connect, offline_locked="yes")
-    with pytest.raises(ValueError):
-        view.offline_locked
+    with caplog.at_level(logging.WARNING, logger=REPO_LOGGER):
+        assert view.offline_locked is True
+    assert "offline_locked" in caplog.text
+
+
+def test_같은_깨진_값은_경고를_한_번만_남긴다(connect, view, caplog):
+    put(connect, device_status="FOO")
+    with caplog.at_level(logging.WARNING, logger=REPO_LOGGER):
+        for _ in range(5):
+            view.device_status
+    assert len(caplog.records) == 1
+
+
+def test_다른_깨진_값이나_다른_key는_다시_경고한다(connect, view, caplog):
+    with caplog.at_level(logging.WARNING, logger=REPO_LOGGER):
+        put(connect, device_status="FOO")
+        view.device_status
+        put(connect, device_status="BAR")
+        view.device_status
+        put(connect, db_version="x")
+        view.db_version
+    assert len(caplog.records) == 3
+
+
+def test_값이_고쳐지면_다시_정상으로_읽는다(connect, view):
+    put(connect, device_status="FOO")
+    assert view.device_status is None
+    put(connect, device_status="ACTIVE")
+    assert view.device_status is DeviceStatus.ACTIVE
+
+
+def test_값이_없을_때와_깨졌을_때의_offline_locked는_다르다(connect, view):
+    assert view.offline_locked is False          # 설정한 적 없음
+    put(connect, offline_locked="yes")
+    assert view.offline_locked is True           # 깨짐
+
+
+def test_저장소는_깨진_값에_계속_엄격하다(connect):
+    """관대한 처리는 View에서만 한다. 저장소의 get_int·get_bool은 그대로 ValueError."""
+    put(connect, db_version="abc", offline_locked="yes")
+    repo = DeviceSettingsRepository()
+    with connect() as conn:
+        with pytest.raises(ValueError):
+            repo.get_int(conn, "db_version")
+        with pytest.raises(ValueError):
+            repo.get_bool(conn, "offline_locked")
+
+
+def test_DB를_읽지_못하는_오류는_삼키지_않고_올린다(connect):
+    """값을 지어낼 수 없다. 잠금 시간 초과 등으로 DB를 못 읽으면 호출 쪽이 처리한다."""
+
+    @contextmanager
+    def locked():
+        raise sqlite3.OperationalError("database is locked")
+        yield  # pragma: no cover
+
+    view = DeviceSettingsView(locked)
+    for name in ("offline_locked", "device_token", "db_version", "applied_level", "device_status"):
+        with pytest.raises(sqlite3.OperationalError):
+            getattr(view, name)
 
 
 # ---------------------------------------------------------------- 쓰기 (device_status만)

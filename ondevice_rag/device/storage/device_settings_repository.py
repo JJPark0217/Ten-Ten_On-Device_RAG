@@ -16,11 +16,15 @@
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
+import threading
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 
 from ondevice_rag.ragcore.domain.enums import DeviceStatus
+
+logger = logging.getLogger(__name__)
 
 SettingValue = str | int | bool
 
@@ -130,12 +134,24 @@ class DeviceSettingsView:
         applied_level    int | None
         device_status    DeviceStatus | None. 쓸 수 있는 유일한 속성. 한 번도 확인하지 못했으면 None
 
+    저장된 값이 깨졌을 때 (정수 자리에 'abc', 모르는 device_status, bool이 아닌 offline_locked):
+        읽는 쪽이 try로 감싸지 않아도 앱이 멈추지 않도록, 속성은 예외를 올리지 않고 아래 값을 돌려주며
+        WARNING을 남긴다(같은 key·같은 값은 한 번만 남겨 5초 주기 읽기에서 로그가 쌓이지 않게 한다).
+        엄격하게 거르는 쪽은 DeviceSettingsRepository(get_int·get_bool은 ValueError)다.
+
+            device_status  → None   (연결 모니터가 PENDING으로 시작해 다음 확인에서 서버 응답으로 다시 쓴다)
+            db_version     → None   (연결 모니터가 0으로 보내 서버가 동기화를 요구하고, 동기화가 다시 쓴다)
+            applied_level  → None   (다음 동기화가 다시 쓴다)
+            offline_locked → True   (고정으로 간주. 사용자가 일부러 오프라인으로 고정했을 수 있어, 서버에
+                                     접속하는 쪽보다 접속하지 않는 쪽이 의도를 어길 위험이 작다)
+
+    DB 자체를 읽지 못하는 경우(sqlite3.Error: 잠금 시간 초과, 파일 열기 실패 등)는 값을 지어낼 수 없으므로
+    그대로 올린다. 질문 처리처럼 멈추면 안 되는 곳은 호출 쪽이 처리해야 한다.
+
     주의:
         - 속성에 접근할 때마다 연결을 새로 열고 따로 commit한다. 속성 하나는 그 자체로 원자적이지만,
           여러 속성을 연달아 쓰면 각각 따로 반영되고(중간에 멈추면 일부만 바뀜), 연달아 읽으면 서로
           다른 시점의 값을 볼 수 있다. 여러 값을 함께 바꾸는 곳은 DeviceSettingsRepository를 쓴다.
-        - 저장된 값이 형식에 맞지 않으면(정수 자리에 'abc', 모르는 device_status 등) 조용히 넘기지 않고
-          ValueError를 올린다.
     """
 
     def __init__(
@@ -145,11 +161,29 @@ class DeviceSettingsView:
     ) -> None:
         self._connect = connect
         self._repo = repo or DeviceSettingsRepository()
+        self._warned: set[tuple[str, str]] = set()
+        self._warned_lock = threading.Lock()
+
+    def _read(self, key: str, getter: Callable[[sqlite3.Connection, str], object], fallback: object):
+        """getter로 읽고, 값이 깨져 ValueError가 나면 경고(같은 값은 한 번만) 후 fallback을 돌려준다."""
+        with self._connect() as conn:
+            try:
+                return getter(conn, key)
+            except ValueError:
+                bad = self._repo.get(conn, key)
+        with self._warned_lock:
+            first = (key, bad) not in self._warned
+            self._warned.add((key, bad))
+        if first:
+            logger.warning(
+                "device_settings[%r]=%r는 읽을 수 없는 값입니다. %r(으)로 간주합니다. 값을 확인해 주세요.",
+                key, bad, fallback,
+            )
+        return fallback
 
     @property
     def offline_locked(self) -> bool:
-        with self._connect() as conn:
-            return bool(self._repo.get_bool(conn, "offline_locked"))   # 값이 없으면 고정 아님
+        return self._read("offline_locked", lambda c, k: bool(self._repo.get_bool(c, k)), fallback=True)
 
     @property
     def device_token(self) -> str | None:
@@ -158,24 +192,19 @@ class DeviceSettingsView:
 
     @property
     def db_version(self) -> int | None:
-        with self._connect() as conn:
-            return self._repo.get_int(conn, "db_version")
+        return self._read("db_version", self._repo.get_int, fallback=None)
 
     @property
     def applied_level(self) -> int | None:
-        with self._connect() as conn:
-            return self._repo.get_int(conn, "applied_level")
+        return self._read("applied_level", self._repo.get_int, fallback=None)
 
     @property
     def device_status(self) -> DeviceStatus | None:
-        with self._connect() as conn:
-            text = self._repo.get(conn, "device_status")
-        if text is None:
-            return None
-        try:
-            return DeviceStatus(text)
-        except ValueError as e:
-            raise ValueError(f"device_settings['device_status']={text!r}는 단말기 상태가 아닙니다") from e
+        def get_status(conn: sqlite3.Connection, key: str) -> DeviceStatus | None:
+            text = self._repo.get(conn, key)
+            return None if text is None else DeviceStatus(text)
+
+        return self._read("device_status", get_status, fallback=None)
 
     @device_status.setter
     def device_status(self, value: DeviceStatus) -> None:
