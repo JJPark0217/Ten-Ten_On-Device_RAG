@@ -86,6 +86,8 @@ class DeviceIdentityStore:
         self._reg_secret: str | None = None
         self._registered = False
         self._token: str | None = None
+        # 서버에서 받은 토큰을 DB에 저장하지 못했으면 True. 다음 try_pickup_credential() 때 다시 저장한다.
+        self._token_unsaved = False
 
     @property
     def device_id(self) -> str | None:
@@ -139,11 +141,15 @@ class DeviceIdentityStore:
         호출 측이 원인을 보고 판단해야 한다.
 
         서버 요청이 성공한 뒤의 DB 저장 실패(등록 표시, 토큰)는 예외로 올리지 않고 로그만 남긴다.
-        메모리 값은 유지되므로 이 실행 동안은 정상 동작한다. 신원을 처음 읽거나 만드는 단계(ensure_identity)의
+        메모리 값은 유지되므로 이 실행 동안은 정상 동작한다. 토큰은 저장하지 못한 채 True를 돌려주며,
+        이후 이 메서드를 부를 때마다 서버에 묻지 않고 저장만 다시 시도한다(저장되면 ConnectionMonitor가
+        DB에서 토큰을 읽어 heartbeat로 넘어간다). 신원을 처음 읽거나 만드는 단계(ensure_identity)의
         DB 오류(sqlite3.Error)와 저장된 신원이 깨진 경우(ValueError)는 그대로 올린다."""
         with self._lock:
             self.ensure_identity()  # 재시작 직후에는 DB에 저장된 토큰을 먼저 읽어와야 한다
             if self._token is not None:
+                if self._token_unsaved:
+                    self._retry_save_token()
                 return True
             assert self._device_id is not None and self._reg_secret is not None
 
@@ -171,9 +177,26 @@ class DeviceIdentityStore:
             self._token = reply.device_token
             try:
                 self._write({KEY_DEVICE_TOKEN: self._token})
-            except sqlite3.Error:
-                logger.error("토큰을 DB에 저장하지 못했습니다. 프로그램을 끄면 토큰을 잃으니 관리자 확인이 필요합니다.")
+            except sqlite3.Error as error:
+                self._token_unsaved = True
+                logger.error(
+                    "토큰을 DB에 저장하지 못했습니다 (%s). 다음 확인 때 다시 저장합니다. "
+                    "그 전에 프로그램이 꺼지면 토큰을 잃으니 관리자 확인이 필요합니다.", error,
+                )
             return True
+
+    def _retry_save_token(self) -> None:
+        """저장하지 못한 토큰을 다시 저장한다. 실패해도 예외를 올리지 않고 다음 호출 때 다시 시도한다.
+
+        첫 실패는 try_pickup_credential()이 ERROR로 남겼으므로, 재시도 실패는 DEBUG로만 남겨
+        DB가 계속 안 열릴 때 확인 주기(5초)마다 같은 로그가 쌓이지 않게 한다."""
+        try:
+            self._write({KEY_DEVICE_TOKEN: self._token})
+        except sqlite3.Error as error:
+            logger.debug("토큰 저장을 다시 시도했지만 실패했습니다: %s", error)
+            return
+        self._token_unsaved = False
+        logger.info("이전에 저장하지 못한 토큰을 DB에 저장했습니다")
 
     # DB 입출력
 

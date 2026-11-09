@@ -336,3 +336,118 @@ def test_registered가_bool로_읽히지_않으면_조용히_넘기지_않고_�
     with pytest.raises(ValueError):
         make_store(connect, server).ensure_identity()
     assert server.calls == []
+
+
+# ---------------------------------------------------------------- 토큰 저장 실패 후 재시도 (docs: 이슈 3)
+
+class TokenWriteFlaky(DeviceSettingsRepository):
+    """device_token을 쓰는 set_many가 fail=True인 동안 실패한다. 호출 횟수도 센다."""
+
+    def __init__(self):
+        self.fail = False
+        self.token_writes = 0
+
+    def set_many(self, conn, values):
+        if "device_token" in values:
+            self.token_writes += 1
+            if self.fail:
+                raise sqlite3.OperationalError("database is locked")
+        super().set_many(conn, values)
+
+
+def make_flaky_store(connect, server):
+    flaky = TokenWriteFlaky()
+    api = ServerApiClient("https://server.test", transport=httpx.MockTransport(server))
+    return DeviceIdentityStore(connect, api, device_name="pc-1", settings=flaky), flaky
+
+
+def test_토큰_저장에_실패해도_True이고_다음_호출에서_서버에_묻지_않고_다시_저장한다(connect, server):
+    store, flaky = make_flaky_store(connect, server)
+    server.approved = True
+    flaky.fail = True
+    assert store.try_pickup_credential() is True      # 서버에서 토큰은 받았고 저장은 실패
+    assert "device_token" not in saved_settings(connect)
+    calls_before = len(server.calls)
+
+    flaky.fail = False
+    assert store.try_pickup_credential() is True      # 다음 호출에서 저장
+    assert saved_settings(connect)["device_token"] == "tok-1"
+    assert len(server.calls) == calls_before          # 서버에는 다시 묻지 않았다
+
+
+def test_저장에_성공하면_그_뒤로는_DB에_쓰지_않는다(connect, server):
+    store, flaky = make_flaky_store(connect, server)
+    server.approved = True
+    flaky.fail = True
+    store.try_pickup_credential()
+    flaky.fail = False
+    store.try_pickup_credential()
+    writes = flaky.token_writes
+    for _ in range(3):
+        assert store.try_pickup_credential() is True
+    assert flaky.token_writes == writes
+
+
+def test_처음부터_저장에_성공하면_재시도_쓰기가_없다(connect, server):
+    store, flaky = make_flaky_store(connect, server)
+    server.approved = True
+    store.try_pickup_credential()
+    store.try_pickup_credential()
+    assert flaky.token_writes == 1
+
+
+def test_계속_실패해도_예외_없이_True이고_토큰은_메모리에_유지된다(connect, server):
+    store, flaky = make_flaky_store(connect, server)
+    server.approved = True
+    flaky.fail = True
+    for _ in range(4):
+        assert store.try_pickup_credential() is True
+    assert store.token == "tok-1"
+    assert flaky.token_writes == 4        # 호출 때마다 다시 시도했다
+    assert "device_token" not in saved_settings(connect)
+
+
+def test_첫_실패만_ERROR이고_재시도_실패는_DEBUG이며_성공하면_INFO(connect, server, caplog):
+    import logging
+
+    store, flaky = make_flaky_store(connect, server)
+    server.approved = True
+    flaky.fail = True
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.remote.device_identity_store"):
+        store.try_pickup_credential()
+        store.try_pickup_credential()
+        store.try_pickup_credential()
+        flaky.fail = False
+        store.try_pickup_credential()
+    levels = [r.levelno for r in caplog.records if "토큰" in r.getMessage()]
+    assert levels.count(logging.ERROR) == 1
+    assert levels.count(logging.INFO) == 1
+    assert levels.count(logging.DEBUG) >= 2
+    assert logging.WARNING not in levels
+
+
+def test_재시도로_저장한_뒤_재시작하면_토큰을_이어_쓴다(connect, server):
+    store, flaky = make_flaky_store(connect, server)
+    server.approved = True
+    flaky.fail = True
+    store.try_pickup_credential()
+    flaky.fail = False
+    store.try_pickup_credential()
+    server.calls.clear()
+
+    restarted = make_store(connect, server)
+    assert restarted.try_pickup_credential() is True
+    assert restarted.token == "tok-1"
+    assert server.calls == []
+
+
+def test_저장하기_전에_재시작하면_토큰을_잃는다_알려진_한계(connect, server):
+    """재시도 전에 프로세스가 끝나면 복구할 수 없다. 서버가 토큰을 한 번만 내려주기 때문이다."""
+    store, flaky = make_flaky_store(connect, server)
+    server.approved = True
+    flaky.fail = True
+    store.try_pickup_credential()
+
+    restarted = make_store(connect, server)
+    assert restarted.try_pickup_credential() is False
+    assert restarted.token is None
