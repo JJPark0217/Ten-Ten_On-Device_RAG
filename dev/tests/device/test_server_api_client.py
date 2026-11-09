@@ -100,6 +100,22 @@ def test_요청별_제한_시간이_전달된다():
         assert seen["timeout"] == t
 
 
+def test_기본_제한_시간은_호출할_때의_TIMEOUT_DEFAULT를_따른다(monkeypatch):
+    """기본 인자로 묶이면 상수를 바꿔도 반영되지 않는다(register 같은 기본 제한 시간 요청)."""
+    from ondevice_rag.device.remote import server_api_client as module
+
+    seen = {}
+
+    def handler(req):
+        seen["timeout"] = req.extensions["timeout"]["read"]
+        return httpx.Response(200, json={"status": "PENDING"})
+
+    client = make_client(handler)
+    monkeypatch.setattr(module, "TIMEOUT_DEFAULT", 1.5)
+    client.register_device("d1", "pc", "secret")
+    assert seen["timeout"] == 1.5
+
+
 def test_연결_실패는_ServerUnreachable():
     def handler(req):
         raise httpx.ConnectError("refused")

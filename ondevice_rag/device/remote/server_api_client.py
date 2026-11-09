@@ -115,7 +115,7 @@ class ServerApiClient:
         path: str,
         response_model: type[_M] | None,
         *,
-        timeout: float = TIMEOUT_DEFAULT,
+        timeout: float | None = None,
         auth: bool = True,
         params: dict[str, Any] | None = None,
         body: BaseModel | None = None,
@@ -126,6 +126,8 @@ class ServerApiClient:
         본문이 깨졌거나 모델과 맞지 않으면 ServerApiError(상태, None, ...)로 감싼다.
         params에서 값이 None인 항목은 뺀다(httpx는 None을 빈 문자열로 보내 서버 검증에서 422가 날 수 있다).
         """
+        if timeout is None:
+            timeout = TIMEOUT_DEFAULT  # 기본 인자로 두면 정의 시점 값이 굳어 상수를 바꿔도 반영되지 않는다
         if params is not None:
             params = {k: v for k, v in params.items() if v is not None}
         response = self._request(
