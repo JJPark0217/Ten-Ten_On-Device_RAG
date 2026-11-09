@@ -146,6 +146,80 @@ def test_DB를_읽지_못하는_오류는_삼키지_않고_올린다(connect):
             getattr(view, name)
 
 
+# ---------------------------------------------------------------- 여러 값 한 번에 읽기 (get_many)
+
+ALL_NAMES = ("offline_locked", "device_token", "db_version", "applied_level", "device_status")
+
+
+def test_get_many는_속성과_같은_값을_돌려준다(connect, view):
+    put(connect, offline_locked=True, device_token="tok-1", db_version=57, applied_level=2, device_status="ACTIVE")
+    assert view.get_many(*ALL_NAMES) == {n: getattr(view, n) for n in ALL_NAMES}
+    assert view.get_many("db_version", "applied_level") == {"db_version": 57, "applied_level": 2}
+
+
+def test_get_many는_값이_없으면_속성과_같은_기본값(view):
+    assert view.get_many(*ALL_NAMES) == {n: getattr(view, n) for n in ALL_NAMES}
+    assert view.get_many("offline_locked")["offline_locked"] is False
+
+
+def test_get_many는_깨진_값에_속성과_같은_값을_돌려주고_경고한다(connect, view, caplog):
+    put(connect, db_version="abc", offline_locked="maybe", device_status="FOO", device_token="")
+    with caplog.at_level(logging.WARNING, logger=REPO_LOGGER):
+        got = view.get_many(*ALL_NAMES)
+    assert got == {"offline_locked": True, "device_token": None, "db_version": None,
+                   "applied_level": None, "device_status": None}
+    assert got == {n: getattr(view, n) for n in ALL_NAMES}
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 3   # 같은 값은 속성으로 다시 읽어도 늘지 않는다
+
+
+def test_get_many는_깨진_하나가_다른_값을_막지_않는다(connect, view):
+    put(connect, db_version="abc", applied_level=2)
+    assert view.get_many("db_version", "applied_level") == {"db_version": None, "applied_level": 2}
+
+
+def test_get_many는_모르는_이름이면_KeyError(view):
+    with pytest.raises(KeyError):
+        view.get_many("db_version", "active_collection")
+
+
+def test_get_many는_같은_연결_한_번으로_읽는다(connect):
+    opened = []
+
+    @contextmanager
+    def counting():
+        opened.append(1)
+        with connect() as conn:
+            yield conn
+
+    DeviceSettingsView(counting).get_many(*ALL_NAMES)
+    assert len(opened) == 1
+
+
+def test_get_many는_두_값을_한_문장으로_읽어_사이에_다른_쓰기가_끼지_않는다(connect):
+    """속성을 따로 읽으면 두 읽기 사이에 두 값을 함께 바꾸는 commit이 끼어 (옛 db_version, 새 applied_level)를 볼 수 있다."""
+    put(connect, db_version=1, applied_level=1)
+    statements: list[str] = []
+
+    @contextmanager
+    def tracing():
+        with connect() as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    DeviceSettingsView(tracing).get_many("db_version", "applied_level")
+    assert len([q for q in statements if q.lstrip().upper().startswith("SELECT")]) == 1
+
+
+def test_get_many는_DB를_읽지_못하면_오류를_올린다():
+    @contextmanager
+    def locked():
+        raise sqlite3.OperationalError("database is locked")
+        yield  # pragma: no cover
+
+    with pytest.raises(sqlite3.OperationalError):
+        DeviceSettingsView(locked).get_many("db_version")
+
+
 # ---------------------------------------------------------------- 쓰기 (device_status만)
 
 def test_device_status를_쓰면_바로_저장된다(connect, view):

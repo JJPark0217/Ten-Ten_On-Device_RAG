@@ -119,6 +119,24 @@ class DeviceSettingsRepository:
             )
 
 
+def _parse_int(text: str | None) -> int | None:
+    return None if text is None else int(text)
+
+
+def _parse_status(text: str | None) -> DeviceStatus | None:
+    return None if text is None else DeviceStatus(text)
+
+
+# DeviceSettingsView.get_many용: 속성 이름 → (저장 문자열을 읽는 함수, 깨졌을 때의 값). 읽는 규칙은 속성과 같다
+_FIELDS: dict[str, tuple[Callable[[str | None], object], object]] = {
+    "offline_locked": (lambda t: False if t is None else parse_bool(t), True),
+    "device_token": (lambda t: t or None, None),
+    "db_version": (_parse_int, None),
+    "applied_level": (_parse_int, None),
+    "device_status": (_parse_status, None),
+}
+
+
 class DeviceSettingsView:
     """device_settings를 속성처럼 읽고 쓰는 얇은 껍데기. DeviceSettingsRepository를 연결 처리와 함께 감싼다.
 
@@ -155,6 +173,8 @@ class DeviceSettingsView:
         AdaptiveRuntimeController를 만들기 전에 DB를 먼저 열어(initialize_database 등) 이 오류를 시작 단계에서
         분명한 메시지로 드러내야 한다. 이 순서를 지키지 않으면 위 예외가 모니터 생성 중에 불투명하게 난다.
 
+    여러 값을 같은 시점에 읽으려면 get_many("db_version", "applied_level")를 쓴다(SELECT 한 번).
+
     주의:
         - 속성에 접근할 때마다 연결을 새로 열고 따로 commit한다. 속성 하나는 그 자체로 원자적이지만,
           여러 속성을 연달아 쓰면 각각 따로 반영되고(중간에 멈추면 일부만 바뀜), 연달아 읽으면 서로
@@ -178,6 +198,10 @@ class DeviceSettingsView:
                 return getter(conn, key)
             except ValueError:
                 bad = self._repo.get(conn, key)
+        self._warn_once(key, bad, fallback)
+        return fallback
+
+    def _warn_once(self, key: str, bad: str | None, fallback: object) -> None:
         with self._warned_lock:
             first = (key, bad) not in self._warned
             self._warned.add((key, bad))
@@ -186,7 +210,30 @@ class DeviceSettingsView:
                 "device_settings[%r]=%r는 읽을 수 없는 값입니다. %r(으)로 간주합니다. 값을 확인해 주세요.",
                 key, bad, fallback,
             )
-        return fallback
+
+    def get_many(self, *names: str) -> dict[str, object]:
+        """속성 이름 여러 개를 한 연결, 한 번의 SELECT로 읽어 {이름: 값}으로 돌려준다.
+
+        속성을 하나씩 읽으면 그 사이에 다른 연결의 commit(D-25 전환처럼 두 값을 함께 바꾸는 쓰기)이 끼어
+        한 번도 함께 있던 적이 없는 조합을 볼 수 있다. 이 메서드는 SELECT 한 문장으로 읽으므로 항상 같은
+        시점의 값이다. 이름은 속성 5개(offline_locked, device_token, db_version, applied_level,
+        device_status) 중 하나여야 하며 아니면 KeyError. 값이 없거나 깨졌을 때의 처리는 속성과 같다.
+        """
+        unknown = [n for n in names if n not in _FIELDS]
+        if unknown:
+            raise KeyError(f"읽을 수 없는 이름입니다: {unknown}. 가능한 이름: {sorted(_FIELDS)}")
+        with self._connect() as conn:
+            raw = self._repo.get_many(conn, list(dict.fromkeys(names)))
+        result: dict[str, object] = {}
+        for name in names:
+            parse, fallback = _FIELDS[name]
+            text = raw.get(name)
+            try:
+                result[name] = parse(text)
+            except ValueError:
+                self._warn_once(name, text, fallback)
+                result[name] = fallback
+        return result
 
     @property
     def offline_locked(self) -> bool:
