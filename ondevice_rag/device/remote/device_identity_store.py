@@ -23,7 +23,8 @@
 
 다른 구성요소와의 관계:
     - 서버로 요청을 보내는 일은 직접 하지 않고 ServerApiClient(register_device, pickup_credential)에 맡긴다.
-    - ConnectionMonitor가 토큰이 없을 때 heartbeat 대신 try_pickup_credential()을 5초마다 부른다.
+    - ConnectionMonitor가 확인 주기(5초)마다 try_pickup_credential()을 부른다. 토큰이 이미 있으면 서버에 묻지
+      않고 True를 준다(저장하지 못한 토큰은 이때 다시 저장한다).
     - DB 접근은 DeviceSettingsRepository로 한다. 이 클래스는 요청마다 DB를 읽지 않도록 값을 메모리에 두고,
       바뀔 때만 DB에 쓴다(token은 요청마다 읽히므로).
 
@@ -43,7 +44,6 @@ import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 
-from ondevice_rag.device.models import ServerTimeout, ServerUnreachable
 from ondevice_rag.device.remote.server_api_client import ServerApiClient
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository, parse_bool
 
@@ -131,11 +131,15 @@ class DeviceIdentityStore:
     # (D-16)
     def try_pickup_credential(self) -> bool:
         """서버에 등록 요청과 토큰 수령 요청을 보내고, 받은 토큰을 보관한다.
-        토큰을 보관했거나 이미 갖고 있으면 True, 아직 받지 못했으면 False를 돌려준다.
-        * False가 되는 경우: 승인 대기(PENDING) 중이거나, 서버에 연결하지 못했을 때.
+        토큰을 보관했거나 이미 갖고 있으면 True, 서버에 닿았지만 토큰을 받지 못했으면 False를 돌려준다.
+        False는 두 경우다: 서버가 아직 승인 전이라고 답했을 때, 그리고 이미 토큰을 수령한 뒤 단말기가 토큰을
+        잃었을 때(서버는 토큰을 한 번만 내려주므로 응답 상태가 ACTIVE여도 토큰은 없다). 이 둘은 반환값만으로
+        구분되지 않는다(응답의 상태가 호출 측에 전달되지 않는 설계 공백).
 
-        서버 연결 실패(ServerUnreachable, ServerTimeout)는 예외로 올리지 않고 False로 처리해
-        호출 측(ConnectionMonitor)이 다음 주기에 다시 시도하게 한다.
+        서버에 연결하지 못하면(ServerUnreachable, ServerTimeout) 예외를 그대로 올린다. False로 바꾸면
+        호출 측(ConnectionMonitor)이 "서버에 닿았고 승인 전"으로 읽어, 서버가 꺼져 있어도 연결됨으로
+        보이고 연속 실패 횟수도 세지 못한다. 호출 측은 다음 주기에 다시 부르면 되고, 등록 요청이 아직
+        나가지 않았으면 등록부터 이어서 보낸다.
 
         서버가 오류 응답을 보낸 경우(ServerApiError)는 그대로 올린다. 재시도로 해결되지 않을 수 있어
         호출 측이 원인을 보고 판단해야 한다.
@@ -153,20 +157,16 @@ class DeviceIdentityStore:
                 return True
             assert self._device_id is not None and self._reg_secret is not None
 
-            try:
-                if not self._registered:
-                    self._api.register_device(self._device_id, self._device_name, self._reg_secret)
-                    self._registered = True
-                    # 등록을 마쳤다는 표시. 다음부터 등록 요청을 다시 보내지 않는다.
-                    # 저장에 실패해도 서버에는 이미 등록됐으므로 토큰 수령을 이어 간다.
-                    try:
-                        self._write({KEY_REGISTERED: True})
-                    except sqlite3.Error:
-                        logger.warning("등록 표시를 DB에 저장하지 못했습니다. 재시작하면 등록 요청을 다시 보냅니다.")
-                reply = self._api.pickup_credential(self._device_id, self._reg_secret)
-            except (ServerUnreachable, ServerTimeout) as error:
-                logger.debug("토큰 수령 실패, 다음 주기에 다시 시도합니다: %s", type(error).__name__)
-                return False
+            if not self._registered:
+                self._api.register_device(self._device_id, self._device_name, self._reg_secret)
+                self._registered = True
+                # 등록을 마쳤다는 표시. 다음부터 등록 요청을 다시 보내지 않는다.
+                # 저장에 실패해도 서버에는 이미 등록됐으므로 토큰 수령을 이어 간다.
+                try:
+                    self._write({KEY_REGISTERED: True})
+                except sqlite3.Error:
+                    logger.warning("등록 표시를 DB에 저장하지 못했습니다. 재시작하면 등록 요청을 다시 보냅니다.")
+            reply = self._api.pickup_credential(self._device_id, self._reg_secret)
 
             if reply.device_token is None:
                 # 승인 전(PENDING)이거나, 이미 수령했는데 단말기가 토큰을 잃은 경우.

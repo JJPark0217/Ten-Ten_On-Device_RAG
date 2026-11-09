@@ -8,7 +8,7 @@ import uuid
 import httpx
 import pytest
 
-from ondevice_rag.device.models import ServerApiError
+from ondevice_rag.device.models import ServerApiError, ServerTimeout, ServerUnreachable
 from ondevice_rag.device.remote.device_identity_store import DeviceIdentityStore
 from ondevice_rag.device.remote.server_api_client import ServerApiClient
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
@@ -21,11 +21,17 @@ class FakeServer:
         self.approved = False
         self.picked_up = False
         self.down = False
+        self.timeout = False            # 응답이 제한 시간 안에 오지 않는다
+        self.credential_down = False    # 등록 요청은 받지만 토큰 수령 요청에서 연결이 끊긴다
         self.calls: list[tuple[str, dict]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
             raise httpx.ConnectError("down")
+        if self.timeout:
+            raise httpx.ReadTimeout("slow")
+        if self.credential_down and request.url.path.endswith("/credential"):
+            raise httpx.ConnectError("credential down")
         body = json.loads(request.content)
         self.calls.append((request.url.path, body))
         if request.url.path.endswith("/register"):
@@ -213,16 +219,50 @@ def test_토큰을_잃은_채_이미_수령된_경우는_False(connect, server):
     assert store.token is None
 
 
-def test_서버에_연결하지_못하면_예외_없이_False이고_나중에_이어간다(connect, server):
+def test_서버에_연결하지_못하면_False가_아니라_예외를_그대로_올리고_나중에_이어간다(connect, server):
+    """False로 바꾸면 ConnectionMonitor가 "서버에 닿았고 승인 전"으로 읽어 서버가 꺼져도 연결됨이 된다."""
     store = make_store(connect, server)
     server.down = True
-    assert store.try_pickup_credential() is False
+    with pytest.raises(ServerUnreachable):
+        store.try_pickup_credential()
     assert server.calls == []
 
     server.down = False
     server.approved = True
     assert store.try_pickup_credential() is True
     assert server.paths() == ["register", "credential"]  # 실패했던 등록을 이번에 보냄
+
+
+def test_제한_시간_안에_응답이_없어도_ServerTimeout을_그대로_올린다(connect, server):
+    store = make_store(connect, server)
+    server.timeout = True
+    with pytest.raises(ServerTimeout):
+        store.try_pickup_credential()
+
+
+def test_연결_실패를_몇_번_겪어도_계속_예외이고_서버에_닿으면_정상으로_돌아온다(connect, server):
+    store = make_store(connect, server)
+    server.down = True
+    for _ in range(3):
+        with pytest.raises(ServerUnreachable):
+            store.try_pickup_credential()
+    server.down = False
+    assert store.try_pickup_credential() is False      # 서버에 닿았고 승인 전: 이때만 False
+    assert store.token is None
+
+
+def test_등록은_됐는데_수령_요청에서_연결이_끊기면_다음_호출은_수령만_보낸다(connect, server):
+    store = make_store(connect, server)
+    server.credential_down = True
+    with pytest.raises(ServerUnreachable):
+        store.try_pickup_credential()
+    assert server.paths() == ["register"]
+    assert saved_settings(connect)["registered"] == "1"    # 등록은 이미 끝난 것으로 기록됨
+
+    server.credential_down = False
+    server.approved = True
+    assert store.try_pickup_credential() is True
+    assert server.paths() == ["register", "credential"]    # 등록 요청을 다시 보내지 않았다
 
 
 def test_서버가_오류_응답을_보내면_그대로_올린다(connect):
