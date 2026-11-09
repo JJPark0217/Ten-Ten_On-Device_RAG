@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
+from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository, parse_bool
 
 
 @pytest.fixture
@@ -71,3 +71,40 @@ def test_commit은_호출_쪽이_하므로_rollback하면_원상복구된다(con
     conn.rollback()
     assert repo.get_int(conn, "db_version") == 1
     assert repo.get(conn, "applied_level") is None
+
+
+@pytest.mark.parametrize("value", [None, 1.5, b"x", [1]])
+def test_str_int_bool이_아닌_값은_저장하지_않고_TypeError(conn, repo, value):
+    """None이 'None' 문자열로 저장돼 나중에 get_int에서 터지던 문제(실제 DB 조건 확인 이슈 4)."""
+    with pytest.raises(TypeError):
+        repo.set(conn, "applied_level", value)
+    assert repo.get(conn, "applied_level") is None
+
+
+def test_set_many도_잘못된_값이면_TypeError(conn, repo):
+    with pytest.raises(TypeError):
+        repo.set_many(conn, {"db_version": 1, "applied_level": None})
+
+
+def test_set_if_absent는_없는_key만_쓰고_있는_key는_그대로_둔다(conn, repo):
+    repo.set(conn, "device_id", "first")
+    repo.set_if_absent(conn, {"device_id": "second", "reg_secret": "s", "registered": False})
+    assert repo.get_many(conn, ["device_id", "reg_secret", "registered"]) == {
+        "device_id": "first", "reg_secret": "s", "registered": "0",
+    }
+
+
+def test_set_if_absent도_잘못된_값이면_TypeError(conn, repo):
+    with pytest.raises(TypeError):
+        repo.set_if_absent(conn, {"device_token": None})
+
+
+@pytest.mark.parametrize("text, expected", [("1", True), ("TRUE", True), ("0", False), ("False", False)])
+def test_parse_bool은_get_bool과_같은_규칙(text, expected):
+    assert parse_bool(text) is expected
+
+
+@pytest.mark.parametrize("text", ["yes", "", " 1", "2"])
+def test_parse_bool은_그_밖의_값을_거부한다(text):
+    with pytest.raises(ValueError):
+        parse_bool(text)

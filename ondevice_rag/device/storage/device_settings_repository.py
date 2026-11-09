@@ -20,9 +20,26 @@ _FALSE_TEXT = frozenset({"0", "false"})
 
 
 def _to_text(value: SettingValue) -> str:
+    """저장할 문자열로 바꾼다. str·int·bool 외의 값(None, float 등)은 TypeError.
+
+    None을 str()로 바꾸면 'None'이 저장되고, 나중에 get_int가 ValueError를 내서 원인을 찾기 어렵다.
+    그래서 쓰는 순간에 막는다. 값을 없애려면 key를 쓰지 않는다."""
     if isinstance(value, bool):   # bool은 int의 하위 클래스이므로 먼저 검사한다
         return "1" if value else "0"
-    return str(value)
+    if isinstance(value, (str, int)):
+        return str(value)
+    raise TypeError(f"device_settings 값은 str·int·bool만 저장할 수 있습니다: {value!r} ({type(value).__name__})")
+
+
+def parse_bool(text: str) -> bool:
+    """저장된 문자열을 bool로 읽는다('1'·'true' → True, '0'·'false' → False, 대소문자 무시).
+    그 밖의 값은 ValueError. get_bool과 get_many 결과를 직접 읽는 쪽(DeviceIdentityStore)이 같은 규칙을 쓴다."""
+    lowered = text.lower()
+    if lowered in _TRUE_TEXT:
+        return True
+    if lowered in _FALSE_TEXT:
+        return False
+    raise ValueError(f"{text!r}는 bool이 아닙니다")
 
 
 class DeviceSettingsRepository:
@@ -58,15 +75,14 @@ class DeviceSettingsRepository:
         text = self.get(conn, key)
         if text is None:
             return None
-        lowered = text.lower()
-        if lowered in _TRUE_TEXT:
-            return True
-        if lowered in _FALSE_TEXT:
-            return False
-        raise ValueError(f"device_settings[{key!r}]={text!r}는 bool이 아닙니다")
+        try:
+            return parse_bool(text)
+        except ValueError as e:
+            raise ValueError(f"device_settings[{key!r}]={text!r}는 bool이 아닙니다") from e
 
     def set(self, conn: sqlite3.Connection, key: str, value: SettingValue) -> None:
-        """key의 값을 쓴다. 이미 있으면 바꾼다. bool은 '1'/'0', 정수는 10진 문자열로 저장한다."""
+        """key의 값을 쓴다. 이미 있으면 바꾼다. bool은 '1'/'0', 정수는 10진 문자열로 저장한다.
+        str·int·bool 외의 값은 TypeError."""
         conn.execute(
             "INSERT INTO device_settings (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -77,3 +93,14 @@ class DeviceSettingsRepository:
         """여러 key를 쓴다. 호출 쪽 트랜잭션 안에서 한꺼번에 반영된다."""
         for key, value in values.items():
             self.set(conn, key, value)
+
+    def set_if_absent(self, conn: sqlite3.Connection, values: Mapping[str, SettingValue]) -> None:
+        """없는 key만 쓰고, 이미 있는 key는 그대로 둔다.
+
+        "읽어 보고 없으면 만든다"를 두 연결이 동시에 하면 나중에 쓴 쪽이 덮어쓴다. 이 메서드로 쓰고
+        다시 읽으면 먼저 commit한 쪽의 값으로 모두 수렴한다(SQLite는 쓰기를 한 번에 하나만 허용한다)."""
+        for key, value in values.items():
+            conn.execute(
+                "INSERT INTO device_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+                (key, _to_text(value)),
+            )
