@@ -7,11 +7,20 @@
     모든 메서드의 첫 인자는 SQLite 연결(conn)이다. 이 클래스는 commit·rollback을 하지 않는다.
     호출 쪽이 정한 트랜잭션 안에서 동작해야, 문서 상태 전환(D-25)처럼 여러 저장소를 한 번에
     바꾸는 작업이 전부 성공하거나 전부 취소된다(서버 DbVersionLedger.bump(conn, ...)와 같은 방식).
+
+속성으로 쓰는 쪽 (DeviceSettingsView):
+    ConnectionMonitor·AdaptiveRuntimeController 같은 곳은 `settings.db_version`처럼 속성으로 읽고
+    `settings.device_status = ...`로 쓴다(설계서 6.3절 의사코드). 이 파일의 DeviceSettingsView가 그 모양을
+    제공한다. 단, 속성에 접근할 때마다 연결을 새로 열어 따로 commit하므로 여러 값을 한 트랜잭션으로
+    묶을 수 없다. 여러 값을 함께 바꾸는 곳(D-25 전환 등)은 DeviceSettingsRepository를 conn과 함께 쓴다.
 """
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
+
+from ondevice_rag.ragcore.domain.enums import DeviceStatus
 
 SettingValue = str | int | bool
 
@@ -104,3 +113,72 @@ class DeviceSettingsRepository:
                 "INSERT INTO device_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
                 (key, _to_text(value)),
             )
+
+
+class DeviceSettingsView:
+    """device_settings를 속성처럼 읽고 쓰는 얇은 껍데기. DeviceSettingsRepository를 연결 처리와 함께 감싼다.
+
+    connect  DB 연결을 여는 함수. `with connect() as conn:`으로 쓰며, 블록이 정상 종료되면 commit,
+             예외면 rollback하고 닫는 컨텍스트 매니저를 돌려줘야 한다(ragcore.database_connection).
+    repo     실제 읽기·쓰기를 맡을 저장소. 비우면 새로 만든다.
+
+    제공하는 속성은 ConnectionMonitor·AdaptiveRuntimeController가 쓰는 5개다(PR #7).
+
+        offline_locked   bool. 저장된 값이 없으면 False
+        device_token     str | None
+        db_version       int | None. 동기화 전이면 None(연결 모니터가 0으로 보낸다)
+        applied_level    int | None
+        device_status    DeviceStatus | None. 쓸 수 있는 유일한 속성. 한 번도 확인하지 못했으면 None
+
+    주의:
+        - 속성에 접근할 때마다 연결을 새로 열고 따로 commit한다. 속성 하나는 그 자체로 원자적이지만,
+          여러 속성을 연달아 쓰면 각각 따로 반영되고(중간에 멈추면 일부만 바뀜), 연달아 읽으면 서로
+          다른 시점의 값을 볼 수 있다. 여러 값을 함께 바꾸는 곳은 DeviceSettingsRepository를 쓴다.
+        - 저장된 값이 형식에 맞지 않으면(정수 자리에 'abc', 모르는 device_status 등) 조용히 넘기지 않고
+          ValueError를 올린다.
+    """
+
+    def __init__(
+        self,
+        connect: Callable[[], AbstractContextManager[sqlite3.Connection]],
+        repo: DeviceSettingsRepository | None = None,
+    ) -> None:
+        self._connect = connect
+        self._repo = repo or DeviceSettingsRepository()
+
+    @property
+    def offline_locked(self) -> bool:
+        with self._connect() as conn:
+            return bool(self._repo.get_bool(conn, "offline_locked"))   # 값이 없으면 고정 아님
+
+    @property
+    def device_token(self) -> str | None:
+        with self._connect() as conn:
+            return self._repo.get(conn, "device_token") or None
+
+    @property
+    def db_version(self) -> int | None:
+        with self._connect() as conn:
+            return self._repo.get_int(conn, "db_version")
+
+    @property
+    def applied_level(self) -> int | None:
+        with self._connect() as conn:
+            return self._repo.get_int(conn, "applied_level")
+
+    @property
+    def device_status(self) -> DeviceStatus | None:
+        with self._connect() as conn:
+            text = self._repo.get(conn, "device_status")
+        if text is None:
+            return None
+        try:
+            return DeviceStatus(text)
+        except ValueError as e:
+            raise ValueError(f"device_settings['device_status']={text!r}는 단말기 상태가 아닙니다") from e
+
+    @device_status.setter
+    def device_status(self, value: DeviceStatus) -> None:
+        status = DeviceStatus(value)   # 잘못된 값이면 여기서 ValueError. 문자열 'ACTIVE'도 받는다
+        with self._connect() as conn:
+            self._repo.set(conn, "device_status", status.value)
