@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -467,15 +468,13 @@ def test_status_changed_elsewhere_is_restored_from_server():
 
 
 class _CorruptStatusSettings(_Settings):
-    """저장된 device_status가 깨져 읽으면 ValueError(DeviceSettingsView와 같음). 새로 쓰면 고쳐진다."""
+    """저장된 device_status가 깨진 경우. DeviceSettingsView처럼 예외 대신 None을 준다. 새로 쓰면 고쳐진다."""
 
     corrupt = True
 
     @property
     def device_status(self):
-        if self.corrupt:
-            raise ValueError("device_settings['device_status']='FOO'는 단말기 상태가 아닙니다")
-        return self._device_status
+        return None if self.corrupt else self._device_status
 
     @device_status.setter
     def device_status(self, value) -> None:
@@ -483,14 +482,42 @@ class _CorruptStatusSettings(_Settings):
         _Settings.device_status.fset(self, value)
 
 
-def test_corrupt_saved_status_starts_pending_and_is_overwritten(caplog):
+def test_corrupt_saved_status_starts_pending_and_is_overwritten():
     settings = _CorruptStatusSettings()
-    with caplog.at_level(logging.ERROR):
-        monitor = _monitor(settings)  # 시작할 때 멈추지 않는다
+    monitor = _monitor(settings)
     assert monitor.current().device_status is PENDING
-    assert "PENDING으로 시작" in caplog.text
     monitor._check_once()
     assert settings.status_writes == [ACTIVE]  # 서버가 알려 준 상태로 고쳐 쓴다
+    assert settings.device_status == ACTIVE
+
+
+class _UnreadableSettings(_Settings):
+    """DB 자체를 읽지 못하는 경우(잠금 시간 초과, 스키마 없음). View는 sqlite3.Error를 올린다."""
+
+    @property
+    def device_status(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    @device_status.setter
+    def device_status(self, value) -> None:
+        _Settings.device_status.fset(self, value)
+
+
+def test_unreadable_db_at_start_logs_and_starts_pending(caplog):
+    with caplog.at_level(logging.ERROR):
+        monitor = _monitor(_UnreadableSettings())  # 생성은 실패하지 않는다
+    assert monitor.current() == LinkStatus(False, PENDING)
+    assert "PENDING으로 시작" in caplog.text
+
+
+def test_empty_heartbeat_reply_counts_as_failure(caplog):
+    # 서버가 본문 없이(204 등) 답하면 계약 위반으로 보고 실패로 센다(AttributeError로 새지 않게)
+    monitor = _monitor(api=_Api(None))
+    with caplog.at_level(logging.WARNING):
+        monitor._check_once()
+        monitor._check_once()
+    assert not monitor.current().reachable
+    assert "본문이 없습니다" in caplog.text
 
 
 class _SlowSaveSettings(_Settings):

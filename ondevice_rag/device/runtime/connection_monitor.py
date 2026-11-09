@@ -45,7 +45,10 @@ class ConnectionMonitor:
       ServerUnreachable·ServerTimeout을 올려야 연결 실패로 센다. heartbeat에 토큰을 붙이는
       ServerApiClient도 같은 신원 저장소에서 토큰을 읽는다(token_provider)
     - settings(DeviceSettingsView, D-37): db_version·applied_level 읽기, device_status 읽기·쓰기.
-      속성마다 DB를 읽고 쓰므로 실패할 수 있다. db_version이 없으면(동기화 전) 0으로 보낸다
+      db_version이 없으면(동기화 전) 0으로 보낸다. 저장된 값이 깨졌으면 View가 경고와 함께 None을
+      주고, DB 자체를 읽거나 쓰지 못하면 sqlite3.Error를 올린다. 속성마다 연결을 열므로 다른 연결이
+      쓰기 잠금을 오래 쥐면 확인 한 번이 그 연결의 busy timeout만큼 기다린다. 단말기 조립(D-40)에서는
+      연결 모니터에 짧은 timeout으로 여는 View를 넘기는 것을 권한다
     """
 
     def __init__(
@@ -64,8 +67,8 @@ class ConnectionMonitor:
 
         # 처음 실행해 아직 확인하지 못했으면 PENDING(D-08). 연결은 확인 전이므로 끊김으로 시작한다.
         try:
-            saved = settings.device_status  # 한 번도 확인하지 않았으면 None
-        except Exception:  # 저장된 값이 깨졌거나 DB를 읽지 못함: 첫 확인 결과로 덮어쓴다
+            saved = settings.device_status  # 한 번도 확인하지 않았거나 깨진 값이면 None
+        except Exception:  # DB를 읽지 못함(잠금 시간 초과, 스키마 없음 등): 첫 확인 결과로 덮어쓴다
             logger.exception("저장된 단말기 상태를 읽지 못해 PENDING으로 시작합니다")
             saved = None
         initial_status = DeviceStatus(saved or DeviceStatus.PENDING)
@@ -181,6 +184,8 @@ class ConnectionMonitor:
                     db_version=db_version if db_version is not None else 0,  # 동기화 전이면 0
                     applied_level=applied_level,
                 )
+                if reply is None:  # 본문 없는 응답(204 등): 서버가 계약(8.2절)을 어긴 것
+                    raise ServerApiError(204, None, "heartbeat 응답에 본문이 없습니다")
                 status = reply.device_status
         except (ServerUnreachable, ServerTimeout) as error:
             self._failed(error, logging.DEBUG)
@@ -260,13 +265,10 @@ class ConnectionMonitor:
         메모리에 기억해 둔 값이 아니라 저장된 값과 비교한다. 질문 처리(D-17)처럼 다른 곳이 상태를
         바꿔도 다음 확인에서 서버가 알려 준 상태로 맞춘다. 확인 스레드에서 잠금 밖에서 부른다.
         다른 곳이 상태를 쓴 직후라면 그 값을 서버 응답으로 되돌릴 수 있지만, 다음 확인에서 다시 맞춰진다.
+        저장된 값이 깨졌으면 View가 None을 주므로 새 값으로 덮어쓰게 된다.
         """
         try:
-            try:
-                stored = self._settings.device_status
-            except ValueError:  # 저장된 값이 깨졌으면 새 값으로 덮어쓴다
-                stored = None
-            if stored != status:
+            if self._settings.device_status != status:
                 self._settings.device_status = status
         except Exception:
             if self._save_failing:

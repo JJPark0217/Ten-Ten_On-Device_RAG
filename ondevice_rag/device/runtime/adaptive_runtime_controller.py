@@ -32,8 +32,9 @@ class AdaptiveRuntimeController:
 
     운용 모드 결정(D-01)에 쓰는 것은 설계서 6.3절 코드와 같다.
     - settings.offline_locked: 오프라인 모드 고정 여부(bool, device_settings.offline_locked).
-      settings는 DeviceSettingsView(D-37)로, 질문마다 DB에서 읽는다. 읽지 못하거나 저장된 값이
-      bool이 아니면(sqlite3.Error, ValueError) 예외가 그대로 올라가며, 질문 처리(D-17)가 다룬다
+      settings는 DeviceSettingsView(D-37)로, 질문마다 DB에서 읽는다. 저장된 값이 깨졌으면 View가
+      경고를 남기고 True(고정)로 준다. DB 자체를 읽지 못하면 sqlite3.Error가 그대로 올라가며,
+      질문 처리(D-17)가 다룬다
     - connection_monitor.current(): LinkStatus. reachable(bool)과 device_status(DeviceStatus)를 쓴다
     """
 

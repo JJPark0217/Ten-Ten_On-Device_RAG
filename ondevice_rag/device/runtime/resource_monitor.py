@@ -144,7 +144,8 @@ class ResourceMonitor:
                 lambda: self._current is not None and self._current.window_start >= since,
                 timeout=timeout_s,
             )
-            return self._current.snapshot if found else None
+            current = self._current
+            return current.snapshot if found and current is not None else None
 
     def _run(self) -> None:
         """수집 루프. 처리 시간 때문에 주기가 밀리지 않도록 정해진 시각마다 수집한다."""
