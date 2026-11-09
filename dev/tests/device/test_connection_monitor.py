@@ -491,6 +491,28 @@ def test_corrupt_saved_status_starts_pending_and_is_overwritten():
     assert settings.device_status == ACTIVE
 
 
+class _StrictCorruptSettings(_CorruptStatusSettings):
+    """깨진 device_status에 ValueError를 내는 엄격한 settings(Repository를 그대로 감싼 경우 등)."""
+
+    @property
+    def device_status(self):
+        if self.corrupt:
+            raise ValueError("device_settings['device_status']='BOGUS'는 단말기 상태가 아닙니다")
+        return self._device_status
+
+    @device_status.setter
+    def device_status(self, value) -> None:
+        _CorruptStatusSettings.device_status.fset(self, value)
+
+
+def test_strict_settings_corrupt_status_is_still_overwritten():
+    settings = _StrictCorruptSettings()
+    monitor = _monitor(settings)  # 생성자는 예외를 잡아 PENDING으로 시작한다
+    monitor._check_once()
+    assert settings.status_writes == [ACTIVE]
+    assert settings.device_status == ACTIVE
+
+
 class _UnreadableSettings(_Settings):
     """DB 자체를 읽지 못하는 경우(잠금 시간 초과, 스키마 없음). View는 sqlite3.Error를 올린다."""
 
@@ -518,6 +540,17 @@ def test_empty_heartbeat_reply_counts_as_failure(caplog):
         monitor._check_once()
     assert not monitor.current().reachable
     assert "본문이 없습니다" in caplog.text
+
+
+def test_server_errors_with_different_status_are_each_logged(caplog):
+    # code가 없는 서버 오류라도 HTTP 상태가 다르면 다른 종류로 보고 각각 크게 남긴다(502 다음 204)
+    monitor = _monitor(api=_Api(ServerApiError(502, None, "bad gateway"), None))
+    with caplog.at_level(logging.WARNING):
+        monitor._check_once()
+        monitor._check_once()
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("bad gateway" in m for m in warned)
+    assert any("본문이 없습니다" in m for m in warned)
 
 
 class _SlowSaveSettings(_Settings):
