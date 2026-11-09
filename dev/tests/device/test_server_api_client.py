@@ -126,6 +126,27 @@ def test_제한_시간_초과는_ServerTimeout(exc):
         get_heartbeat(make_client(handler))
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.heartbeat(db_version=None),
+        lambda c: c.submit_query("", "cid-1"),
+    ],
+)
+def test_잘못된_인자는_요청을_보내기_전에_ValueError(call):
+    # 호출 측 프로그램 오류이므로 연결 예외로 감싸지 않고, 서버에도 보내지 않는다.
+    sent = []
+
+    def handler(req):
+        sent.append(req)
+        return httpx.Response(200, json=HEARTBEAT_JSON)
+
+    with pytest.raises(ValueError) as e:
+        call(make_client(handler))
+    assert not isinstance(e.value, (ServerUnreachable, ServerTimeout, ServerApiError))
+    assert sent == []
+
+
 def test_403_DEVICE_SUSPENDED는_DeviceRejected():
     body = {"code": "DEVICE_SUSPENDED", "message": "사용 중지"}
     with pytest.raises(DeviceRejected) as e:
