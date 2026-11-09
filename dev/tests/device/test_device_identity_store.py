@@ -102,7 +102,7 @@ def test_저장된_신원이_불완전하면_덮어쓰지_않고_오류를_낸�
     assert saved_settings(connect) == before
 
 
-def test_세_값은_한_트랜잭션으로_저장돼_일부만_남지_않는다(db_path, server):
+def test_신원_값은_한_트랜잭션으로_저장돼_일부만_남지_않는다(db_path, server):
     """저장 도중 실패하면 device_id만 남는 일이 없어야 한다."""
     from contextlib import contextmanager
 
@@ -110,7 +110,7 @@ def test_세_값은_한_트랜잭션으로_저장돼_일부만_남지_않는다(
         pass
 
     class FailingSettings(DeviceSettingsRepository):
-        def set_many(self, conn, values):
+        def set_if_absent(self, conn, values):
             conn.execute("INSERT INTO device_settings VALUES ('device_id', 'x')")
             raise Boom
 
@@ -241,3 +241,98 @@ def test_토큰을_ServerApiClient가_요청마다_읽어_간다(connect, server
     server.approved = True
     store.try_pickup_credential()
     assert store._api._auth_headers() == {"Authorization": "Bearer tok-1"}
+
+
+# ---------------------------------------------------------------- 실제 조건 확인 뒤 보완 (docs: D-15·16·37 실제 DB 조건 테스트 결과)
+
+def test_두_보관소가_동시에_처음_실행해도_device_id가_하나로_정해진다(connect, server):
+    """이슈 1. 둘 다 '없음'을 본 뒤에 저장하도록 읽기 뒤에 지연을 넣어 경합을 강제로 만든다."""
+    import threading
+    import time
+
+    class SlowRead(DeviceSettingsRepository):
+        def get_many(self, conn, keys):
+            result = super().get_many(conn, keys)
+            time.sleep(0.05)
+            return result
+
+    stores = []
+    for _ in range(2):
+        holder = {}
+        api = ServerApiClient("https://server.test", token_provider=lambda h=holder: h["s"].token,
+                              transport=httpx.MockTransport(server))
+        holder["s"] = DeviceIdentityStore(connect, api, device_name="pc-1", settings=SlowRead())
+        stores.append(holder["s"])
+
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def run(store):
+        barrier.wait()
+        try:
+            store.ensure_identity()
+        except Exception as e:  # pragma: no cover - 실패 시 원인 표시용
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(s,)) for s in stores]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    saved = saved_settings(connect)
+    assert stores[0].device_id == stores[1].device_id == saved["device_id"]
+    assert stores[0]._reg_secret == stores[1]._reg_secret == saved["reg_secret"]
+
+
+def test_등록_표시_저장에_실패해도_예외_없이_토큰_수령을_이어간다(connect, server):
+    """이슈 2. 서버 등록은 이미 끝났으므로 DB 오류를 호출 쪽(ConnectionMonitor)에 올리지 않는다."""
+
+    class RegisteredWriteFails(DeviceSettingsRepository):
+        def set_many(self, conn, values):
+            if "registered" in values:
+                raise sqlite3.OperationalError("database is locked")
+            super().set_many(conn, values)
+
+    api = ServerApiClient("https://server.test", transport=httpx.MockTransport(server))
+    store = DeviceIdentityStore(connect, api, device_name="pc-1", settings=RegisteredWriteFails())
+    server.approved = True
+    assert store.try_pickup_credential() is True
+    assert server.paths() == ["register", "credential"]
+    saved = saved_settings(connect)
+    assert saved["registered"] == "0"          # 저장은 실패했고
+    assert saved["device_token"] == "tok-1"    # 토큰 저장은 이어서 됐다
+
+
+def test_등록_표시_저장에_실패해도_같은_실행에서는_등록을_다시_보내지_않는다(connect, server):
+    class RegisteredWriteFails(DeviceSettingsRepository):
+        def set_many(self, conn, values):
+            if "registered" in values:
+                raise sqlite3.OperationalError("database is locked")
+            super().set_many(conn, values)
+
+    api = ServerApiClient("https://server.test", transport=httpx.MockTransport(server))
+    store = DeviceIdentityStore(connect, api, device_name="pc-1", settings=RegisteredWriteFails())
+    store.try_pickup_credential()
+    store.try_pickup_credential()
+    assert server.paths() == ["register", "credential", "credential"]
+
+
+@pytest.mark.parametrize("text, registered", [("1", True), ("TRUE", True), ("true", True), ("0", False), ("False", False)])
+def test_저장된_registered는_저장소_get_bool과_같은_규칙으로_읽는다(connect, server, text, registered):
+    """이슈 6. 'TRUE'를 미등록으로 읽어 등록을 다시 보내던 문제."""
+    with connect() as conn:
+        conn.executemany("INSERT INTO device_settings VALUES (?, ?)",
+                         [("device_id", "id-1"), ("reg_secret", "ab"), ("registered", text)])
+    make_store(connect, server).try_pickup_credential()
+    assert ("register" in server.paths()) is (not registered)
+
+
+def test_registered가_bool로_읽히지_않으면_조용히_넘기지_않고_오류(connect, server):
+    with connect() as conn:
+        conn.executemany("INSERT INTO device_settings VALUES (?, ?)",
+                         [("device_id", "id-1"), ("reg_secret", "ab"), ("registered", "yes")])
+    with pytest.raises(ValueError):
+        make_store(connect, server).ensure_identity()
+    assert server.calls == []

@@ -45,7 +45,7 @@ from contextlib import AbstractContextManager
 
 from ondevice_rag.device.models import ServerTimeout, ServerUnreachable
 from ondevice_rag.device.remote.server_api_client import ServerApiClient
-from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
+from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository, parse_bool
 
 logger = logging.getLogger(__name__)
 
@@ -102,27 +102,29 @@ class DeviceIdentityStore:
         """처음 실행이면 device_id(UUID)와 32바이트 reg_secret을 만들어 device_settings에 저장하고,
         이미 있으면 아무것도 바꾸지 않는다.
 
-        몇 번 불러도 같은 값이 유지돼야 한다(멱등)."""
+        몇 번 불러도 같은 값이 유지돼야 한다(멱등).
+        프로그램이 두 번 동시에 떠서 함께 처음 실행이 되어도 device_id는 하나로 정해진다:
+        "없을 때만 넣기"로 쓰고 DB에서 다시 읽으므로, 먼저 저장한 쪽의 값을 양쪽이 같이 쓴다."""
         with self._lock:
             if self._device_id is not None:
                 return
             if self._load():
                 return
             device_id = str(uuid.uuid4())
-            reg_secret = secrets.token_hex(32)  # 32바이트 (16진수 64자)
-            # 세 값은 한 트랜잭션으로 쓴다. 일부만 저장된 채 끊기면 다음 실행이 '깨짐'으로 판단하기 때문이다.
+            # 네 값은 한 트랜잭션으로 쓴다. 일부만 저장된 채 끊기면 다음 실행이 '깨짐'으로 판단하기 때문이다.
             with self._connect() as conn:
-                self._settings.set_many(conn, {
+                self._settings.set_if_absent(conn, {
                     KEY_DEVICE_ID: device_id,
-                    KEY_REG_SECRET: reg_secret,
+                    KEY_REG_SECRET: secrets.token_hex(32),  # 32바이트 (16진수 64자)
                     KEY_DEVICE_NAME: self._device_name,
                     KEY_REGISTERED: False,
                 })
-            self._device_id = device_id
-            self._reg_secret = reg_secret
-            self._registered = False
-            self._token = None
-            logger.info("단말기 신원을 새로 만들었습니다 (device_id=%s)", self._device_id)
+            if not self._load():
+                raise RuntimeError("단말기 신원을 저장했지만 다시 읽지 못했습니다")
+            if self._device_id == device_id:
+                logger.info("단말기 신원을 새로 만들었습니다 (device_id=%s)", self._device_id)
+            else:
+                logger.warning("동시에 실행된 다른 프로세스가 만든 단말기 신원을 씁니다 (device_id=%s)", self._device_id)
 
     # (D-16)
     def try_pickup_credential(self) -> bool:
@@ -134,7 +136,11 @@ class DeviceIdentityStore:
         호출 측(ConnectionMonitor)이 다음 주기에 다시 시도하게 한다.
 
         서버가 오류 응답을 보낸 경우(ServerApiError)는 그대로 올린다. 재시도로 해결되지 않을 수 있어
-        호출 측이 원인을 보고 판단해야 한다."""
+        호출 측이 원인을 보고 판단해야 한다.
+
+        서버 요청이 성공한 뒤의 DB 저장 실패(등록 표시, 토큰)는 예외로 올리지 않고 로그만 남긴다.
+        메모리 값은 유지되므로 이 실행 동안은 정상 동작한다. 신원을 처음 읽거나 만드는 단계(ensure_identity)의
+        DB 오류(sqlite3.Error)와 저장된 신원이 깨진 경우(ValueError)는 그대로 올린다."""
         with self._lock:
             self.ensure_identity()  # 재시작 직후에는 DB에 저장된 토큰을 먼저 읽어와야 한다
             if self._token is not None:
@@ -145,7 +151,12 @@ class DeviceIdentityStore:
                 if not self._registered:
                     self._api.register_device(self._device_id, self._device_name, self._reg_secret)
                     self._registered = True
-                    self._write({KEY_REGISTERED: True})  # 등록을 마쳤다는 표시. 다음부터 등록 요청을 다시 보내지 않는다.
+                    # 등록을 마쳤다는 표시. 다음부터 등록 요청을 다시 보내지 않는다.
+                    # 저장에 실패해도 서버에는 이미 등록됐으므로 토큰 수령을 이어 간다.
+                    try:
+                        self._write({KEY_REGISTERED: True})
+                    except sqlite3.Error:
+                        logger.warning("등록 표시를 DB에 저장하지 못했습니다. 재시작하면 등록 요청을 다시 보냅니다.")
                 reply = self._api.pickup_credential(self._device_id, self._reg_secret)
             except (ServerUnreachable, ServerTimeout) as error:
                 logger.debug("토큰 수령 실패, 다음 주기에 다시 시도합니다: %s", type(error).__name__)
@@ -169,7 +180,8 @@ class DeviceIdentityStore:
     def _load(self) -> bool:
         """저장된 값을 메모리로 읽는다. 저장된 신원이 있으면 True, 하나도 없으면(처음 실행) False.
 
-        일부만 있으면 ValueError. 다시 만들면 device_id가 바뀌어 서버에서 다른 단말기가 되므로 덮어쓰지 않는다."""
+        일부만 있거나 registered가 bool로 읽히지 않으면 ValueError.
+        다시 만들면 device_id가 바뀌어 서버에서 다른 단말기가 되므로 덮어쓰지 않는다."""
         with self._connect() as conn:
             saved = self._settings.get_many(
                 conn, [KEY_DEVICE_ID, KEY_REG_SECRET, KEY_REGISTERED, KEY_DEVICE_TOKEN]
@@ -182,7 +194,7 @@ class DeviceIdentityStore:
             raise ValueError("단말기 신원 설정이 불완전합니다 (device_id와 reg_secret 중 하나만 있음)")
         self._device_id = device_id
         self._reg_secret = reg_secret
-        self._registered = saved.get(KEY_REGISTERED, "0") in ("1", "true")
+        self._registered = parse_bool(saved.get(KEY_REGISTERED, "0"))   # 깨진 값이면 ValueError
         self._token = saved.get(KEY_DEVICE_TOKEN) or None
         return True
 
