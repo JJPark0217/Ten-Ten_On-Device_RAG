@@ -68,18 +68,23 @@ class _Api:
 
 
 class _Identity:
-    """DeviceIdentityStore 흉내. token은 ServerApiClient가 붙일 토큰이고, 수령에 성공하면 생긴다."""
+    """DeviceIdentityStore 흉내(PR #12와 같은 약속). 토큰이 있으면 서버에 묻지 않고 True를 준다.
+    없으면 정해 둔 서버 응답을 차례로 돌려주고, True면 토큰이 생긴다."""
 
     def __init__(self, *results, token="token") -> None:
         self._results = list(results) or [False]
         self.token = token
-        self.calls = 0
+        self.calls = 0         # try_pickup_credential 호출 수
+        self.server_calls = 0  # 그중 서버에 물은 수
 
     def try_pickup_credential(self) -> bool:
         self.calls += 1
+        if self.token is not None:  # 저장하지 못한 토큰이 있으면 실제 구현은 이때 다시 저장한다
+            return True
+        self.server_calls += 1
         result = _next(self._results)
         if result:
-            self.token = self.token or "token"
+            self.token = "token"
         return result
 
 
@@ -177,22 +182,22 @@ def test_pickup_failures_disconnect_too():
     assert not monitor.current().reachable
 
 
-def test_token_only_in_db_is_loaded_by_pickup_then_heartbeat():
-    # 재시작 직후: DB에는 토큰이 있지만 identity가 아직 읽어 오지 않아 token이 None이다.
-    # 수령 요청이 저장된 토큰을 읽어 True를 주면, 같은 확인 안에서 heartbeat를 보낸다.
+def test_identity_is_asked_every_check_then_heartbeat_follows():
+    # 토큰이 있어도 매번 신원 저장소에 묻는다. 실제 구현은 그때 저장하지 못한 토큰을 다시 저장하고,
+    # 재시작 직후에는 저장된 토큰을 읽어 온다(ServerApiClient도 같은 곳에서 토큰을 읽는다).
     api, identity = _Api(), _Identity(True, token=None)
     monitor = _monitor(api=api, identity=identity)
-    monitor._check_once()
-    assert (identity.calls, api.calls) == (1, [(57, 2)])
+    for _ in range(3):
+        monitor._check_once()
+    assert (identity.calls, identity.server_calls) == (3, 1)  # 서버에 물은 것은 처음 한 번뿐
+    assert api.calls == [(57, 2)] * 3
     assert monitor.current().reachable
-    monitor._check_once()
-    assert identity.calls == 1  # 토큰을 읽어 온 뒤에는 heartbeat만 보낸다
 
 
 def test_pickup_true_without_reaching_server_is_not_connected():
-    # 토큰을 DB에 저장하지 못해 수령 요청이 서버에 묻지 않고 True를 주는 경우에도,
-    # 서버가 꺼져 있으면 heartbeat가 실패하므로 '연결됨'이 되지 않는다.
-    monitor = _monitor(api=_Api(ServerUnreachable("x")), identity=_Identity(True, token=None))
+    # 신원 저장소는 토큰이 있으면 서버에 묻지 않고 True를 준다. 서버가 꺼져 있으면
+    # heartbeat가 실패하므로 '연결됨'이 되지 않는다.
+    monitor = _monitor(api=_Api(ServerUnreachable("x")))
     for _ in range(2):
         monitor._check_once()
         assert not monitor.current().reachable
@@ -498,7 +503,8 @@ def test_pause_does_not_wait_for_a_slow_status_save():
     settings.release.set()
     checker.join()
     assert waited < 0.5
-    assert not monitor.current().reachable  # 멈춘 뒤 늦게 끝난 확인은 반영하지 않는다
+    assert not monitor.current().reachable  # 멈춘 뒤 늦게 끝난 확인은 연결 상태에 반영하지 않는다
+    assert settings.status_writes == [ACTIVE]  # 서버가 알려 준 단말기 상태는 저장한다
 
 
 def test_unsynced_device_sends_db_version_zero():
@@ -546,6 +552,27 @@ def test_repeated_settings_read_failures_disconnect(caplog):
             monitor._check_once()
     assert not monitor.current().reachable
     assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1  # 크게는 한 번만
+
+
+def test_settings_failure_after_server_failures_is_still_logged_loudly(caplog):
+    # 서버 끊김이 이어지는 중(DEBUG)에 생긴 로컬 설정 오류도 놓치지 않게 남긴다
+    settings = _BrokenSettings()
+    monitor = _monitor(settings, _Api(ServerUnreachable("x")))
+    monitor._check_once()
+    monitor._check_once()
+    settings.broken = True
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    assert "설정을 읽지 못해" in caplog.text
+
+
+def test_invalid_token_after_server_failures_is_still_logged_loudly(caplog):
+    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "invalid token")
+    monitor = _monitor(api=_Api(ServerUnreachable("x"), error))
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+        monitor._check_once()
+    assert "관리자 확인이 필요합니다" in caplog.text
 
 
 def test_invalid_token_is_logged_as_needing_admin(caplog):
