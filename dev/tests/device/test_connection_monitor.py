@@ -360,11 +360,27 @@ class _BlockingApi(_Api):
 
     def __init__(self) -> None:
         super().__init__()
-        self.gate = threading.Event()
+        self.gate, self.entered = threading.Event(), threading.Event()
 
     def heartbeat(self, *, db_version, applied_level):
+        self.entered.set()
         self.gate.wait(5.0)
         return super().heartbeat(db_version=db_version, applied_level=applied_level)
+
+
+def test_status_reported_after_pause_is_saved_but_not_connected():
+    # heartbeat 응답을 기다리는 사이 오프라인 고정이 켜져도, 서버가 알려 준 단말기 상태는 저장하고
+    # 연결 상태(LinkStatus)에는 반영하지 않는다
+    settings, api = _Settings(), _BlockingApi()
+    monitor = _monitor(settings, api)
+    checker = threading.Thread(target=monitor._check_once)
+    checker.start()
+    assert api.entered.wait(1.0)
+    monitor.pause()
+    api.gate.set()
+    checker.join()
+    assert settings.status_writes == [ACTIVE]
+    assert not monitor.current().reachable
 
 
 def test_start_refuses_while_stuck_thread_is_still_running():
@@ -564,6 +580,15 @@ def test_settings_failure_after_server_failures_is_still_logged_loudly(caplog):
     with caplog.at_level(logging.ERROR):
         monitor._check_once()
     assert "설정을 읽지 못해" in caplog.text
+
+
+def test_alternating_failure_kinds_are_logged_once_each(caplog):
+    server_error = ServerApiError(500, None, "서버 오류")
+    monitor = _monitor(api=_Api(*[server_error, ServerUnreachable("x")] * 10))
+    with caplog.at_level(logging.WARNING):
+        for _ in range(20):
+            monitor._check_once()
+    assert len([r for r in caplog.records if "서버 오류" in r.getMessage()]) == 1
 
 
 def test_invalid_token_after_server_failures_is_still_logged_loudly(caplog):

@@ -71,7 +71,7 @@ class ConnectionMonitor:
         initial_status = DeviceStatus(saved or DeviceStatus.PENDING)
         self._current = LinkStatus(reachable=False, device_status=initial_status)
         self._failures = 0
-        self._failure_kind: tuple | None = None  # 이어지는 실패의 종류(같은 종류는 로그를 한 번만 크게)
+        self._failure_kinds: set[tuple] = set()  # 이번 연속 실패에서 이미 크게 남긴 실패 종류
         self._save_failing = False  # 상태 저장이 실패하는 중이면 True(로그를 한 번만 크게 남긴다)
         self._paused = False
         self._listeners: list[LinkListener] = []
@@ -111,7 +111,7 @@ class ConnectionMonitor:
         with self._lock:
             self._paused = True
             self._failures = 0
-            self._failure_kind = None
+            self._failure_kinds.clear()
             self._notify(self._swap(self._disconnected()))
 
     def stop(self, timeout_s: float = 3.0) -> None:
@@ -206,7 +206,7 @@ class ConnectionMonitor:
             if self._paused:  # 확인하는 사이에 오프라인 고정이 켜졌으면 결과를 버린다
                 return
             self._failures = 0
-            self._failure_kind = None
+            self._failure_kinds.clear()
             previous = self._current
             if reply is None:
                 new = LinkStatus(
@@ -229,16 +229,16 @@ class ConnectionMonitor:
             self._notify(changed)
 
     def _failed(self, error: Exception, level: int, note: str = "", exc_info: bool = False) -> None:
-        """연결 확인 실패. 연속 실패 중 같은 종류는 처음 한 번만 level로 남기고, 이어지는 것은 debug로 남긴다.
-        종류가 바뀌면(서버 끊김이 이어지는 중의 설정 읽기 실패·토큰 거절 등) 다시 level로 남긴다.
-        exc_info가 참이면 level로 남길 때 오류 위치(traceback)를 함께 남긴다."""
+        """연결 확인 실패. 연속 실패 중 종류마다 처음 한 번만 level로 남기고, 나머지는 debug로 남긴다.
+        서버 끊김이 이어지는 중에 새 종류(설정 읽기 실패·토큰 거절 등)가 나오면 그것도 level로 남긴다.
+        두 종류가 번갈아 나와도 종류마다 한 번이다. exc_info가 참이면 level로 남길 때 traceback을 함께 남긴다."""
         with self._lock:
             if self._paused:
                 return
             self._failures += 1
             kind = (type(error), getattr(error, "code", None), note)
-            loud = kind != self._failure_kind
-            self._failure_kind = kind
+            loud = kind not in self._failure_kinds
+            self._failure_kinds.add(kind)
             logger.log(
                 level if loud else logging.DEBUG,
                 "연결 확인 실패(%d회 연속): %s%s",
