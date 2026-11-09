@@ -2,7 +2,7 @@
 AdaptiveRuntimeController(ARC): 질문마다 운용 모드를 정하고(D-01), 처리 모드 판정에 쓸
 자원 스냅샷을 준다(D-02). 설계서 6.1~6.3절.
 
-관련 클래스: ResourceMonitor(D-05), ConnectionMonitor(D-07), DeviceSettingsRepository(D-37),
+관련 클래스: ResourceMonitor(D-05), ConnectionMonitor(D-07), DeviceSettingsView(D-37),
 생성 종료 시각을 알려 주는 LlamaCppEngine(C-30)
 """
 
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor  # D-07
     from ondevice_rag.device.runtime.resource_monitor import ResourceMonitor
     from ondevice_rag.device.storage.device_settings_repository import (  # D-37
-        DeviceSettingsRepository,
+        DeviceSettingsView,
     )
 
 logger = logging.getLogger(__name__)
@@ -31,13 +31,15 @@ class AdaptiveRuntimeController:
     """질문마다 운용 모드를 정하고, 처리 모드 판정에 쓸 자원 스냅샷을 준다.
 
     운용 모드 결정(D-01)에 쓰는 것은 설계서 6.3절 코드와 같다.
-    - settings.offline_locked: 오프라인 모드 고정 여부(bool, device_settings.offline_locked)
+    - settings.offline_locked: 오프라인 모드 고정 여부(bool, device_settings.offline_locked).
+      settings는 DeviceSettingsView(D-37)로, 질문마다 DB에서 읽는다. 읽지 못하거나 저장된 값이
+      bool이 아니면(sqlite3.Error, ValueError) 예외가 그대로 올라가며, 질문 처리(D-17)가 다룬다
     - connection_monitor.current(): LinkStatus. reachable(bool)과 device_status(DeviceStatus)를 쓴다
     """
 
     def __init__(
         self,
-        settings: DeviceSettingsRepository,
+        settings: DeviceSettingsView,
         connection_monitor: ConnectionMonitor,
         resource_monitor: ResourceMonitor,
         wait_limit_s: float = 2.0,

@@ -5,7 +5,7 @@ ConnectionMonitor: 5초마다 서버 heartbeat로 연결 상태·단말기 상�
 토큰이 없으면 heartbeat 대신 토큰 수령 요청으로 서버 연결과 승인 여부를 확인한다(5.5절 5번).
 heartbeat가 2회 연속 실패하면 '연결 끊김', 1회 성공하면 '연결됨'으로 바꾼다.
 
-관련 클래스: ServerApiClient(D-10~D-12), DeviceIdentityStore(D-16), DeviceSettingsRepository(D-37),
+관련 클래스: ServerApiClient(D-10~D-12), DeviceIdentityStore(D-15, D-16), DeviceSettingsView(D-37),
 연결 상태를 쓰는 AdaptiveRuntimeController(D-01)·DeviceSyncAgent(D-21)·단말기 화면
 """
 
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from ondevice_rag.device.remote.device_identity_store import DeviceIdentityStore  # D-15, D-16
     from ondevice_rag.device.remote.server_api_client import ServerApiClient  # D-10~D-14
     from ondevice_rag.device.storage.device_settings_repository import (  # D-37
-        DeviceSettingsRepository,
+        DeviceSettingsView,
     )
     from ondevice_rag.ragcore.domain.api_schemas import HeartbeatReply
 
@@ -39,14 +39,18 @@ class ConnectionMonitor:
 
     다른 담당 항목에서 쓰는 것(설계서 이름 그대로):
     - api.heartbeat(db_version=, applied_level=) -> HeartbeatReply (D-12)
-    - identity.try_pickup_credential() -> bool: 승인 전이면 False, 토큰을 받으면 True (D-16)
-    - settings.device_token·db_version·applied_level 읽기, settings.device_status 읽기·쓰기
-      (D-37, device_settings 테이블). db_version이 없으면(동기화 전) 0으로 보낸다
+    - identity.token: 지금 가진 토큰. 없으면 None. ServerApiClient의 token_provider와 같은 출처여야
+      한다(D-15, D-16). DB에 토큰이 있어도 아직 읽어 오지 않았으면 None이며, 그때는 토큰 수령 요청이
+      저장된 토큰을 읽어 온다
+    - identity.try_pickup_credential() -> bool: 승인 전이면 False, 토큰을 받았거나 이미 있으면 True (D-16).
+      서버에 닿지 못하면 ServerUnreachable·ServerTimeout을 올려야 연결 실패로 센다
+    - settings(DeviceSettingsView, D-37): db_version·applied_level 읽기, device_status 읽기·쓰기.
+      속성마다 DB를 읽고 쓰므로 실패할 수 있다. db_version이 없으면(동기화 전) 0으로 보낸다
     """
 
     def __init__(
         self,
-        settings: DeviceSettingsRepository,
+        settings: DeviceSettingsView,
         api: ServerApiClient,
         identity: DeviceIdentityStore,
         interval_s: float = 5.0,  # device.heartbeat_interval_s
@@ -59,10 +63,15 @@ class ConnectionMonitor:
         self._failures_to_disconnect = failures_to_disconnect
 
         # 처음 실행해 아직 확인하지 못했으면 PENDING(D-08). 연결은 확인 전이므로 끊김으로 시작한다.
-        self._saved_status = settings.device_status  # 저장된 값. 한 번도 확인하지 않았으면 None
-        initial_status = DeviceStatus(self._saved_status or DeviceStatus.PENDING)
+        try:
+            saved = settings.device_status  # 한 번도 확인하지 않았으면 None
+        except Exception:  # 저장된 값이 깨졌거나 DB를 읽지 못함: 첫 확인 결과로 덮어쓴다
+            logger.exception("저장된 단말기 상태를 읽지 못해 PENDING으로 시작합니다")
+            saved = None
+        initial_status = DeviceStatus(saved or DeviceStatus.PENDING)
         self._current = LinkStatus(reachable=False, device_status=initial_status)
         self._failures = 0
+        self._save_failing = False  # 상태 저장이 실패하는 중이면 True(로그를 한 번만 크게 남긴다)
         self._paused = False
         self._listeners: list[LinkListener] = []
         # 상태 교체와 알림을 한 줄로 세워, 알림이 상태가 바뀐 순서대로 나가게 한다.
@@ -149,25 +158,28 @@ class ConnectionMonitor:
 
     def _check_once(self) -> None:
         """서버에 한 번 물어보고 결과를 반영한다."""
-        try:  # 로컬 설정을 못 읽은 것은 서버 연결 실패가 아니므로 따로 처리한다
-            token = self._settings.device_token
+        try:
             db_version = self._settings.db_version
             applied_level = self._settings.applied_level
-        except Exception:
-            logger.exception("단말기 설정을 읽지 못해 이번 연결 확인을 건너뜁니다")
+        except Exception as error:
+            # 서버 탓은 아니지만 연결을 확인하지 못한 것은 같으므로 연속 실패로 센다. 한 번이면 연결
+            # 상태를 그대로 두고, 계속되면 끊김으로 바꿔 '연결됨'이 확인 없이 남지 않게 한다.
+            self._failed(error, logging.ERROR, "단말기 설정을 읽지 못해 연결을 확인하지 못했습니다", exc_info=True)
             return
 
         reply: HeartbeatReply | None = None
         try:
-            if token:
+            # 토큰 유무는 heartbeat에 토큰을 붙이는 ServerApiClient와 같은 곳(identity)에서 본다.
+            if self._identity.token is None and not self._identity.try_pickup_credential():
+                status = DeviceStatus.PENDING  # 서버가 아직 승인 전이라고 답했다(5.5절)
+            else:
+                # 토큰이 있거나 방금 받았다. 토큰 수령은 서버에 묻지 않고 True를 줄 수도 있으므로
+                # (재시작 뒤 저장된 토큰을 읽어 온 경우 등) heartbeat 응답으로 연결과 상태를 판정한다.
                 reply = self._api.heartbeat(
                     db_version=db_version if db_version is not None else 0,  # 동기화 전이면 0
                     applied_level=applied_level,
                 )
                 status = reply.device_status
-            else:  # 승인 전: 토큰 수령 요청으로 연결과 승인 여부를 확인한다(5.5절)
-                approved = self._identity.try_pickup_credential()
-                status = DeviceStatus.ACTIVE if approved else DeviceStatus.PENDING
         except (ServerUnreachable, ServerTimeout) as error:
             self._failed(error, logging.DEBUG)
             return
@@ -181,14 +193,16 @@ class ConnectionMonitor:
         except Exception as error:
             self._failed(error, logging.WARNING)
             return
-        self._succeeded(DeviceStatus(status), reply)
+        status = DeviceStatus(status)
+        if not self._paused:  # DB 쓰기는 잠금 밖에서 한다(pause()와 알림이 DB 잠금을 기다리지 않게)
+            self._save_status(status)
+        self._succeeded(status, reply)
 
     def _succeeded(self, status: DeviceStatus, reply: HeartbeatReply | None) -> None:
         with self._lock:
             if self._paused:  # 확인하는 사이에 오프라인 고정이 켜졌으면 결과를 버린다
                 return
             self._failures = 0
-            self._save_status(status)
             previous = self._current
             if reply is None:
                 new = LinkStatus(
@@ -210,18 +224,21 @@ class ConnectionMonitor:
                 logger.info("서버에 연결되었습니다")
             self._notify(changed)
 
-    def _failed(self, error: Exception, level: int, note: str = "") -> None:
-        """연결 확인 실패. 연속 실패의 첫 번째만 level로 남기고, 이어지는 실패는 debug로 남긴다."""
+    def _failed(self, error: Exception, level: int, note: str = "", exc_info: bool = False) -> None:
+        """연결 확인 실패. 연속 실패의 첫 번째만 level로 남기고, 이어지는 실패는 debug로 남긴다.
+        exc_info가 참이면 첫 번째 로그에 오류 위치(traceback)를 함께 남긴다."""
         with self._lock:
             if self._paused:
                 return
             self._failures += 1
+            first = self._failures == 1
             logger.log(
-                level if self._failures == 1 else logging.DEBUG,
-                "서버 연결 확인 실패(%d회 연속): %s%s",
+                level if first else logging.DEBUG,
+                "연결 확인 실패(%d회 연속): %s%s",
                 self._failures,
                 error,
                 f" ({note})" if note else "",
+                exc_info=error if (exc_info and first) else None,
             )
             changed = None
             if self._failures >= self._failures_to_disconnect:
@@ -230,18 +247,29 @@ class ConnectionMonitor:
                     logger.info("서버 연결이 끊겼습니다")
             self._notify(changed)
 
-    # ------------------------------------------------------------ 내부 보조 (잠금 안에서 부른다)
-
     def _save_status(self, status: DeviceStatus) -> None:
-        """D-08: 마지막으로 확인한 단말기 상태를 저장한다. 실패하면 다음 확인 때 다시 저장한다."""
-        if status == self._saved_status:
-            return
+        """D-08: 확인한 단말기 상태가 저장된 값과 다르면 저장한다. 실패하면 다음 확인 때 다시 저장한다.
+
+        메모리에 기억해 둔 값이 아니라 저장된 값과 비교한다. 질문 처리(D-17)처럼 다른 곳이 상태를
+        바꿔도 다음 확인에서 서버가 알려 준 상태로 맞춘다. 확인 스레드에서 잠금 밖에서 부른다.
+        """
         try:
-            self._settings.device_status = status
+            try:
+                stored = self._settings.device_status
+            except ValueError:  # 저장된 값이 깨졌으면 새 값으로 덮어쓴다
+                stored = None
+            if stored != status:
+                self._settings.device_status = status
         except Exception:
-            logger.exception("단말기 상태(%s)를 저장하지 못했습니다. 다음 확인 때 다시 저장합니다", status)
+            if self._save_failing:
+                logger.debug("단말기 상태(%s)를 다시 저장하지 못했습니다", status, exc_info=True)
+            else:
+                logger.exception("단말기 상태(%s)를 저장하지 못했습니다. 다음 확인 때 다시 저장합니다", status)
+            self._save_failing = True
             return
-        self._saved_status = status
+        self._save_failing = False
+
+    # ------------------------------------------------------------ 내부 보조 (잠금 안에서 부른다)
 
     def _disconnected(self) -> LinkStatus:
         """끊긴 상태. 단말기 상태와 서버 DB 버전은 마지막 값을 남긴다."""

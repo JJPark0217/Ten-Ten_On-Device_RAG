@@ -39,10 +39,9 @@ def _next(results: list):
 
 
 class _Settings:
-    """device_settings 흉내. device_status를 쓸 때마다 기록한다."""
+    """DeviceSettingsView 흉내. device_status를 쓸 때마다 기록한다."""
 
-    def __init__(self, device_token="token", device_status=None, db_version=57, applied_level=2):
-        self.device_token = device_token
+    def __init__(self, device_status=None, db_version=57, applied_level=2):
         self.db_version = db_version
         self.applied_level = applied_level
         self._device_status = device_status
@@ -69,13 +68,19 @@ class _Api:
 
 
 class _Identity:
-    def __init__(self, *results) -> None:
+    """DeviceIdentityStore 흉내. token은 ServerApiClient가 붙일 토큰이고, 수령에 성공하면 생긴다."""
+
+    def __init__(self, *results, token="token") -> None:
         self._results = list(results) or [False]
+        self.token = token
         self.calls = 0
 
     def try_pickup_credential(self) -> bool:
         self.calls += 1
-        return _next(self._results)
+        result = _next(self._results)
+        if result:
+            self.token = self.token or "token"
+        return result
 
 
 def _monitor(settings=None, api=None, identity=None, interval_s=5.0) -> ConnectionMonitor:
@@ -150,23 +155,48 @@ def test_server_error_reply_counts_as_failure(caplog):
 
 
 def test_no_token_checks_by_credential_pickup():
-    settings, api, identity = _Settings(device_token=None), _Api(), _Identity(False, True)
+    settings, api, identity = _Settings(), _Api(), _Identity(False, True, token=None)
     monitor = _monitor(settings, api, identity)
 
     monitor._check_once()  # 승인 전
     assert monitor.current() == LinkStatus(True, PENDING)
     assert api.calls == []
 
-    monitor._check_once()  # 승인되어 토큰을 받음
-    assert monitor.current().device_status is ACTIVE
+    monitor._check_once()  # 승인되어 토큰을 받음: 같은 확인 안에서 heartbeat로 상태를 받는다
+    assert monitor.current() == LinkStatus(True, ACTIVE, server_db_version=57)
+    assert api.calls == [(57, 2)]
     assert settings.status_writes == [PENDING, ACTIVE]
 
 
 def test_pickup_failures_disconnect_too():
-    monitor = _monitor(_Settings(device_token=None), identity=_Identity(True, ServerUnreachable("x")))
-    for _ in range(3):
-        monitor._check_once()
+    monitor = _monitor(identity=_Identity(False, ServerUnreachable("x"), token=None))
+    monitor._check_once()
+    assert monitor.current().reachable
+    monitor._check_once()
+    monitor._check_once()
     assert not monitor.current().reachable
+
+
+def test_token_only_in_db_is_loaded_by_pickup_then_heartbeat():
+    # 재시작 직후: DB에는 토큰이 있지만 identity가 아직 읽어 오지 않아 token이 None이다.
+    # 수령 요청이 저장된 토큰을 읽어 True를 주면, 같은 확인 안에서 heartbeat를 보낸다.
+    api, identity = _Api(), _Identity(True, token=None)
+    monitor = _monitor(api=api, identity=identity)
+    monitor._check_once()
+    assert (identity.calls, api.calls) == (1, [(57, 2)])
+    assert monitor.current().reachable
+    monitor._check_once()
+    assert identity.calls == 1  # 토큰을 읽어 온 뒤에는 heartbeat만 보낸다
+
+
+def test_pickup_true_without_reaching_server_is_not_connected():
+    # 토큰을 DB에 저장하지 못해 수령 요청이 서버에 묻지 않고 True를 주는 경우에도,
+    # 서버가 꺼져 있으면 heartbeat가 실패하므로 '연결됨'이 되지 않는다.
+    monitor = _monitor(api=_Api(ServerUnreachable("x")), identity=_Identity(True, token=None))
+    for _ in range(2):
+        monitor._check_once()
+        assert not monitor.current().reachable
+    assert monitor._failures == 2
 
 
 # ---------------------------------------------------------------- D-09 알림·멈춤
@@ -393,6 +423,84 @@ def test_status_save_failure_is_retried_next_time(caplog):
     assert settings.status_writes == [ACTIVE]
 
 
+def test_status_save_failures_are_logged_loudly_once(caplog):
+    settings = _FlakySettings(fail_writes=3)
+    monitor = _monitor(settings)
+    with caplog.at_level(logging.ERROR):
+        for _ in range(3):
+            monitor._check_once()
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR and "저장하지 못했습니다" in r.getMessage()]
+    assert len(errors) == 1
+
+
+def test_status_changed_elsewhere_is_restored_from_server():
+    # 질문 처리(D-17)가 403을 받아 SUSPENDED를 저장했는데 다음 heartbeat가 ACTIVE면 다시 맞춘다.
+    # 메모리에 기억한 값이 아니라 저장된 값과 비교하므로 놓치지 않는다.
+    settings = _Settings(device_status="ACTIVE")
+    monitor = _monitor(settings, _Api(_reply(ACTIVE)))
+    monitor._check_once()
+    settings.device_status = SUSPENDED  # 다른 곳에서 바꿈
+    monitor._check_once()
+    assert settings.device_status == ACTIVE
+    assert settings.status_writes == [SUSPENDED, ACTIVE]
+
+
+class _CorruptStatusSettings(_Settings):
+    """저장된 device_status가 깨져 읽으면 ValueError(DeviceSettingsView와 같음). 새로 쓰면 고쳐진다."""
+
+    corrupt = True
+
+    @property
+    def device_status(self):
+        if self.corrupt:
+            raise ValueError("device_settings['device_status']='FOO'는 단말기 상태가 아닙니다")
+        return self._device_status
+
+    @device_status.setter
+    def device_status(self, value) -> None:
+        self.corrupt = False
+        _Settings.device_status.fset(self, value)
+
+
+def test_corrupt_saved_status_starts_pending_and_is_overwritten(caplog):
+    settings = _CorruptStatusSettings()
+    with caplog.at_level(logging.ERROR):
+        monitor = _monitor(settings)  # 시작할 때 멈추지 않는다
+    assert monitor.current().device_status is PENDING
+    assert "PENDING으로 시작" in caplog.text
+    monitor._check_once()
+    assert settings.status_writes == [ACTIVE]  # 서버가 알려 준 상태로 고쳐 쓴다
+
+
+class _SlowSaveSettings(_Settings):
+    """device_status 쓰기가 release될 때까지 멈춘다(다른 연결이 DB 쓰기 잠금을 잡고 있음)."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    @_Settings.device_status.setter
+    def device_status(self, value) -> None:
+        self.entered.set()
+        self.release.wait(2.0)
+        _Settings.device_status.fset(self, value)
+
+
+def test_pause_does_not_wait_for_a_slow_status_save():
+    settings = _SlowSaveSettings()
+    monitor = _monitor(settings)
+    checker = threading.Thread(target=monitor._check_once)
+    checker.start()
+    assert settings.entered.wait(1.0)
+    started = time.monotonic()
+    monitor.pause()  # 상태 저장은 잠금 밖이므로 DB를 기다리지 않는다
+    waited = time.monotonic() - started
+    settings.release.set()
+    checker.join()
+    assert waited < 0.5
+    assert not monitor.current().reachable  # 멈춘 뒤 늦게 끝난 확인은 반영하지 않는다
+
+
 def test_unsynced_device_sends_db_version_zero():
     api = _Api()
     _monitor(_Settings(db_version=None, applied_level=None), api)._check_once()
@@ -400,31 +508,44 @@ def test_unsynced_device_sends_db_version_zero():
 
 
 class _BrokenSettings(_Settings):
-    """device_token 읽기가 실패하는 설정(DB 잠김 흉내)."""
+    """db_version 읽기가 실패하는 설정(DB 잠김·깨진 값 흉내)."""
 
     broken = False
 
     @property
-    def device_token(self):
+    def db_version(self):
         if self.broken:
             raise RuntimeError("database is locked")
-        return "token"
+        return 57
 
-    @device_token.setter
-    def device_token(self, value) -> None:
+    @db_version.setter
+    def db_version(self, value) -> None:
         pass
 
 
-def test_settings_read_failure_is_not_a_connection_failure(caplog):
+def test_one_settings_read_failure_keeps_connection(caplog):
     settings = _BrokenSettings()
     monitor = _monitor(settings)
     monitor._check_once()
     settings.broken = True
     with caplog.at_level(logging.ERROR):
         monitor._check_once()
-        monitor._check_once()
-    assert monitor.current().reachable  # 서버 탓이 아니므로 끊김으로 바꾸지 않는다
+    assert monitor.current().reachable  # 한 번은 그대로 둔다
     assert "설정을 읽지 못해" in caplog.text
+    assert caplog.records[-1].exc_info is not None  # 첫 실패는 원인 위치를 남긴다
+
+
+def test_repeated_settings_read_failures_disconnect(caplog):
+    # 설정을 계속 읽지 못하면 연결을 확인할 수 없으므로 '연결됨'을 그대로 두지 않는다
+    settings = _BrokenSettings()
+    monitor = _monitor(settings)
+    monitor._check_once()
+    settings.broken = True
+    with caplog.at_level(logging.ERROR):
+        for _ in range(3):
+            monitor._check_once()
+    assert not monitor.current().reachable
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1  # 크게는 한 번만
 
 
 def test_invalid_token_is_logged_as_needing_admin(caplog):
