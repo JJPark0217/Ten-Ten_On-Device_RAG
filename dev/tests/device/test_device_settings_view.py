@@ -166,6 +166,12 @@ def test_get_many는_깨진_값에_속성과_같은_값을_돌려주고_경고�
     put(connect, db_version="abc", offline_locked="maybe", device_status="FOO", device_token="")
     with caplog.at_level(logging.WARNING, logger=REPO_LOGGER):
         got = view.get_many(*ALL_NAMES)
+    # 경고는 get_many 자신이 남겨야 한다(속성을 읽기 전에 센다)
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 3
+    assert any("db_version" in m and "abc" in m for m in warned)
+    assert any("offline_locked" in m and "maybe" in m for m in warned)
+    assert any("device_status" in m and "FOO" in m for m in warned)
     assert got == {"offline_locked": True, "device_token": None, "db_version": None,
                    "applied_level": None, "device_status": None}
     assert got == {n: getattr(view, n) for n in ALL_NAMES}
@@ -208,6 +214,24 @@ def test_get_many는_두_값을_한_문장으로_읽어_사이에_다른_쓰기�
 
     DeviceSettingsView(tracing).get_many("db_version", "applied_level")
     assert len([q for q in statements if q.lstrip().upper().startswith("SELECT")]) == 1
+
+
+def test_get_many는_SELECT_단계의_DB_오류도_삼키지_않는다():
+    """연결은 열리지만 읽기에서 실패하는 경우(테이블 없음 등). 연결 열기 실패만 보면 이 경우를 놓친다."""
+
+    @contextmanager
+    def empty_db():
+        conn = sqlite3.connect(":memory:")
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    view = DeviceSettingsView(empty_db)
+    with pytest.raises(sqlite3.OperationalError):
+        view.get_many("db_version", "applied_level")
+    with pytest.raises(sqlite3.OperationalError):   # 속성과 같은 동작
+        view.db_version
 
 
 def test_get_many는_DB를_읽지_못하면_오류를_올린다():
