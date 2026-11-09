@@ -451,3 +451,63 @@ def test_저장하기_전에_재시작하면_토큰을_잃는다_알려진_한�
     restarted = make_store(connect, server)
     assert restarted.try_pickup_credential() is False
     assert restarted.token is None
+
+
+# ---------------------------------------------------------------- 깨진 저장값을 읽다 실패해도 반쪽 상태로 남지 않는다 (PR #7 작성자 검토 3-2)
+
+def put_identity(connect, **values):
+    with connect() as conn:
+        conn.executemany("INSERT INTO device_settings VALUES (?, ?)", list(values.items()))
+
+
+def test_깨진_registered는_ensure_identity를_몇_번_불러도_계속_오류다(connect, server):
+    """첫 호출만 오류를 내고 이후에는 반쪽 상태로 통과하던 문제."""
+    put_identity(connect, device_id="dev-1", reg_secret="ab", registered="maybe", device_token="tok-1")
+    store = make_store(connect, server)
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            store.ensure_identity()
+
+
+def test_읽기에_실패하면_메모리에_아무것도_남기지_않는다(connect, server):
+    put_identity(connect, device_id="dev-1", reg_secret="ab", registered="maybe", device_token="tok-1")
+    store = make_store(connect, server)
+    with pytest.raises(ValueError):
+        store.ensure_identity()
+    assert store.device_id is None
+    assert store.token is None
+    assert store._reg_secret is None
+
+
+def test_깨진_registered에서는_등록_요청을_다시_보내지_않고_계속_오류다(connect, server):
+    """반쪽 상태에서는 토큰을 모르는 채 register를 다시 보내 ACTIVE 단말기가 PENDING이 되던 문제."""
+    put_identity(connect, device_id="dev-1", reg_secret="ab", registered="maybe", device_token="tok-1")
+    store = make_store(connect, server)
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            store.try_pickup_credential()
+    assert server.calls == []
+
+
+def test_값이_고쳐지면_다음_호출에서_토큰까지_정상으로_읽는다(connect, server):
+    put_identity(connect, device_id="dev-1", reg_secret="ab", registered="maybe", device_token="tok-1")
+    store = make_store(connect, server)
+    with pytest.raises(ValueError):
+        store.ensure_identity()
+
+    with connect() as conn:
+        conn.execute("UPDATE device_settings SET value = '1' WHERE key = 'registered'")
+    assert store.try_pickup_credential() is True
+    assert store.device_id == "dev-1"
+    assert store.token == "tok-1"
+    assert server.calls == []          # 등록도, 수령 요청도 보내지 않았다
+
+
+def test_device_id만_있는_불완전한_신원도_계속_오류이고_반쪽으로_남지_않는다(connect, server):
+    put_identity(connect, device_id="dev-1")
+    store = make_store(connect, server)
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            store.ensure_identity()
+    assert store.device_id is None
+    assert server.calls == []

@@ -204,7 +204,11 @@ class DeviceIdentityStore:
         """저장된 값을 메모리로 읽는다. 저장된 신원이 있으면 True, 하나도 없으면(처음 실행) False.
 
         일부만 있거나 registered가 bool로 읽히지 않으면 ValueError.
-        다시 만들면 device_id가 바뀌어 서버에서 다른 단말기가 되므로 덮어쓰지 않는다."""
+        다시 만들면 device_id가 바뀌어 서버에서 다른 단말기가 되므로 덮어쓰지 않는다.
+
+        모든 값을 검증한 뒤에 한꺼번에 메모리에 넣는다. 도중에 예외가 나면 아무것도 넣지 않으므로
+        다음 호출이 처음부터 다시 읽고 같은 오류를 낸다. 일부만 넣은 채 남으면 ensure_identity()가
+        "이미 읽음"으로 보고 통과해, 토큰을 모르는 채 등록 요청을 다시 보내게 된다."""
         with self._connect() as conn:
             saved = self._settings.get_many(
                 conn, [KEY_DEVICE_ID, KEY_REG_SECRET, KEY_REGISTERED, KEY_DEVICE_TOKEN]
@@ -215,10 +219,14 @@ class DeviceIdentityStore:
             return False
         if not device_id or not reg_secret:
             raise ValueError("단말기 신원 설정이 불완전합니다 (device_id와 reg_secret 중 하나만 있음)")
+        registered = parse_bool(saved.get(KEY_REGISTERED, "0"))   # 깨진 값이면 ValueError. 메모리에 넣기 전에 검증을 끝낸다
+        token = saved.get(KEY_DEVICE_TOKEN) or None
+
         self._device_id = device_id
         self._reg_secret = reg_secret
-        self._registered = parse_bool(saved.get(KEY_REGISTERED, "0"))   # 깨진 값이면 ValueError
-        self._token = saved.get(KEY_DEVICE_TOKEN) or None
+        self._registered = registered
+        self._token = token
+        self._token_unsaved = False
         return True
 
     def _write(self, values: dict[str, str | bool]) -> None:
