@@ -44,7 +44,8 @@ class ConnectionMonitor:
       없으면 등록·토큰 수령을 요청해 받았으면 True, 승인 전이면 False. 서버에 닿지 못하면
       ServerUnreachable·ServerTimeout을 올려야 연결 실패로 센다. heartbeat에 토큰을 붙이는
       ServerApiClient도 같은 신원 저장소에서 토큰을 읽는다(token_provider)
-    - settings(DeviceSettingsView, D-37): db_version·applied_level 읽기, device_status 읽기·쓰기.
+    - settings(DeviceSettingsView, D-37): db_version·applied_level은 get_many로 같은 시점에 함께 읽고,
+      device_status는 속성으로 읽고 쓴다.
       db_version이 없으면(동기화 전) 0으로 보낸다. 저장된 값이 깨졌으면 View가 경고와 함께 None을
       주고, DB 자체를 읽거나 쓰지 못하면 sqlite3.Error를 올린다. WAL이라 읽기는 쓰기 잠금에 막히지
       않지만, 상태가 바뀌어 저장해야 할 때는 다른 연결이 쓰기 잠금을 쥐고 있으면 그 연결의 busy
@@ -165,8 +166,10 @@ class ConnectionMonitor:
     def _check_once(self) -> None:
         """서버에 한 번 물어보고 결과를 반영한다."""
         try:
-            db_version = self._settings.db_version
-            applied_level = self._settings.applied_level
+            # 두 값을 한 번에 읽어 같은 시점의 값을 보낸다. 따로 읽으면 그 사이에 동기화(D-25)가 두 값을
+            # 함께 바꿀 때 한 번도 함께 있던 적 없는 조합이 서버로 갈 수 있다.
+            values = self._settings.get_many("db_version", "applied_level")
+            db_version, applied_level = values["db_version"], values["applied_level"]
         except Exception as error:
             # 서버 탓은 아니지만 연결을 확인하지 못한 것은 같으므로 연속 실패로 센다. 한 번이면 연결
             # 상태를 그대로 두고, 계속되면 끊김으로 바꿔 '연결됨'이 확인 없이 남지 않게 한다.

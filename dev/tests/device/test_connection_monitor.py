@@ -57,6 +57,10 @@ class _Settings:
         self._device_status = value
         self.status_writes.append(value)
 
+    def get_many(self, *names):
+        """View.get_many 흉내: 여러 속성을 한 번에 읽는다(실제 View는 한 연결·한 SELECT)."""
+        return {name: getattr(self, name) for name in names}
+
 
 class _Api:
     def __init__(self, *results) -> None:
@@ -581,6 +585,33 @@ def test_pause_does_not_wait_for_a_slow_status_save():
     assert waited < 0.5
     assert not monitor.current().reachable  # 멈춘 뒤 늦게 끝난 확인은 연결 상태에 반영하지 않는다
     assert settings.status_writes == [ACTIVE]  # 서버가 알려 준 단말기 상태는 저장한다
+
+
+class _SnapshotOnlySettings(_Settings):
+    """db_version·applied_level을 속성으로 따로 읽으면 실패한다. get_many로만 읽을 수 있다."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.get_many_calls: list[tuple[str, ...]] = []
+        self._snapshot = {"db_version": self.__dict__.pop("db_version"),
+                          "applied_level": self.__dict__.pop("applied_level")}
+
+    def __getattr__(self, name):
+        if name in ("db_version", "applied_level"):
+            raise AssertionError(f"{name}을 따로 읽었습니다(get_many로 함께 읽어야 함)")
+        raise AttributeError(name)
+
+    def get_many(self, *names):
+        self.get_many_calls.append(names)
+        return {name: self._snapshot[name] for name in names}
+
+
+def test_db_version_and_applied_level_are_read_together():
+    # 두 값은 한 번에 읽어야 같은 시점의 값이 된다(D-25 전환과 겹쳐도 섞인 조합을 보내지 않게)
+    settings, api = _SnapshotOnlySettings(db_version=61, applied_level=3), _Api()
+    _monitor(settings, api)._check_once()
+    assert settings.get_many_calls == [("db_version", "applied_level")]
+    assert api.calls == [(61, 3)]
 
 
 def test_unsynced_device_sends_db_version_zero():
