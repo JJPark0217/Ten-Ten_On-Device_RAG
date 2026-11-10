@@ -167,7 +167,7 @@ def test_get_many는_깨진_값에_속성과_같은_값을_돌려주고_경고�
     with caplog.at_level(logging.WARNING, logger=REPO_LOGGER):
         got = view.get_many(*ALL_NAMES)
     # 경고는 get_many 자신이 남겨야 한다(속성을 읽기 전에 센다)
-    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and r.name == REPO_LOGGER]
     assert len(warned) == 3
     assert any("db_version" in m and "abc" in m for m in warned)
     assert any("offline_locked" in m and "maybe" in m for m in warned)
@@ -176,6 +176,13 @@ def test_get_many는_깨진_값에_속성과_같은_값을_돌려주고_경고�
                    "applied_level": None, "device_status": None}
     assert got == {n: getattr(view, n) for n in ALL_NAMES}
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 3   # 같은 값은 속성으로 다시 읽어도 늘지 않는다
+
+
+def test_get_many는_소문자_device_status도_속성과_같게_깨진_값으로_본다(connect, view):
+    """저장값 'active'는 속성이 None(+경고)이므로 get_many도 같아야 한다(대소문자를 몰래 고쳐 읽지 않는다)."""
+    put(connect, device_status="active")
+    assert view.get_many("device_status") == {"device_status": None}
+    assert view.get_many("device_status") == {"device_status": view.device_status}
 
 
 def test_get_many는_깨진_하나가_다른_값을_막지_않는다(connect, view):
@@ -228,9 +235,9 @@ def test_get_many는_SELECT_단계의_DB_오류도_삼키지_않는다():
             conn.close()
 
     view = DeviceSettingsView(empty_db)
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
         view.get_many("db_version", "applied_level")
-    with pytest.raises(sqlite3.OperationalError):   # 속성과 같은 동작
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):   # 속성과 같은 동작
         view.db_version
 
 
