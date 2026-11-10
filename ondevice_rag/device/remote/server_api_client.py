@@ -9,6 +9,16 @@
     ServerApiError      서버의 오류 응답, 또는 응답 본문 해석 실패
     DeviceRejected      403 DEVICE_SUSPENDED (ServerApiError의 하위)
 
+잘못된 인자는 요청 모델을 만드는 메서드에서만 클라이언트가 먼저 잡는다
+(register_device, pickup_credential, heartbeat, submit_query. 예: heartbeat(db_version=None), submit_query("")).
+요청 모델 검증에서 pydantic ValidationError(ValueError의 하위)로 올라오며, 서버와 통신하기 전에 나는
+프로그램 오류라서 위 예외로 감싸지 않는다. 연결 문제만 처리하는 호출 측은 ServerUnreachable·ServerTimeout만
+잡고, 이 오류는 잡지 않고 그대로 올라가게 둔다.
+요청 모델을 거치지 않는 인자(poll_query·cancel_query의 job_id, download_rule_bundle의 version,
+download_chunk_page의 offset·limit)는 클라이언트가 검사하지 않고 그대로 보낸다. 값이 잘못되면 서버가
+거절한 응답이 ServerApiError(404·422 등)로 올라온다. request_sync_plan·report_sync_complete는 호출 측이
+만든 요청 모델을 받으므로, 그 모델을 만드는 쪽에서 ValidationError가 난다.
+
 아직 비워 둔 것:
     - 인증서 고정(A-05): verify에 인증서 경로를 넘기면 httpx가 그 인증서만 신뢰한다.
     - 재시도(A-07): _send_once를 호출하는 자리(_request)에 정책을 끼운다. 지금은 한 번만 보낸다.
@@ -62,6 +72,9 @@ class ServerApiClient:
     token_provider  현재 단말기 토큰을 돌려주는 함수. 토큰이 없으면 None. 토큰은 승인 뒤에 생기므로 요청할 때마다 읽는다.
     verify          True/False 또는 고정할 서버 인증서 경로(tls.pinned_cert_path). A-05에서 경로를 넘긴다.
     transport       테스트용(httpx.MockTransport. 가짜 응답 생성)을 넘길 예정. 실제 실행에서는 None을 넘겨 httpx가 진짜 네트워크를 사용하게 함.
+                    주의: transport를 넘기면 httpx가 verify를 무시한다. 인증서 고정이 조용히 꺼지고 기본 신뢰 저장소를 쓰게 되므로
+                    (NFR-12) 실제 실행에서 재시도 등을 위해 transport를 넣을 때는 같은 SSL 설정을 넣은
+                    httpx.HTTPTransport(verify=...)를 넘기고, 클라이언트의 verify에만 기대지 않는다.
     """
 
     def __init__(
@@ -102,7 +115,7 @@ class ServerApiClient:
         path: str,
         response_model: type[_M] | None,
         *,
-        timeout: float = TIMEOUT_DEFAULT,
+        timeout: float | None = None,
         auth: bool = True,
         params: dict[str, Any] | None = None,
         body: BaseModel | None = None,
@@ -113,6 +126,8 @@ class ServerApiClient:
         본문이 깨졌거나 모델과 맞지 않으면 ServerApiError(상태, None, ...)로 감싼다.
         params에서 값이 None인 항목은 뺀다(httpx는 None을 빈 문자열로 보내 서버 검증에서 422가 날 수 있다).
         """
+        if timeout is None:
+            timeout = TIMEOUT_DEFAULT  # 기본 인자로 두면 정의 시점 값이 굳어 상수를 바꿔도 반영되지 않는다
         if params is not None:
             params = {k: v for k, v in params.items() if v is not None}
         response = self._request(
@@ -163,6 +178,8 @@ class ServerApiClient:
                 content=body.model_dump_json() if body is not None else None,
                 timeout=timeout,
             )
+        except httpx.ConnectTimeout as e:   # 서버와 연결 자체가 안 된 것이므로 TimeoutException보다 먼저 잡는다
+            raise ServerUnreachable(f"{method} {path}: 서버에 연결하지 못했습니다 (접속 시간 초과)") from e
         except httpx.TimeoutException as e:   # TransportError의 하위이므로 먼저 잡는다
             raise ServerTimeout(f"{method} {path}: {timeout}초 안에 응답이 없습니다") from e
         except httpx.TransportError as e:

@@ -100,6 +100,22 @@ def test_요청별_제한_시간이_전달된다():
         assert seen["timeout"] == t
 
 
+def test_기본_제한_시간은_호출할_때의_TIMEOUT_DEFAULT를_따른다(monkeypatch):
+    """기본 인자로 묶이면 상수를 바꿔도 반영되지 않는다(register 같은 기본 제한 시간 요청)."""
+    from ondevice_rag.device.remote import server_api_client as module
+
+    seen = {}
+
+    def handler(req):
+        seen["timeout"] = req.extensions["timeout"]["read"]
+        return httpx.Response(200, json={"status": "PENDING"})
+
+    client = make_client(handler)
+    monkeypatch.setattr(module, "TIMEOUT_DEFAULT", 1.5)
+    client.register_device("d1", "pc", "secret")
+    assert seen["timeout"] == 1.5
+
+
 def test_연결_실패는_ServerUnreachable():
     def handler(req):
         raise httpx.ConnectError("refused")
@@ -108,12 +124,43 @@ def test_연결_실패는_ServerUnreachable():
         get_heartbeat(make_client(handler))
 
 
-def test_제한_시간_초과는_ServerTimeout():
+def test_접속_시간_초과는_ServerUnreachable():
     def handler(req):
-        raise httpx.ReadTimeout("slow")
+        raise httpx.ConnectTimeout("no route")
+
+    with pytest.raises(ServerUnreachable) as e:
+        get_heartbeat(make_client(handler))
+    assert isinstance(e.value.__cause__, httpx.ConnectTimeout)
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout])
+def test_제한_시간_초과는_ServerTimeout(exc):
+    def handler(req):
+        raise exc("slow")
 
     with pytest.raises(ServerTimeout):
         get_heartbeat(make_client(handler))
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.heartbeat(db_version=None),
+        lambda c: c.submit_query("", "cid-1"),
+    ],
+)
+def test_잘못된_인자는_요청을_보내기_전에_ValueError(call):
+    # 호출 측 프로그램 오류이므로 연결 예외로 감싸지 않고, 서버에도 보내지 않는다.
+    sent = []
+
+    def handler(req):
+        sent.append(req)
+        return httpx.Response(200, json=HEARTBEAT_JSON)
+
+    with pytest.raises(ValueError) as e:
+        call(make_client(handler))
+    assert not isinstance(e.value, (ServerUnreachable, ServerTimeout, ServerApiError))
+    assert sent == []
 
 
 def test_403_DEVICE_SUSPENDED는_DeviceRejected():
