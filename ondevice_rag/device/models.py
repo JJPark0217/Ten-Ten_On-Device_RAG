@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 
@@ -67,3 +69,22 @@ class DeviceNotActive(Exception):
 
 class EmptyLocalIndex(Exception):
     """오프라인 답변을 해야 하는데 단말기에 동기화된 문서가 없을 때 던진다. 화면은 '단말기에 문서가 없습니다' 팝업을 띄운다."""
+
+
+# ---------------------------------------------------------------- 데이터 객체
+
+@dataclass(frozen=True)
+class LinkStatus:
+    """서버 연결 상태. ConnectionMonitor(D-07~D-09)가 만들어 통째로 교체한다.
+
+    reachable은 heartbeat가 2회 연속 실패하기 전까지 참으로 남는다. device_status는 마지막으로
+    확인한 단말기 상태라 연결이 끊겨도 그대로 둔다(6.3절). 나머지는 마지막 heartbeat 응답 값이며,
+    연결이 끊기면 서버 DB 버전만 남기고 거짓으로 돌린다.
+    """
+
+    reachable: bool
+    device_status: DeviceStatus
+    server_db_version: int | None = None   # 아직 heartbeat 응답을 받지 못했으면 None
+    sync_required: bool = False            # 동기화 시작 조건 (6.5절 1단계)
+    wipe_required: bool = False
+    results_ready: bool = False
