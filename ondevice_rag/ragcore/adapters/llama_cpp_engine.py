@@ -4,6 +4,10 @@ LlamaCppEngine: LlmEngine 포트를 llama-cpp-python으로 구현한 단말기 s
 모델: Qwen2.5-1.5B-Instruct(GGUF 4bit Q4_K_M), n_ctx 4096. 모델 파일은 models.device_llm_path(models/llm/).
 프롬프트는 GGUF에 들어 있는 채팅 템플릿으로 감싸 넣는다. 그래야 모델이 답을 마친 뒤 종료 토큰을 내고
 멈춘다(파일럿 측정에서 종료 토큰이 듣지 않아 출력 상한까지 생성된 문제, 체크리스트 E-23).
+GGUF에 템플릿이 없으면 llama-cpp-python이 기록 없이 다른 형식(llama-2)으로 바꾸므로, 적재할 때 경고를 남긴다.
+
+llama.cpp 자체 로그(적재 정보, 경고, 디코딩 오류)는 logging의 `<이 모듈>.llama_cpp` 로거로 넘긴다.
+시험한 버전은 llama-cpp-python 0.3.36이다(deploy/device/requirements.txt).
 
 관련 클래스: 이 엔진을 부르는 AnswerGenerator(C-17), 생성 종료 시각을 받는 AdaptiveRuntimeController(D-02),
 취소를 요청하는 DeviceQueryCoordinator(D-20)
@@ -16,6 +20,7 @@ import os
 import re
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -27,6 +32,14 @@ logger = logging.getLogger(__name__)
 
 N_CTX = 4096  # 단말기 sLLM 컨텍스트 길이(4.8절, 6.8절)
 _SPLIT_PART = re.compile(r"-(\d{5})-of-\d{5}$")  # 여러 조각으로 나뉜 GGUF의 이름 끝(예: -00001-of-00002)
+
+# llama.cpp 로그 등급(ggml.h의 ggml_log_level). llama-cpp-python 0.3.36의 _logger.py는 옛 번호표를 써서
+# verbose=False일 때 경고는 stderr에 찍고 오류는 숨긴다. 그래서 이 모듈이 콜백을 바꿔 건다.
+# INFO는 적재할 때 나오는 세부 정보(약 100줄)라 DEBUG로 낮춘다. 대신 적재가 끝나면 이 모듈이 INFO로 요약한다.
+_GGML_LOG_LEVELS = {1: logging.DEBUG, 2: logging.DEBUG, 3: logging.WARNING, 4: logging.ERROR}
+_GGML_LOG_CONT = 5  # 앞 메시지에 이어 붙이는 조각
+_native_log_lock = threading.Lock()  # 콜백 설치를 한 번만 하도록 묶는다
+_native_log_router: _NativeLogRouter | None = None  # 설치한 router. router.callback을 붙잡아 GC를 막는다
 
 
 class LlamaCppEngine:
@@ -67,12 +80,35 @@ class LlamaCppEngine:
         n_threads를 주지 않으면 CPU 코어를 모두 쓴다(Pi 5는 4개). llama-cpp-python 기본값은 생성에
         코어의 절반만 써서, 4코어로 잰 파일럿 측정(6.8절)보다 느려진다.
         kwargs는 LlamaCppEngine 생성자로 넘긴다(cancel_requested, on_generation_end).
+
+        적재하기 전에 llama.cpp 로그를 logging으로 돌린다. 깨진 GGUF처럼 적재가 실패하면 원인이 llama.cpp
+        ERROR 로그로만 나오고 예외는 "Failed to load model from file"뿐이라, 이 기록을 받아야 원인을 알 수 있다.
+        llama-cpp-python은 모델 파일을 읽는 동안 표준 출력·오류를 막으므로, 적재 중의 기록은 모아 두었다가
+        적재가 끝나면(실패해도) 남긴다. 그래야 콘솔·stderr(journald) 처리기에도 남는다.
+        GGUF에 채팅 템플릿이 없으면 경고를 남긴다(ISS-001).
         """
-        from llama_cpp import Llama  # 단말기에만 설치한다(deploy/device/requirements.txt)
+        import llama_cpp  # 단말기에만 설치한다(deploy/device/requirements.txt)
 
         gguf = _resolve_gguf(Path(model_path))
         threads = n_threads or os.cpu_count() or 1
-        llama = Llama(model_path=str(gguf), n_ctx=n_ctx, n_threads=threads, verbose=False)
+        router = _route_native_logs(llama_cpp)
+        started = time.perf_counter()
+        if router is not None:
+            router.hold()
+        try:  # hold() 바로 뒤에 둔다. 사이에서 중단되면 기록이 계속 쌓이기만 한다
+            llama = llama_cpp.Llama(model_path=str(gguf), n_ctx=n_ctx, n_threads=threads, verbose=False)
+        finally:
+            if router is not None:
+                router.release()
+        _warn_if_no_chat_template(llama, gguf)
+        logger.info(
+            "sLLM을 적재했습니다: %s (n_ctx %d, 스레드 %d, 채팅 형식 %s, %.1f초)",
+            gguf.name,
+            n_ctx,
+            threads,
+            getattr(llama, "chat_format", None),
+            time.perf_counter() - started,
+        )
         return cls(llama, model_id or _SPLIT_PART.sub("", gguf.stem), **kwargs)
 
     def generate(self, prompt: str, options: GenerationOptions) -> LlmOutput:
@@ -89,20 +125,25 @@ class LlamaCppEngine:
             raise NotImplementedError("토큰 로그확률(want_logprobs)은 검증 확장 V-06에서 구현합니다")
         with self._lock:
             self._raise_if_cancelled()
-            started = time.monotonic()
+            started = time.perf_counter()  # monotonic은 Windows(Python 3.12 이하)에서 15.6ms 단위라 짧은 생성이 0ms가 된다
             try:
                 text, finish_reason = self._stream_text(prompt, options)
             finally:
                 self._notify_end()
-            elapsed_ms = (time.monotonic() - started) * 1000
-        if finish_reason == "length":
-            logger.debug("생성 토큰 상한(%d)에 닿아 답변이 잘렸을 수 있습니다", options.max_tokens)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+        if finish_reason == "length":  # ISS-003: 근본 해결(C-51) 전까지 INFO로 남긴다
+            logger.info("생성 토큰 상한(%d)에 닿아 답변이 잘렸을 수 있습니다", options.max_tokens)
         return LlmOutput(text=text, token_logprobs=None, elapsed_ms=elapsed_ms)
 
     # ------------------------------------------------------------ 내부 보조
 
     def _stream_text(self, prompt: str, options: GenerationOptions) -> tuple[str, str | None]:
-        """스트리밍으로 토큰을 받아 이어 붙인다. 취소되면 생성을 멈추고 GenerationCancelled."""
+        """스트리밍으로 토큰을 받아 이어 붙인다. 취소되면 생성을 멈추고 GenerationCancelled.
+
+        스트림(generator)은 이 함수 밖으로 넘기지 않고 끝에서 반드시 닫는다. 멈춰 둔 스트림을 같은 Llama로
+        다른 생성을 한 뒤 다시 이어 받으면, llama.cpp가 GGML_ASSERT로 프로세스를 끝낼 수 있다
+        (0.3.36에서 사이에 같은 프롬프트로 생성했을 때 재현, ISS-095).
+        """
         stream: Iterator[dict] = self._llama.create_chat_completion(
             messages=[{"role": "user", "content": prompt}],
             max_tokens=options.max_tokens,
@@ -148,7 +189,118 @@ def _resolve_gguf(path: Path) -> Path:
         return path
     candidates = sorted(p for p in path.iterdir() if p.suffix.lower() == ".gguf") if path.is_dir() else []
     if len(candidates) > 1 and all(_SPLIT_PART.search(p.stem) for p in candidates):
-        candidates = [p for p in candidates if _SPLIT_PART.search(p.stem).group(1) == "00001"]
+        candidates = [p for p in candidates if (part := _SPLIT_PART.search(p.stem)) and part.group(1) == "00001"]
     if len(candidates) != 1:
         raise FileNotFoundError(f"{path}에서 GGUF 모델 파일을 하나로 정할 수 없습니다(찾은 수: {len(candidates)})")
     return candidates[0]
+
+
+def _warn_if_no_chat_template(llama: Any, gguf: Path) -> None:
+    """ISS-001: GGUF에 채팅 템플릿이 없으면 경고한다.
+
+    llama-cpp-python은 템플릿이 없으면 llama-2 형식으로 바꾸고 verbose=False면 아무것도 남기지 않는다.
+    모델에 맞지 않는 형식이면 종료 토큰이 나오지 않거나(E-23) 답이 엉뚱해진다. Qwen2.5 GGUF에는 템플릿이 있다.
+    """
+    metadata = getattr(llama, "metadata", None) or {}
+    if "tokenizer.chat_template" not in metadata:
+        logger.warning(
+            "%s에 채팅 템플릿(tokenizer.chat_template)이 없어 llama-cpp-python 기본 형식(%s)으로 프롬프트를 "
+            "감쌉니다. 모델에 맞지 않는 형식이면 답이 끝나지 않거나 엉뚱해질 수 있습니다",
+            gguf.name,
+            getattr(llama, "chat_format", None),
+        )
+
+
+class _NativeLogRouter:
+    """llama.cpp 로그 콜백. 조각을 줄 단위로 모아 logging으로 넘긴다(ISS-093).
+
+    llama.cpp는 한 줄을 여러 번에 나눠 보낼 수 있다(_GGML_LOG_CONT). 이어 붙인 조각은 앞 메시지의 등급을 따른다.
+    줄바꿈 없이 끝난 메시지는 다음 메시지가 오거나 release()가 불리면 남긴다. 모르는 등급은 놓치지 않도록
+    WARNING으로 본다. hold()와 release() 사이의 기록은 모아 두었다가 release()에서 남긴다(겹쳐 불러도 된다).
+    기록(LogRecord)은 줄이 끝난 시각과 스레드로 만들고, 남기기는 잠금 밖에서 한다. 처리기·필터가 다시
+    llama.cpp 로그를 부르게 해도 같은 스레드가 멈추지 않는다. 대신 여러 스레드가 동시에 남기면 순서가
+    섞일 수 있다(llama.cpp는 거의 부른 스레드에서만 로그를 낸다). 남기다 생긴 오류는 stderr에 쓰고 넘어간다.
+    """
+
+    def __init__(self, target: logging.Logger) -> None:
+        self._target = target
+        self._level = logging.DEBUG
+        self._buffer = ""
+        self._held: list[logging.LogRecord] = []
+        self._hold_depth = 0
+        self._lock = threading.Lock()  # 여러 스레드에서 동시에 불릴 수 있다
+        self.callback: Any = None  # llama_log_set에 넘긴 ctypes 콜백. GC되면 llama.cpp가 해제된 함수를 부른다
+
+    def __call__(self, level: int, text: bytes | None, _user_data: Any = None) -> None:
+        piece = (text or b"").decode("utf-8", errors="replace")
+        with self._lock:
+            ready: list[logging.LogRecord] = []
+            if level != _GGML_LOG_CONT:
+                ready += self._take_line()
+                self._level = _GGML_LOG_LEVELS.get(level, logging.WARNING)
+            self._buffer += piece
+            if self._buffer.endswith("\n"):
+                ready += self._take_line()
+            if self._hold_depth:
+                self._held += ready
+                ready = []
+        self._emit(ready)
+
+    def hold(self) -> None:
+        """release()까지 기록을 남기지 않고 모은다."""
+        with self._lock:
+            self._hold_depth += 1
+
+    def release(self) -> None:
+        """hold()를 하나 푼다. 모두 풀리면 모아 둔 기록과 줄바꿈 없이 남은 조각을 남긴다."""
+        with self._lock:
+            self._hold_depth = max(0, self._hold_depth - 1)
+            if self._hold_depth:
+                return
+            ready, self._held = self._held + self._take_line(), []
+        self._emit(ready)
+
+    def _take_line(self) -> list[logging.LogRecord]:
+        line, self._buffer = self._buffer.rstrip("\n"), ""
+        # Logger.handle()는 등급을 보지 않으므로 여기서 거른다(빠지면 INFO 설정에서도 DEBUG 수백 줄이 나온다)
+        if not line.strip() or not self._target.isEnabledFor(self._level):
+            return []
+        try:
+            record = self._target.makeRecord(
+                self._target.name, self._level, "llama.cpp", 0, "%s", (line,), None, func="(llama.cpp)"
+            )
+        except Exception:  # 사용자 정의 기록 공장(record factory) 오류도 적재 결과를 덮지 않게 한다
+            if logging.raiseExceptions:
+                traceback.print_exc()
+            return []
+        return [record]
+
+    def _emit(self, ready: list[logging.LogRecord]) -> None:
+        for record in ready:
+            try:
+                self._target.handle(record)
+            except Exception:  # 로거 필터 오류 등. 적재 결과나 원래 예외를 덮지 않고, 남은 기록도 계속 남긴다
+                if logging.raiseExceptions:
+                    traceback.print_exc()
+
+
+def _route_native_logs(llama_cpp: Any) -> _NativeLogRouter | None:
+    """llama.cpp 로그 콜백을 _NativeLogRouter로 바꿔 건다. 프로세스에 한 번만 걸고, 건 router를 돌려준다.
+
+    콜백은 프로세스 전체에 하나라서, 이 엔진이 적재된 뒤에는 llama.cpp가 stderr에 직접 내던 출력이 모두
+    logging으로 간다. llama-cpp-python이 verbose=True일 때 print로 내는 안내는 그대로 stderr에 나온다.
+    로그 API가 없는 모듈(시험용 가짜 등)이면 건너뛰고 None을 돌려준다.
+    """
+    global _native_log_router
+    with _native_log_lock:  # 동시에 적재해도 콜백을 두 번 걸지 않는다(먼저 건 콜백이 GC되면 프로세스가 죽는다)
+        if _native_log_router is not None:
+            return _native_log_router
+        callback_type = getattr(llama_cpp, "llama_log_callback", None)
+        log_set = getattr(llama_cpp, "llama_log_set", None)
+        if callback_type is None or log_set is None:
+            return None
+        router = _NativeLogRouter(logging.getLogger(f"{__name__}.llama_cpp"))
+        router.callback = callback_type(router)
+        log_set(router.callback, None)
+        _native_log_router = router
+        return router

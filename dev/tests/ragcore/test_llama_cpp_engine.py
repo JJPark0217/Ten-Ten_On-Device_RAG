@@ -7,12 +7,25 @@
 
 from __future__ import annotations
 
+import itertools
+import logging
 import sys
+import threading
+import time
 import types
+from pathlib import Path
 
 import pytest
 
-from ondevice_rag.ragcore.adapters.llama_cpp_engine import N_CTX, LlamaCppEngine, _resolve_gguf
+from ondevice_rag.ragcore.adapters import llama_cpp_engine as engine_module
+from ondevice_rag.ragcore.adapters.llama_cpp_engine import (
+    N_CTX,
+    LlamaCppEngine,
+    _NativeLogRouter,
+    _resolve_gguf,
+    _route_native_logs,
+    _warn_if_no_chat_template,
+)
 from ondevice_rag.ragcore.domain.exceptions import GenerationCancelled
 from ondevice_rag.ragcore.domain.objects import GenerationOptions, LlmOutput
 
@@ -31,12 +44,17 @@ class _FakeLlama:
     """llama_cpp.Llama의 create_chat_completion(stream=True) 흉내.
 
     tokens를 한 조각씩 내보내고, 몇 조각을 실제로 내보냈는지와 생성이 중간에 닫혔는지 기록한다.
+    metadata·chat_format은 템플릿이 든 Qwen2.5 GGUF처럼 둔다. 시험에서 DEFAULT_METADATA를 바꿔 쓸 수 있다.
     """
+
+    DEFAULT_METADATA = {"tokenizer.chat_template": "{% for message in messages %}...{% endfor %}"}
 
     def __init__(self, tokens=("1. ", "주 차단기를 ", "내린다 [1]"), finish_reason="stop", error=None):
         self.tokens = list(tokens)
         self.finish_reason = finish_reason
         self.error = error
+        self.metadata = dict(self.DEFAULT_METADATA)
+        self.chat_format = "chat_template.default" if self.metadata else "llama-2"
         self.calls: list[dict] = []
         self.yielded = 0
         self.closed_early = False
@@ -91,14 +109,29 @@ def test_regeneration_options_are_passed_as_given():
     assert (llama.calls[0]["temperature"], llama.calls[0]["seed"]) == (0.7, 11)
 
 
+def test_elapsed_ms_uses_high_resolution_clock(monkeypatch):
+    # time.monotonic은 Windows(3.12)에서 15.6ms 단위라 짧은 생성이 0ms로 잡혔다
+    ticks = itertools.count(100.0, 0.0042)  # 부를 때마다 4.2ms씩 간다
+    monkeypatch.setattr(engine_module.time, "perf_counter", lambda: next(ticks))
+    output = _engine().generate("p", OPTIONS)
+    assert output.elapsed_ms == pytest.approx(4.2)
+
+
 def test_model_id_is_exposed_for_generated_answer():
     assert _engine().model_id == "qwen2.5-1.5b-instruct-q4_k_m"
 
 
-def test_length_finish_is_logged(caplog):
-    with caplog.at_level("DEBUG"):
+def test_length_finish_is_logged_at_info(caplog):
+    # ISS-003: 잘린 답이 DEBUG에 묻히지 않게 INFO로 남긴다(근본 해결은 C-51)
+    with caplog.at_level(logging.INFO, logger=engine_module.__name__):
         _engine(_FakeLlama(finish_reason="length")).generate("p", OPTIONS)
-    assert "상한" in caplog.text
+    assert [r.levelno for r in caplog.records if "상한" in r.getMessage()] == [logging.INFO]
+
+
+def test_normal_finish_is_not_logged_as_truncated(caplog):
+    with caplog.at_level(logging.DEBUG, logger=engine_module.__name__):
+        _engine(_FakeLlama(finish_reason="stop")).generate("p", OPTIONS)
+    assert "상한" not in caplog.text
 
 
 # ---------------------------------------------------------------- C-31 중단 콜백
@@ -229,3 +262,353 @@ def test_split_model_loads_from_first_part(tmp_path, fake_llama_cpp):
     engine = LlamaCppEngine.from_path(tmp_path)
     assert fake_llama_cpp["model_path"].endswith("-00001-of-00002.gguf")
     assert engine.model_id == "qwen2.5-1.5b-instruct-q4_k_m"  # 조각 번호는 모델 이름에서 뺀다
+
+
+# ---------------------------------------------------------------- 채팅 템플릿 확인 (ISS-001)
+
+def test_missing_chat_template_is_warned(caplog):
+    # 실제 0.3.36: 템플릿 없는 GGUF는 llama-2 형식으로 바뀌고 verbose=False면 아무것도 남지 않는다
+    llama = types.SimpleNamespace(metadata={"general.name": "stories260K"}, chat_format="llama-2")
+    with caplog.at_level(logging.DEBUG, logger=engine_module.__name__):
+        _warn_if_no_chat_template(llama, Path("models/llm/stories260K.gguf"))
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING
+    assert "stories260K.gguf" in record.getMessage()
+    assert "llama-2" in record.getMessage()
+
+
+def test_chat_template_present_is_not_warned(caplog):
+    with caplog.at_level(logging.DEBUG, logger=engine_module.__name__):
+        _warn_if_no_chat_template(_FakeLlama(), Path("qwen2.5-1.5b-instruct-q4_k_m.gguf"))
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "metadata, warned",
+    [
+        ({}, True),
+        (_FakeLlama.DEFAULT_METADATA, False),
+        # 이름 붙은 템플릿만 있으면 llama-cpp-python 0.3.36은 고르지 않고 llama-2로 바꾼다(llama.py 512~566)
+        ({"tokenizer.chat_template.tool_use": "{{ tools }}"}, True),
+    ],
+)
+def test_from_path_checks_chat_template(tmp_path, fake_llama_cpp, monkeypatch, caplog, metadata, warned):
+    monkeypatch.setattr(_FakeLlama, "DEFAULT_METADATA", metadata)
+    (tmp_path / "m.gguf").write_bytes(b"GGUF")
+    with caplog.at_level(logging.DEBUG, logger=engine_module.__name__):
+        LlamaCppEngine.from_path(tmp_path)
+    assert ("채팅 템플릿" in caplog.text) is warned
+
+
+# ---------------------------------------------------------------- llama.cpp 로그 연결 (ISS-093)
+
+NATIVE_LOGGER = f"{engine_module.__name__}.llama_cpp"
+
+
+def _router_records(caplog, *messages) -> list[tuple[int, str]]:
+    router = _NativeLogRouter(logging.getLogger(NATIVE_LOGGER))
+    with caplog.at_level(logging.DEBUG, logger=NATIVE_LOGGER):
+        for level, text in messages:
+            router(level, text, None)
+    return [(r.levelno, r.getMessage()) for r in caplog.records if r.name == NATIVE_LOGGER]
+
+
+def test_native_log_levels_follow_ggml_h(caplog):
+    # ggml.h: DEBUG=1, INFO=2, WARN=3, ERROR=4. llama-cpp-python 0.3.36의 옛 번호표(INFO=1, WARN=2, ERROR=3, DEBUG=4)와 다르다
+    records = _router_records(caplog, (1, b"debug\n"), (2, b"info\n"), (3, b"warn\n"), (4, b"error\n"))
+    assert records == [
+        (logging.DEBUG, "debug"),
+        (logging.DEBUG, "info"),  # 적재 세부 정보(약 100줄)라 DEBUG로 낮춘다
+        (logging.WARNING, "warn"),
+        (logging.ERROR, "error"),
+    ]
+
+
+def test_native_log_continuation_keeps_first_level(caplog):
+    records = _router_records(
+        caplog, (4, b"decode: failed"), (5, b" to decode"), (5, b", ret = -1\n"), (2, b"load"), (5, b"."), (5, b".\n")
+    )
+    assert records == [(logging.ERROR, "decode: failed to decode, ret = -1"), (logging.DEBUG, "load..")]
+
+
+def test_native_log_continuation_after_finished_line_keeps_level(caplog):
+    # 적재 중 진행 점(".")처럼 줄이 끝난 뒤에 이어 붙는 조각도 앞 메시지의 등급을 따른다
+    records = _router_records(caplog, (4, b"error line\n"), (5, b"more\n"))
+    assert records == [(logging.ERROR, "error line"), (logging.ERROR, "more")]
+
+
+def test_native_log_without_newline_is_flushed_by_next_message(caplog):
+    records = _router_records(caplog, (3, b"warn without newline"), (4, b"error\n"))
+    assert records == [(logging.WARNING, "warn without newline"), (logging.ERROR, "error")]
+
+
+def test_native_log_hold_keeps_records_until_release(caplog):
+    router = _NativeLogRouter(logging.getLogger(NATIVE_LOGGER))
+    with caplog.at_level(logging.DEBUG, logger=NATIVE_LOGGER):
+        router.hold()
+        router.hold()  # 겹쳐 불러도 마지막 release()까지 모은다
+        router(3, b"held warning\n", None)
+        router(4, b"tail without newline", None)
+        router.release()
+        assert caplog.records == []
+        router.release()
+        # 마지막 release에서 모아 둔 기록과 줄바꿈 없이 남은 조각을 함께 남긴다
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+            (logging.WARNING, "held warning"),
+            (logging.ERROR, "tail without newline"),
+        ]
+        router.release()  # 짝이 맞지 않는 release는 무시한다
+        router(3, b"after\n", None)
+    assert [r.getMessage() for r in caplog.records][-1] == "after"
+
+
+def test_held_record_keeps_its_own_thread_and_time(caplog):
+    # 모아 둔 기록도 release 시각이 아니라 줄이 끝난 시각·스레드로 남는다(Pi에서 적재가 길어도 시간이 맞게)
+    router = _NativeLogRouter(logging.getLogger(NATIVE_LOGGER))
+    with caplog.at_level(logging.DEBUG, logger=NATIVE_LOGGER):
+        router.hold()
+        loader = threading.Thread(target=router, args=(3, b"from loader\n", None), name="llama-load")
+        loader.start()
+        loader.join(timeout=5)
+        time.sleep(0.05)
+        released_at = time.time()
+        router.release()
+    [record] = caplog.records
+    assert record.threadName == "llama-load"
+    assert record.created < released_at
+    assert record.funcName == "(llama.cpp)"  # {funcName:<12} 같은 형식 지정이 None에서 깨지지 않게
+
+
+def test_native_lines_below_logger_level_never_reach_handlers():
+    # Logger.handle()는 등급을 다시 보지 않는다. caplog.at_level은 처리기 등급도 올려서 이 경우를 못 잡으므로
+    # 등급 0인 처리기를 직접 붙여 본다
+    native = logging.getLogger(NATIVE_LOGGER + ".level")
+    received = []
+
+    class ListHandler(logging.Handler):
+        def emit(self, record):
+            received.append((record.levelno, record.getMessage()))
+
+    handler = ListHandler(level=0)
+    native.addHandler(handler)
+    native.setLevel(logging.WARNING)
+    try:
+        router = _NativeLogRouter(native)
+        router(2, b"load detail\n", None)  # INFO → DEBUG: WARNING 설정에서는 버린다
+        router(3, b"real warning\n", None)
+    finally:
+        native.removeHandler(handler)
+        native.setLevel(logging.NOTSET)
+    assert received == [(logging.WARNING, "real warning")]
+
+
+def test_broken_record_factory_does_not_escape(capsys):
+    router = _NativeLogRouter(logging.getLogger(NATIVE_LOGGER + ".factory"))
+    original = logging.getLogRecordFactory()
+
+    def broken_factory(*args, **kwargs):
+        raise RuntimeError("factory bug")
+
+    logging.setLogRecordFactory(broken_factory)
+    try:
+        router.hold()
+        router(3, b"held\n", None)
+        router(3, b"tail", None)
+        router.release()  # 예외를 내지 않는다
+    finally:
+        logging.setLogRecordFactory(original)
+    assert "factory bug" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("path", ["callback", "release"])
+def test_native_log_filter_may_trigger_another_native_log(path):
+    # 필터·처리기 안에서 다시 llama.cpp 로그가 불려도 같은 스레드가 잠금에 걸려 멈추지 않는다
+    # (처리기 대신 로거 필터로 다시 부른다. 처리기 잠금까지 걸리면 실패할 때 종료 처리(logging.shutdown)도 멈춘다)
+    native = logging.getLogger(NATIVE_LOGGER + ".reentry")
+    router = _NativeLogRouter(native)
+    seen = []
+
+    def reenter(record):
+        seen.append(record.getMessage())
+        if record.getMessage() == "outer":
+            router(3, b"nested\n", None)
+        return True
+
+    if path == "callback":
+        work = lambda: router(3, b"outer\n", None)  # noqa: E731
+    else:
+        router.hold()
+        router(3, b"outer\n", None)
+        work = router.release
+    native.addFilter(reenter)
+    try:
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    finally:
+        native.removeFilter(reenter)
+    assert seen == ["outer", "nested"]
+
+
+@pytest.mark.parametrize("load_fails", [False, True])
+def test_broken_log_filter_does_not_mask_load_result(tmp_path, monkeypatch, fresh_native_log, load_fails, capsys):
+    # 모아 둔 기록은 from_path의 finally에서 남긴다. 필터가 예외를 내도 적재 결과나 원래 예외를 덮지 않는다
+    api = _FakeLogApi()
+
+    class LoadingLlama(_FakeLlama):
+        def __init__(self, **kwargs):
+            router = api.installed[0][0][1]
+            router(3, b"load: bad special token\n", None)
+            router(3, b"second warning\n", None)
+            if load_fails:
+                raise ValueError("Failed to load model from file")
+            super().__init__()
+
+    seen = []
+
+    def broken_filter(record):
+        seen.append(record.getMessage())
+        if "bad special token" in record.getMessage():
+            raise RuntimeError("filter bug")
+        return True
+
+    native = logging.getLogger(NATIVE_LOGGER)
+    monkeypatch.setitem(sys.modules, "llama_cpp", api.module(LoadingLlama))
+    (tmp_path / "m.gguf").write_bytes(b"GGUF")
+    native.addFilter(broken_filter)
+    try:
+        if load_fails:
+            with pytest.raises(ValueError, match="Failed to load"):
+                LlamaCppEngine.from_path(tmp_path)
+        else:
+            assert LlamaCppEngine.from_path(tmp_path).model_id == "m"
+    finally:
+        native.removeFilter(broken_filter)
+    assert seen == ["load: bad special token", "second warning"]  # 뒤의 기록도 계속 남긴다
+    assert "filter bug" in capsys.readouterr().err  # 오류는 stderr에 쓴다
+
+
+def test_native_log_unknown_level_and_odd_text(caplog):
+    records = _router_records(caplog, (9, b"new level\n"), (4, b"\n"), (3, None), (3, b"bad \xff byte\n"))
+    assert records == [(logging.WARNING, "new level"), (logging.WARNING, "bad � byte")]
+
+
+class _FakeLogApi:
+    """llama_cpp의 llama_log_callback(ctypes 함수 형식)과 llama_log_set 흉내."""
+
+    def __init__(self) -> None:
+        self.installed: list[tuple] = []
+
+    @staticmethod
+    def llama_log_callback(function):
+        return ("ctypes-callback", function)
+
+    def llama_log_set(self, callback, user_data) -> None:
+        self.installed.append((callback, user_data))
+
+    def module(self, llama_class) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            Llama=llama_class, llama_log_callback=self.llama_log_callback, llama_log_set=self.llama_log_set
+        )
+
+
+@pytest.fixture
+def fresh_native_log(monkeypatch):
+    """로그 콜백을 아직 걸지 않은 프로세스처럼 만든다(시험이 끝나면 원래 router로 돌아간다)."""
+    monkeypatch.setattr(engine_module, "_native_log_router", None)
+
+
+def test_native_logs_are_routed_once_and_callback_is_kept(fresh_native_log):
+    api = _FakeLogApi()
+    first = _route_native_logs(api)
+    second = _route_native_logs(api)
+    [(callback, user_data)] = api.installed  # 프로세스에 한 번만 건다
+    assert first is second is engine_module._native_log_router
+    assert first.callback is callback  # router가 콜백을 붙잡아 GC를 막는다
+    assert callback[1] is first
+    assert user_data is None
+
+
+def test_concurrent_routing_installs_once(fresh_native_log):
+    api = _FakeLogApi()
+    slow_set = api.llama_log_set
+
+    def llama_log_set(callback, user_data):
+        time.sleep(0.05)  # 검사와 설치 사이에 다른 스레드가 끼어들 틈을 만든다
+        slow_set(callback, user_data)
+
+    module = types.SimpleNamespace(llama_log_callback=api.llama_log_callback, llama_log_set=llama_log_set)
+    start = threading.Barrier(4, timeout=5)
+    routers = []
+
+    def route():
+        start.wait()
+        routers.append(_route_native_logs(module))
+
+    threads = [threading.Thread(target=route, daemon=True) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert len(api.installed) == 1
+    assert len(routers) == 4 and all(router is routers[0] for router in routers)
+
+
+def test_module_without_log_api_is_skipped(fresh_native_log):
+    assert _route_native_logs(types.SimpleNamespace(Llama=_FakeLlama)) is None
+    assert engine_module._native_log_router is None
+
+
+def test_from_path_routes_native_logs_before_loading(tmp_path, monkeypatch, fresh_native_log):
+    api = _FakeLogApi()
+    installed_at_load = []
+
+    class RecordingLlama(_FakeLlama):
+        def __init__(self, **kwargs):
+            installed_at_load.append(len(api.installed))
+            super().__init__()
+
+    monkeypatch.setitem(sys.modules, "llama_cpp", api.module(RecordingLlama))
+    (tmp_path / "m.gguf").write_bytes(b"GGUF")
+    LlamaCppEngine.from_path(tmp_path)
+    assert installed_at_load == [1]  # 적재 중 오류(깨진 GGUF 등)도 받도록 적재 전에 건다
+
+
+@pytest.mark.parametrize("load_fails", [False, True])
+def test_native_logs_during_load_are_emitted_after_loading(tmp_path, monkeypatch, caplog, fresh_native_log, load_fails):
+    # llama-cpp-python은 모델 파일을 읽는 동안 stdout·stderr를 막는다. 그때 남기면 콘솔·journald에서 사라진다
+    api = _FakeLogApi()
+    seen_during_load = []
+
+    class LoadingLlama(_FakeLlama):
+        def __init__(self, **kwargs):
+            router = api.installed[0][0][1]
+            router(4, b"gguf_init_from_reader: invalid magic characters\n", None)
+            seen_during_load.append([r.name for r in caplog.records if r.name == NATIVE_LOGGER])
+            if load_fails:
+                raise ValueError("Failed to load model from file")
+            super().__init__()
+
+    monkeypatch.setitem(sys.modules, "llama_cpp", api.module(LoadingLlama))
+    (tmp_path / "m.gguf").write_bytes(b"GGUF")
+    with caplog.at_level(logging.DEBUG, logger=NATIVE_LOGGER):
+        if load_fails:
+            with pytest.raises(ValueError):
+                LlamaCppEngine.from_path(tmp_path)
+        else:
+            LlamaCppEngine.from_path(tmp_path)
+    assert seen_during_load == [[]]  # 적재 중에는 남기지 않고
+    assert [(r.levelno, r.getMessage()) for r in caplog.records if r.name == NATIVE_LOGGER] == [
+        (logging.ERROR, "gguf_init_from_reader: invalid magic characters")
+    ]  # 적재가 끝나면(실패해도) 남긴다
+
+
+def test_from_path_logs_load_summary_at_info(tmp_path, fake_llama_cpp, caplog):
+    # llama.cpp INFO는 DEBUG로 낮추므로, 적재했다는 사실은 이 엔진이 INFO 한 줄로 남긴다
+    (tmp_path / "qwen2.5-1.5b-instruct-q4_k_m.gguf").write_bytes(b"GGUF")
+    with caplog.at_level(logging.INFO, logger=engine_module.__name__):
+        LlamaCppEngine.from_path(tmp_path, n_threads=3)
+    [summary] = [r for r in caplog.records if r.name == engine_module.__name__ and r.levelno == logging.INFO]
+    assert "qwen2.5-1.5b-instruct-q4_k_m.gguf" in summary.getMessage()
+    assert "스레드 3" in summary.getMessage()
