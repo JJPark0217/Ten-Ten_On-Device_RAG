@@ -1,3 +1,5 @@
 pytest
 pydantic>=2
 httpx
+psutil
+numpy

@@ -1,0 +1,234 @@
+"""단말기 신원 보관소 (상세설계서 5.5절·7.3절·8.1절, 체크리스트 D-15·D-16, FR-05).
+
+단말기가 서버에 "나는 누구다"를 증명하는 데 쓰는 값을 만들고 보관한다.
+
+    device_id    단말기 고유 번호(UUID). 처음 실행할 때 한 번 만든다.
+    reg_secret   32바이트 등록 비밀값. 토큰을 받을 때 본인 확인용으로 쓴다. 서버에는 해시만 저장된다.
+    token        관리자가 승인한 뒤 서버가 1회만 내려주는 인증 토큰. 이후 모든 요청의 Bearer 헤더에 붙는다.
+
+보관 위치 (7.3절): 단말기 SQLite의 device_settings 테이블. 비밀값과 토큰은 이 테이블에만 둔다.
+
+    device_id, reg_secret, device_name, device_token   위 값들(device_name은 등록 때 서버에 알려 준 이름)
+    registered                                          등록 요청을 서버에 이미 보냈는지('1'/'0')
+
+    SQLite 파일(db/device.sqlite3)의 권한을 600으로 두는 일은 DB 파일을 만드는 쪽(초기화 코드)의 몫이다.
+
+등록부터 토큰 수령까지의 순서 (5.5절):
+    1. ensure_identity()로 device_id와 reg_secret을 만들어 둔다 (D-15).
+    2. 등록 요청(POST /devices/register)을 보내면 서버가 PENDING 레코드를 만든다.
+    3. 관리자가 승인하면 ACTIVE가 되지만 토큰은 이때 만들지 않는다.
+    4. try_pickup_credential()이 reg_secret으로 토큰 수령을 요청한다 (D-16).
+       승인 전이면 PENDING 응답이 오고, 승인 뒤 첫 요청에서만 토큰 원문이 내려온다.
+    5. 받은 토큰을 보관한다. ServerApiClient는 token_provider로 이 값을 요청마다 읽는다.
+
+다른 구성요소와의 관계:
+    - 서버로 요청을 보내는 일은 직접 하지 않고 ServerApiClient(register_device, pickup_credential)에 맡긴다.
+    - ConnectionMonitor가 확인 주기(5초)마다 try_pickup_credential()을 부른다. 토큰이 이미 있으면 서버에 묻지
+      않고 True를 준다(저장하지 못한 토큰은 이때 다시 저장한다).
+    - DB 접근은 DeviceSettingsRepository로 한다. 이 클래스는 요청마다 DB를 읽지 않도록 값을 메모리에 두고,
+      바뀔 때만 DB에 쓴다(token은 요청마다 읽히므로).
+
+연결 방법 (ServerApiClient가 토큰을 읽고, 이 객체가 ServerApiClient를 쓰므로 서로 참조한다):
+    store = None
+    api = ServerApiClient(server_url, token_provider=lambda: store.token)
+    store = DeviceIdentityStore(lambda: database_connection(db_path), api)
+"""
+from __future__ import annotations
+
+import logging
+import secrets
+import socket
+import sqlite3
+import threading
+import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+
+from ondevice_rag.device.remote.server_api_client import ServerApiClient
+from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository, parse_bool
+
+logger = logging.getLogger(__name__)
+
+# device_settings의 key
+KEY_DEVICE_ID = "device_id"
+KEY_REG_SECRET = "reg_secret"
+KEY_DEVICE_NAME = "device_name"
+KEY_DEVICE_TOKEN = "device_token"
+KEY_REGISTERED = "registered"
+
+ConnectFn = Callable[[], AbstractContextManager[sqlite3.Connection]]
+
+
+class DeviceIdentityStore:
+    """단말기의 device_id·등록 비밀값·토큰을 만들고 보관한다.
+
+    connect      DB 연결을 여는 함수. `with connect() as conn:`으로 쓰며, 블록이 정상 종료되면 commit,
+                 예외면 rollback하고 닫는 컨텍스트 매니저를 돌려줘야 한다(ragcore.database_connection).
+    api          등록 요청과 토큰 수령 요청을 보낼 ServerApiClient.
+    device_name  등록 요청 때 서버에 알려 줄 이름. 비우면 컴퓨터 이름. 승인 때 관리자가 바꿀 수 있다.
+    settings     device_settings 접근 객체. 테스트에서 바꿔 끼울 수 있다.
+    """
+
+    def __init__(
+        self,
+        connect: ConnectFn,
+        api: ServerApiClient,
+        device_name: str | None = None,
+        settings: DeviceSettingsRepository | None = None,
+    ) -> None:
+        self._connect = connect
+        self._api = api
+        self._settings = settings or DeviceSettingsRepository()
+        self._device_name = device_name or socket.gethostname()
+        # 연결 모니터 스레드(try_pickup_credential)와 요청 스레드(token 읽기)가 같이 쓴다.
+        self._lock = threading.RLock()
+        self._device_id: str | None = None
+        self._reg_secret: str | None = None
+        self._registered = False
+        self._token: str | None = None
+        # 서버에서 받은 토큰을 DB에 저장하지 못했으면 True. 다음 try_pickup_credential() 때 다시 저장한다.
+        self._token_unsaved = False
+
+    @property
+    def device_id(self) -> str | None:
+        """ensure_identity() 전에는 None."""
+        return self._device_id
+
+    @property
+    def token(self) -> str | None:
+        """현재 토큰. 아직 받지 못했으면 None. ServerApiClient의 token_provider로 쓴다."""
+        return self._token
+
+    # (D-15)
+    def ensure_identity(self) -> None:
+        """처음 실행이면 device_id(UUID)와 32바이트 reg_secret을 만들어 device_settings에 저장하고,
+        이미 있으면 아무것도 바꾸지 않는다.
+
+        몇 번 불러도 같은 값이 유지돼야 한다(멱등).
+        프로그램이 두 번 동시에 떠서 함께 처음 실행이 되어도 device_id는 하나로 정해진다:
+        "없을 때만 넣기"로 쓰고 DB에서 다시 읽으므로, 먼저 저장한 쪽의 값을 양쪽이 같이 쓴다."""
+        with self._lock:
+            if self._device_id is not None:
+                return
+            if self._load():
+                return
+            device_id = str(uuid.uuid4())
+            # 네 값은 한 트랜잭션으로 쓴다. 일부만 저장된 채 끊기면 다음 실행이 '깨짐'으로 판단하기 때문이다.
+            with self._connect() as conn:
+                self._settings.set_if_absent(conn, {
+                    KEY_DEVICE_ID: device_id,
+                    KEY_REG_SECRET: secrets.token_hex(32),  # 32바이트 (16진수 64자)
+                    KEY_DEVICE_NAME: self._device_name,
+                    KEY_REGISTERED: False,
+                })
+            if not self._load():
+                raise RuntimeError("단말기 신원을 저장했지만 다시 읽지 못했습니다")
+            if self._device_id == device_id:
+                logger.info("단말기 신원을 새로 만들었습니다 (device_id=%s)", self._device_id)
+            else:
+                logger.warning("동시에 실행된 다른 프로세스가 만든 단말기 신원을 씁니다 (device_id=%s)", self._device_id)
+
+    # (D-16)
+    def try_pickup_credential(self) -> bool:
+        """서버에 등록 요청과 토큰 수령 요청을 보내고, 받은 토큰을 보관한다.
+        토큰을 보관했거나 이미 갖고 있으면 True, 서버에 닿았지만 토큰을 받지 못했으면 False를 돌려준다.
+        False는 두 경우다: 서버가 아직 승인 전이라고 답했을 때, 그리고 이미 토큰을 수령한 뒤 단말기가 토큰을
+        잃었을 때(서버는 토큰을 한 번만 내려주므로 응답 상태가 ACTIVE여도 토큰은 없다). 이 둘은 반환값만으로
+        구분되지 않는다(응답의 상태가 호출 측에 전달되지 않는 설계 공백).
+
+        서버에 연결하지 못하면(ServerUnreachable, ServerTimeout) 예외를 그대로 올린다. False로 바꾸면
+        호출 측(ConnectionMonitor)이 "서버에 닿았고 승인 전"으로 읽어, 서버가 꺼져 있어도 연결됨으로
+        보이고 연속 실패 횟수도 세지 못한다. 호출 측은 다음 주기에 다시 부르면 되고, 등록 요청이 아직
+        나가지 않았으면 등록부터 이어서 보낸다.
+
+        서버가 오류 응답을 보낸 경우(ServerApiError)는 그대로 올린다. 재시도로 해결되지 않을 수 있어
+        호출 측이 원인을 보고 판단해야 한다.
+
+        서버 요청이 성공한 뒤의 DB 저장 실패(등록 표시, 토큰)는 예외로 올리지 않고 로그만 남긴다.
+        메모리 값은 유지되므로 이 실행 동안은 정상 동작한다. 토큰은 저장하지 못한 채 True를 돌려주며,
+        이후 이 메서드를 부를 때마다 서버에 묻지 않고 저장만 다시 시도한다(저장되면 ConnectionMonitor가
+        DB에서 토큰을 읽어 heartbeat로 넘어간다). 신원을 처음 읽거나 만드는 단계(ensure_identity)의
+        DB 오류(sqlite3.Error)와 저장된 신원이 깨진 경우(ValueError)는 그대로 올린다."""
+        with self._lock:
+            self.ensure_identity()  # 재시작 직후에는 DB에 저장된 토큰을 먼저 읽어와야 한다
+            if self._token is not None:
+                if self._token_unsaved:
+                    self._retry_save_token()
+                return True
+            assert self._device_id is not None and self._reg_secret is not None
+
+            if not self._registered:
+                self._api.register_device(self._device_id, self._device_name, self._reg_secret)
+                self._registered = True
+                # 등록을 마쳤다는 표시. 다음부터 등록 요청을 다시 보내지 않는다.
+                # 저장에 실패해도 서버에는 이미 등록됐으므로 토큰 수령을 이어 간다.
+                try:
+                    self._write({KEY_REGISTERED: True})
+                except sqlite3.Error:
+                    logger.warning("등록 표시를 DB에 저장하지 못했습니다. 재시작하면 등록 요청을 다시 보냅니다.")
+            reply = self._api.pickup_credential(self._device_id, self._reg_secret)
+
+            if reply.device_token is None:
+                # 승인 전(PENDING)이거나, 이미 수령했는데 단말기가 토큰을 잃은 경우.
+                logger.debug("토큰 아직 없음 (서버 상태: %s)", reply.status)
+                return False
+
+            # 서버는 원문을 한 번만 보내므로 저장보다 먼저 메모리에 둔다.
+            self._token = reply.device_token
+            try:
+                self._write({KEY_DEVICE_TOKEN: self._token})
+            except sqlite3.Error as error:
+                self._token_unsaved = True
+                logger.error(
+                    "토큰을 DB에 저장하지 못했습니다 (%s). 다음 확인 때 다시 저장합니다. "
+                    "그 전에 프로그램이 꺼지면 토큰을 잃으니 관리자 확인이 필요합니다.", error,
+                )
+            return True
+
+    def _retry_save_token(self) -> None:
+        """저장하지 못한 토큰을 다시 저장한다. 실패해도 예외를 올리지 않고 다음 호출 때 다시 시도한다.
+
+        첫 실패는 try_pickup_credential()이 ERROR로 남겼으므로, 재시도 실패는 DEBUG로만 남겨
+        DB가 계속 안 열릴 때 확인 주기(5초)마다 같은 로그가 쌓이지 않게 한다."""
+        try:
+            self._write({KEY_DEVICE_TOKEN: self._token})
+        except sqlite3.Error as error:
+            logger.debug("토큰 저장을 다시 시도했지만 실패했습니다: %s", error)
+            return
+        self._token_unsaved = False
+        logger.info("이전에 저장하지 못한 토큰을 DB에 저장했습니다")
+
+    # DB 입출력
+
+    def _load(self) -> bool:
+        """저장된 값을 메모리로 읽는다. 저장된 신원이 있으면 True, 하나도 없으면(처음 실행) False.
+
+        일부만 있거나 registered가 bool로 읽히지 않으면 ValueError.
+        다시 만들면 device_id가 바뀌어 서버에서 다른 단말기가 되므로 덮어쓰지 않는다.
+
+        모든 값을 검증한 뒤에 한꺼번에 메모리에 넣는다. 도중에 예외가 나면 아무것도 넣지 않으므로
+        다음 호출이 처음부터 다시 읽고 같은 오류를 낸다. 일부만 넣은 채 남으면 ensure_identity()가
+        "이미 읽음"으로 보고 통과해, 토큰을 모르는 채 등록 요청을 다시 보내게 된다."""
+        with self._connect() as conn:
+            saved = self._settings.get_many(
+                conn, [KEY_DEVICE_ID, KEY_REG_SECRET, KEY_REGISTERED, KEY_DEVICE_TOKEN]
+            )
+        device_id = saved.get(KEY_DEVICE_ID)
+        reg_secret = saved.get(KEY_REG_SECRET)
+        if device_id is None and reg_secret is None:
+            return False
+        if not device_id or not reg_secret:
+            raise ValueError("단말기 신원 설정이 불완전합니다 (device_id와 reg_secret 중 하나만 있음)")
+        registered = parse_bool(saved.get(KEY_REGISTERED, "0"))   # 깨진 값이면 ValueError. 메모리에 넣기 전에 검증을 끝낸다
+        token = saved.get(KEY_DEVICE_TOKEN) or None
+
+        self._device_id = device_id
+        self._reg_secret = reg_secret
+        self._registered = registered
+        self._token = token
+        self._token_unsaved = False
+        return True
+
+    def _write(self, values: dict[str, str | bool]) -> None:
+        with self._connect() as conn:
+            self._settings.set_many(conn, values)

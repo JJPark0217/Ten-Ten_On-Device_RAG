@@ -1,4 +1,11 @@
-"""Vector DB 포트 (상세설계서 4.2절)."""
+"""Vector DB 포트 (상세설계서 4.2절).
+
+컬렉션 인자:
+    chunk 조작 메서드는 collection을 받는다. None이면 어댑터의 기본 컬렉션을 쓴다
+    (서버: manual_chunks. 서버는 컬렉션을 하나만 쓰므로 기존처럼 인자 없이 호출하면 된다).
+    단말기는 전체 재동기화 때 새 컬렉션(chunks_<DB 버전>_<생성 시각>)을 만들어 문서를 받고,
+    전환 뒤 이전 컬렉션을 지운다(6.5절). 질문은 SearchScope.collection을 넘겨 검색한다.
+"""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
@@ -16,18 +23,32 @@ if TYPE_CHECKING:
 class VectorStore(Protocol):
     """구현: ChromaVectorStore."""
 
-    def add_chunks(self, chunks: list[ChunkRecord], vectors: np.ndarray) -> None: ...
-
-    def search_similar(
-        self, vector: np.ndarray, k: int, where: dict
-    ) -> list[RetrievedChunk]: ...
-
-    def delete_chunks_of_document(self, doc_id: int) -> int:
-        """문서의 chunk를 지우고 지운 개수를 돌려준다."""
+    def add_chunks(
+        self, chunks: list[ChunkRecord], vectors: np.ndarray, collection: str | None = None
+    ) -> None:
+        """chunk와 벡터를 컬렉션에 넣는다. 컬렉션이 없으면 만든다."""
         ...
 
-    def count_chunks_of_document(self, doc_id: int) -> int: ...
+    def search_similar(
+        self, vector: np.ndarray, k: int, where: dict, collection: str | None = None
+    ) -> list[RetrievedChunk]: ...
+
+    def delete_chunks_of_document(self, doc_id: int, collection: str | None = None) -> int:
+        """문서의 chunk를 지우고 지운 개수를 돌려준다. 컬렉션이 없으면 0."""
+        ...
+
+    def count_chunks_of_document(self, doc_id: int, collection: str | None = None) -> int:
+        """컬렉션에 든 문서의 chunk 수. 컬렉션이 없으면 0."""
+        ...
 
     def export_chunks_of_document(
-        self, doc_id: int, offset: int, limit: int
+        self, doc_id: int, offset: int, limit: int, collection: str | None = None
     ) -> list[ChunkWithVector]: ...
+
+    def drop_collection(self, collection: str) -> None:
+        """컬렉션과 그 안의 chunk를 모두 지운다. 이미 없으면 아무것도 하지 않는다."""
+        ...
+
+    def list_collections(self) -> list[str]:
+        """존재하는 컬렉션 이름 목록."""
+        ...

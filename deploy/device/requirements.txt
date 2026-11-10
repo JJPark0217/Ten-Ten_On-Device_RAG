@@ -3,3 +3,4 @@ uvicorn
 jinja2
 pydantic>=2
 httpx
+psutil
