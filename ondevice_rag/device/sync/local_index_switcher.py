@@ -77,8 +77,9 @@ class LocalIndexSwitcher:
         latest_doc_ids  doc_ids 안에서 문서명별로 버전이 가장 큰 문서(4.6절 3단계). 등급으로 거른 뒤 판정한다
                         (거르기 전에 판정하면 상위 등급의 새 버전 때문에 그 문서명의 최신이 비어 버린다).
                         가장 큰 버전이 여럿이면(같은 버전의 doc_id 2개, '01'과 '1') 모두 넣는다.
-                        버전이 형식(숫자(.숫자)*)에 맞지 않는 행은 doc_ids에는 남기고 최신 판정에서만 빼며,
-                        같은 행·같은 값은 이 인스턴스에서 WARNING을 한 번만 남긴다(앱에는 인스턴스가 하나다). 예외로 올리면 그 행 하나 때문에 모든 오프라인
+                        버전이 형식(숫자(.숫자)*)에 맞지 않는 행은 doc_ids에는 남기고, 같은 문서명에 정상 버전이 있으면
+                        최신 판정에서 뺀다. 정상 버전이 하나도 없는 문서명이면 그 깨진 행들을 모두 최신으로 둔다(비교할
+                        상대가 없는데 빼면 그 문서가 버전 없는 질문에서 사라진다). 같은 행·같은 값은 이 인스턴스에서 WARNING을 한 번만 남긴다(앱에는 인스턴스가 하나다). 예외로 올리면 그 행 하나 때문에 모든 오프라인
                         질문이 실패하고, 그 행은 ACTIVE로 보고되어 동기화로도 고쳐지지 않기 때문이다. 고치는 일은
                         무결성 검사(D-28)가 손상으로 보고해 전체 재동기화가 맡을 예정이다(D-28 미구현).
                         문서 등급이 정수가 아닌 행(직접 손상)은 권한을 확인할 수 없으므로 doc_ids에서도 뺀다.
@@ -117,12 +118,17 @@ class LocalIndexSwitcher:
         )
 
     def _latest(self, docs: list[LocalDocument]) -> frozenset[int]:
-        """문서명별로 버전이 가장 큰 doc_id(동점이면 모두). 버전이 깨진 행은 경고하고 뺀다."""
+        """문서명별로 버전이 가장 큰 doc_id(동점이면 모두).
+
+        버전이 깨진 행은 경고하고, 같은 문서명에 정상 버전이 있으면 최신 판정에서 뺀다(깨진 행이 옛 버전인지
+        새 버전인지 알 수 없어, 넣으면 옛 버전이 최신처럼 섞일 수 있다). 같은 문서명에 정상 버전이 하나도 없으면
+        비교할 상대가 없으므로 깨진 행을 모두 최신으로 둔다(latest는 같은 문서명의 옛 버전을 거르는 장치라, 그대로 빼면
+        그 문서가 버전 없는 질문에서 조용히 사라진다)."""
         keys: dict[int, tuple[int, ...]] = {}
         for d in docs:
             key = _version_key(d.version)
             if key is None:
-                self._warn_once(d, "버전", d.version, "검색 대상에는 두고 최신 버전 판정에서만 뺍니다")
+                self._warn_once(d, "버전", d.version, "검색 대상에는 두고 최신 버전 판정에서 다룹니다(정상 버전이 있으면 뺍니다)")
             else:
                 keys[d.doc_id] = key
         newest: dict[str, tuple[int, ...]] = {}
@@ -130,7 +136,11 @@ class LocalIndexSwitcher:
             key = keys.get(d.doc_id)
             if key is not None and (d.doc_name not in newest or key > newest[d.doc_name]):
                 newest[d.doc_name] = key
-        return frozenset(d.doc_id for d in docs if d.doc_id in keys and keys[d.doc_id] == newest[d.doc_name])
+        no_valid_version = {d.doc_name for d in docs} - set(newest)   # 정상 버전이 하나도 없는 문서명
+        return frozenset(
+            d.doc_id for d in docs
+            if d.doc_name in no_valid_version or (d.doc_id in keys and keys[d.doc_id] == newest[d.doc_name])
+        )
 
     def _warn_once(self, doc: LocalDocument, field: str, value: object, action: str) -> None:
         """깨진 값 경고. 같은 (doc_id, collection, 항목, 값)은 이 인스턴스에서 한 번만 남긴다."""

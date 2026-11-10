@@ -115,14 +115,14 @@ def test_최신_판정은_ACTIVE_문서끼리만_한다(switcher, connect, ready
 SWITCHER_LOGGER = "ondevice_rag.device.sync.local_index_switcher"
 
 
-def test_버전이_깨진_행은_검색에는_두고_최신_판정에서만_뺀다(switcher, connect, ready, caplog):
+def test_버전이_깨진_행은_검색에는_두고_정상_버전이_있으면_최신_판정에서_뺀다(switcher, connect, ready, caplog):
     put_doc(connect, 1, name="A", version="abc")
     put_doc(connect, 2, name="A", version="1")
     put_doc(connect, 3, name="B", version="v2")    # 같은 문서명에 정상 버전이 없다
     with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
         scope = switcher.current_scope(1)
     assert scope.doc_ids == frozenset({1, 2, 3})
-    assert scope.latest_doc_ids == frozenset({2})
+    assert scope.latest_doc_ids == frozenset({2, 3})   # A는 정상 버전 2만, B는 정상 버전이 없어 깨진 3이 최신
     warned = [r.getMessage() for r in caplog.records if r.name == SWITCHER_LOGGER and r.levelno == logging.WARNING]
     assert len(warned) == 2 and any("'abc'" in m for m in warned) and any("'v2'" in m for m in warned)
 
@@ -335,3 +335,36 @@ def test_직접_손상된_값이_있어도_범위_계산은_실패하지_않는�
     assert scope.doc_ids == frozenset({1, 2})          # 등급을 알 수 없는 3은 뺀다(권한 밖일 수 있음)
     assert scope.latest_doc_ids == frozenset({1})      # 버전이 BLOB인 2는 최신 판정에서만 뺀다
     assert len([r for r in caplog.records if r.name == SWITCHER_LOGGER]) == 2
+
+
+def test_정상_버전이_하나도_없는_문서명은_깨진_행이_모두_최신이다(switcher, connect, ready):
+    """비교할 상대가 없는데 빼면 그 문서가 버전 없는 질문에서 조용히 사라진다."""
+    put_doc(connect, 1, name="A", version="abc")
+    put_doc(connect, 2, name="A", version="v2")
+    put_doc(connect, 3, name="B", version="1")
+    scope = switcher.current_scope(1)
+    assert scope.doc_ids == frozenset({1, 2, 3})
+    assert scope.latest_doc_ids == frozenset({1, 2, 3})
+
+
+def test_정상_버전이_있는지는_문서명마다_따로_본다(switcher, connect, ready):
+    put_doc(connect, 1, name="A", version="1")
+    put_doc(connect, 2, name="A", version="abc")      # A는 정상 버전 1이 있다 → 깨진 2는 뺀다
+    put_doc(connect, 3, name="B", version="abc")      # B는 정상 버전이 없다 → 깨진 3이 최신
+    assert switcher.current_scope(1).latest_doc_ids == frozenset({1, 3})
+
+
+def test_정상_버전_유무는_등급으로_거른_뒤_본다(switcher, connect, ready):
+    """정상 버전의 문서가 이 단말기 등급 밖이면 비교할 상대가 아니다(최신 판정은 등급으로 거른 뒤 한다)."""
+    put_doc(connect, 1, name="A", version="2", level=3)     # 등급 3, 이 단말기는 1
+    put_doc(connect, 2, name="A", version="abc", level=1)
+    scope = switcher.current_scope(1)
+    assert scope.doc_ids == frozenset({2})
+    assert scope.latest_doc_ids == frozenset({2})
+
+
+def test_BLOB_버전만_있는_문서명도_최신으로_둔다(switcher, connect, ready):
+    put_doc(connect, 1, name="A", version="1")
+    with connect() as conn:
+        conn.execute("UPDATE local_documents SET version = ? WHERE doc_id = 1", (b"",))
+    assert switcher.current_scope(1).latest_doc_ids == frozenset({1})
