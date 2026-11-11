@@ -4,3 +4,4 @@ httpx
 psutil
 numpy
 jinja2
+websocket-client
