@@ -197,6 +197,94 @@ def test_chunk_count가_정수가_아닌_행은_손상이다(switcher, connect, 
     assert any("doc_id=1" in m and "'abc'" in m for m in warnings_of(caplog))
 
 
+@pytest.mark.parametrize("version", ["v2", "1.", " 2", "", b"2"])
+def test_버전_형식이_깨진_ACTIVE_행은_chunk_수가_맞아도_손상이다(switcher, connect, store, ready, caplog, version):
+    """D-24가 깨진 버전을 거절하므로 이런 행은 단말기 쪽 손상이고, 전체 재동기화가 고친다."""
+    put_doc_with_chunks(connect, store, 1, 2)
+    put_doc_with_chunks(connect, store, 2, 2)
+    with connect() as conn:
+        conn.execute("UPDATE local_documents SET version = ? WHERE doc_id = 1", (version,))
+    with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
+        assert switcher.check_integrity() is True
+    msgs = warnings_of(caplog)
+    assert any("doc_id=1" in m and "버전" in m for m in msgs)
+    assert not any("doc_id=2" in m for m in msgs)
+
+
+@pytest.mark.parametrize("level", ["x", 1.5])
+def test_등급이_정수가_아닌_ACTIVE_행은_chunk_수가_맞아도_손상이다(switcher, connect, store, ready, caplog, level):
+    """current_scope는 이 행을 범위에서 빼기만 하므로 여기서 보고해야 고쳐진다."""
+    put_doc_with_chunks(connect, store, 1, 2)
+    with connect() as conn:   # INTEGER 열이지만 'x'(TEXT)·1.5(REAL)는 그대로 저장된다(직접 손상)
+        conn.execute("UPDATE local_documents SET access_level = ? WHERE doc_id = 1", (level,))
+    assert switcher.current_scope(9).doc_ids == frozenset()   # 실제로 검색 범위에서 빠진다
+    with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
+        assert switcher.check_integrity() is True
+    assert any("doc_id=1" in m and "등급" in m for m in warnings_of(caplog))
+
+
+def test_정상_버전의_여러_형태는_손상이_아니다(switcher, connect, store, ready):
+    for doc_id, version in [(1, "01"), (2, "1.2.0"), (3, "0")]:
+        put_doc_with_chunks(connect, store, doc_id, 1)
+        with connect() as conn:
+            conn.execute("UPDATE local_documents SET version = ? WHERE doc_id = ?", (version, doc_id))
+    assert switcher.check_integrity() is False
+
+
+def test_비활성_컬렉션_잔여_행의_깨진_버전은_보지_않는다(switcher, connect, store, ready):
+    put_doc_with_chunks(connect, store, 1, 2)
+    put_doc(connect, 2, 3, collection=NEW)
+    with connect() as conn:
+        conn.execute("UPDATE local_documents SET version = 'v9' WHERE doc_id = 2")
+    assert switcher.check_integrity() is False
+
+
+def test_SQLite가_정상값으로_바꿔_저장하는_버전_등급은_손상이_아니다(switcher, connect, store, ready):
+    """TEXT 열의 2·1.25(숫자)는 '2'·'1.25'로, INTEGER 열의 '2'·2.0은 정수 2로 저장된다(열 친화성)."""
+    for doc_id, version, level in [(1, 2, "2"), (2, 1.25, 2.0)]:
+        put_doc_with_chunks(connect, store, doc_id, 1)
+        with connect() as conn:
+            conn.execute(
+                "UPDATE local_documents SET version = ?, access_level = ? WHERE doc_id = ?", (version, level, doc_id)
+            )
+    assert switcher.check_integrity() is False
+
+
+def test_한_행의_버전_등급_chunk_수가_모두_깨지면_각각_경고를_남긴다(switcher, connect, store, ready, caplog):
+    put_doc(connect, 1, 3)
+    put_chunks(store, 1, 1)
+    with connect() as conn:
+        conn.execute("UPDATE local_documents SET version = 'v1', access_level = 'x' WHERE doc_id = 1")
+    with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
+        assert switcher.check_integrity() is True
+    msgs = [m for m in warnings_of(caplog) if "doc_id=1" in m]
+    assert any("버전" in m for m in msgs)
+    assert any("등급" in m for m in msgs)
+    assert any("부족" in m for m in msgs)
+
+
+def test_등급이_깨진_행_뒤의_문서도_끝까지_대조한다(switcher, connect, store, ready, caplog):
+    put_doc_with_chunks(connect, store, 1, 2)
+    put_doc(connect, 2, 3)
+    put_chunks(store, 2, 1)
+    with connect() as conn:
+        conn.execute("UPDATE local_documents SET access_level = 'x' WHERE doc_id = 1")
+    with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
+        assert switcher.check_integrity() is True
+    assert any("doc_id=2" in m and "부족" in m for m in warnings_of(caplog))
+
+
+def test_버전이_깨진_행에서_Vector_DB가_실패해도_버전_경고는_먼저_남는다(connect, ready, caplog):
+    store = FailingStore(fail_on=1)
+    put_doc_with_chunks(connect, store, 1, 2)
+    with connect() as conn:
+        conn.execute("UPDATE local_documents SET version = 'v1' WHERE doc_id = 1")
+    switcher = LocalIndexSwitcher(connect, vector_store=store)
+    with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
+        assert switcher.check_integrity() is True
+    assert any("doc_id=1" in m and "버전" in m for m in warnings_of(caplog))
+
+
 # ------------------------------------------------------------ Vector DB 예외
 
 

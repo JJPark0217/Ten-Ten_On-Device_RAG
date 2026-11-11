@@ -257,6 +257,11 @@ class LocalIndexSwitcher:
               chunk·중복)을 구분해 WARNING을 남기지만 판정은 같다. 모든 문서를 끝까지 대조해 각각 로그를 남긴다.
               Vector DB에 컬렉션이 없으면 포트 약속대로 0개로 세므로 부족으로 잡힌다.
             - chunk_count가 정수가 아닌 행(직접 손상). 전체 재동기화가 서버 값으로 다시 쓴다.
+            - 버전이 형식(숫자(.숫자)*, versions.py)이 아니거나 등급이 정수가 아닌 행. 스테이징(D-24)이 깨진 버전을
+              거절하므로 이런 행은 서버에서 올 수 없고 단말기 쪽 손상이다. 따라서 전체 재동기화가 서버 값으로 고치며,
+              같은 값을 다시 받아 재동기화가 반복되는 일은 없다(서버가 5.3절 정규식을 지킬 때. 어기면 스테이징이
+              매번 ValueError로 실패해 손상 표시가 남고 동기화가 실패를 되풀이한다. 서버 버그이며 SyncDocEntry에 서버 책임으로 적혀 있다). 검색 범위(current_scope)는 이런 행을 손상으로 다루지
+              않고 버티기만 하므로(버전: 최신 판정에서 조정, 등급: 범위에서 뺌) 여기서 보고해야 고쳐진다.
             - 활성 컬렉션에는 ACTIVE 행이 없고 다른 컬렉션에만 ACTIVE 행이 있음. 검색 범위가 비는데 문서는 있는
               상태(활성 컬렉션 이름이 어긋남)이며, 아래 "활성 컬렉션이 없는데"와 같은 성격이다. 전체 재동기화가
               새 활성 컬렉션에 ACTIVE 행을 만들면 남은 행은 경고만 남아 반복되지 않는다.
@@ -274,9 +279,8 @@ class LocalIndexSwitcher:
             - STAGED·REMOVING 행. 미완료 정리(D-27)와 정리(D-26)가 맡는다.
             - 활성 컬렉션이 아닌 컬렉션의 ACTIVE 행(전환 잔여). 검색되지 않으며(current_scope), 전체 재동기화의
               전환은 이전 활성 컬렉션의 ACTIVE만 REMOVING으로 내리므로 이 행을 고치지 못한다. 손상으로 보고하면
-              매 동기화가 전체 재동기화가 되는 반복이 생긴다. 그래서 WARNING만 남기고 대조하지 않는다.
-            - 버전 형식이 깨진 행. 서버에서 온 값일 수 있어 재동기화로 고쳐지지 않으므로 이번에는 다루지 않는다
-              (스테이징(D-24)의 형식 검사와 함께 팀 결정).
+              매 동기화가 전체 재동기화가 되는 반복이 생긴다. 그래서 WARNING만 남기고 대조하지 않는다
+              (그 행의 버전·등급도 보지 않는다).
         local_documents·device_settings를 읽지 못하는 SQLite 오류는 그대로 올린다(catalog_damaged는 바뀌지
         않는다). 단말기 자체 DB의 문제는 전체 재동기화로 고쳐지지 않으므로 손상 보고로 가리지 않는다.
         vector_store 없이 만든 인스턴스면 RuntimeError.
@@ -345,6 +349,18 @@ class LocalIndexSwitcher:
         store = self._vector_store
         assert store is not None
         for doc in mine:
+            if _version_key(doc.version) is None:
+                damaged = True
+                logger.warning(
+                    "무결성 검사: doc_id=%s(컬렉션 %r)의 버전 %r이(가) 형식(숫자(.숫자)*)이 아닙니다. 손상으로 봅니다.",
+                    doc.doc_id, collection, doc.version,
+                )
+            if isinstance(doc.access_level, bool) or not isinstance(doc.access_level, int):
+                damaged = True
+                logger.warning(
+                    "무결성 검사: doc_id=%s(컬렉션 %r)의 등급 %r이(가) 정수가 아닙니다. 손상으로 봅니다.",
+                    doc.doc_id, collection, doc.access_level,
+                )
             expected = doc.chunk_count
             try:
                 actual = store.count_chunks_of_document(doc.doc_id, collection)
@@ -389,10 +405,10 @@ class LocalIndexSwitcher:
                         최신 판정에서 뺀다. 정상 버전이 하나도 없는 문서명이면 그 깨진 행들을 모두 최신으로 둔다(비교할
                         상대가 없는데 빼면 그 문서가 버전 없는 질문에서 사라진다). 같은 행·같은 값은 이 인스턴스에서
                         WARNING을 한 번만 남긴다(앱에는 인스턴스가 하나다). 예외로 올리면 그 행 하나 때문에 모든 오프라인
-                        질문이 실패하고, 그 행은 ACTIVE로 보고되어 동기화로도 고쳐지지 않기 때문이다. 무결성
-                        검사(D-28)는 아직 이 행을 손상으로 보지 않는다(서버에서 온 값이면 재동기화로 고쳐지지 않아
-                        전체 재동기화가 반복될 수 있음. 스테이징(D-24)의 형식 검사와 함께 정할 일).
-                        문서 등급이 정수가 아닌 행(직접 손상)은 권한을 확인할 수 없으므로 doc_ids에서도 뺀다.
+                        질문이 실패하고, 일반 동기화로는 고쳐지지 않기 때문이다. 대신 무결성
+                        검사(D-28)가 이 행을 손상으로 보고해 전체 재동기화로 고친다.
+                        문서 등급이 정수가 아닌 행(직접 손상)은 권한을 확인할 수 없으므로 doc_ids에서도 뺀다
+                        (이것도 D-28이 손상으로 보고한다).
         doc_versions    doc_ids 문서의 버전 문자열 그대로(깨진 값 포함). C-07이 질문 버전 일치에 쓴다
                         (SearchScope.doc_ids_with_version. 깨진 버전은 어떤 질문 버전과도 일치하지 않는다).
         collection, db_version  활성 컬렉션이 없으면(한 번도 동기화하지 않음) 빈 집합, collection ''을 돌려준다.
