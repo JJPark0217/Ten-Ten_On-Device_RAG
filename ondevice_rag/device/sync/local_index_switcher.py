@@ -325,7 +325,8 @@ class LocalIndexSwitcher:
             - 접두어가 없는 컬렉션(어댑터의 기본 컬렉션 등. 앱이 만든 것이 아니다).
 
         순서와 중단: (1) 한 연결·한 읽기 트랜잭션에서 활성 컬렉션과 전체 행을 읽고 닫은 뒤 Vector DB 컬렉션 목록을 읽어
-        지울 컬렉션을 정한다. (2) 컬렉션째 지우지 않는 STAGED 행의 chunk를 지운다(행의 컬렉션을 넘긴다. None을 넘기면 어댑터
+        지울 컬렉션을 정한다. 이때 STAGED 행이 있으면 모두 수신 중(staged_at=NULL)으로 되돌려 커밋한다(지우다 멈춰도
+        commit_switch가 거절하도록). (2) 컬렉션째 지우지 않는 STAGED 행의 chunk를 지운다(행의 컬렉션을 넘긴다. None을 넘기면 어댑터
         기본 컬렉션을 지우게 된다). Vector DB에 없는 컬렉션은 조회하지 않는다. (3) STAGED 행을 지우고 커밋한다. (4) 지울 컬렉션을
         drop한다. 어느 단계에서 죽거나 예외가 나도 다시 부르면 이어서 지워진다: 2단계 중이면 STAGED 행이 남아 있고,
         3단계 뒤 4단계 전이면 행 없는 비활성 접두어 컬렉션이 남아 다음 호출이 지운다. chunk 없는 STAGED 행이 남아도
@@ -352,6 +353,10 @@ class LocalIndexSwitcher:
                 conn.execute("BEGIN")   # 활성 컬렉션과 행 목록을 같은 시점에 읽는다
             active = self._settings.get_many(conn, ["active_collection"]).get("active_collection") or ""
             rows = self._catalog.list_docs(conn)
+            if any(d.status == LocalDocStatus.STAGED for d in rows):
+                # chunk를 지우기 전에 STAGED 행을 수신 중으로 되돌려 커밋한다. 지우다 멈춰도 chunk가 모자란 행이
+                # 완료로 남아 commit_switch(D-25)에 전환되는 일이 없다(수신 중 행은 거절된다)
+                self._catalog.mark_staged_receiving(conn)
         # 여기서부터 DB 연결은 닫혀 있다
         staged = [d for d in rows if d.status == LocalDocStatus.STAGED]
         kept = {d.collection for d in rows if d.status != LocalDocStatus.STAGED}

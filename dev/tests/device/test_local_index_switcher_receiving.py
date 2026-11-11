@@ -317,3 +317,42 @@ def test_정리_중_행_삭제가_실패하면_행이_남고_원래_예외가_�
     monkeypatch.undo()
     switcher.discard_staged_changes()
     assert rows(connect) == []
+
+
+# ---------------------------------------------------------------- D-27이 지우다 멈춘 경우
+def test_mark_staged_receiving은_완료된_STAGED_행만_수신_중으로_되돌린다(connect):
+    put_doc(connect, 1, ACTIVE_COLLECTION, "STAGED")
+    put_doc(connect, 2, ACTIVE_COLLECTION, "STAGED", staged_at=None)
+    put_doc(connect, 3, ACTIVE_COLLECTION, "ACTIVE")
+    put_doc(connect, 4, NEW_COLLECTION, "STAGED")
+    with connect() as conn:
+        assert LocalCatalogRepository().mark_staged_receiving(conn) == 2
+    assert state(connect) == [(1, "STAGED", True), (2, "STAGED", True), (3, "ACTIVE", False)]
+    assert state(connect, NEW_COLLECTION) == [(4, "STAGED", True)]
+
+
+def test_D27이_chunk를_지우다_멈추면_행이_수신_중으로_남아_commit_switch가_거절한다(connect, store, monkeypatch):
+    put_setting(connect, active_collection=OLD, db_version=3, applied_level=1)
+    sw = LocalIndexSwitcher(connect, vector_store=store)
+    sw.stage_document(entry(), two_items(), collection=OLD)   # 완료된 STAGED 행 + chunk 2개
+    assert state(connect, OLD) == [(1, "STAGED", False)]
+
+    def die(*args, **kwargs):
+        raise OSError("삭제 실패")
+
+    monkeypatch.setattr(store, "delete_chunks_of_document", die)
+    with pytest.raises(OSError):
+        sw.discard_staged_changes()
+    assert state(connect, OLD) == [(1, "STAGED", True)]
+    with pytest.raises(SwitchError, match="수신"):
+        sw.commit_switch(make_plan(add=[ent(1, version="2", chunk_count=2)]))
+    monkeypatch.undo()
+    sw.discard_staged_changes()
+    assert rows(connect) == [] and store.count_chunks_of_document(1, OLD) == 0
+
+
+def test_STAGED가_없으면_D27은_행을_쓰지_않는다(connect, store):
+    put_setting(connect, active_collection=OLD, db_version=3, applied_level=1)
+    put_doc(connect, 1, OLD, "ACTIVE", staged_at=None)
+    LocalIndexSwitcher(connect, vector_store=store).discard_staged_changes()
+    assert state(connect, OLD) == [(1, "ACTIVE", True)]

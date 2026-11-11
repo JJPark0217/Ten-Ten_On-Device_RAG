@@ -288,6 +288,16 @@ class LocalCatalogRepository:
             deleted += cur.rowcount
         return deleted
 
+    def mark_staged_receiving(self, conn: sqlite3.Connection) -> int:
+        """모든 STAGED 행을 "수신 중"(staged_at=NULL)으로 되돌린다(D-27). 바꾼 행 수를 돌려준다.
+
+        chunk를 지우기 전에 부른다. 지우다 멈춰도 chunk가 모자란 행이 "완료"로 남지 않아 commit_switch(D-25)가 거절한다."""
+        cur = conn.execute(
+            "UPDATE local_documents SET staged_at = NULL WHERE status = ? AND staged_at IS NOT NULL",
+            (LocalDocStatus.STAGED.value,),
+        )
+        return cur.rowcount
+
     def delete_staged(self, conn: sqlite3.Connection) -> int:
         """모든 컬렉션의 STAGED 행을 지운다(D-27 discard_staged_changes). 지운 행 수를 돌려준다."""
         cur = conn.execute("DELETE FROM local_documents WHERE status = ?", (LocalDocStatus.STAGED.value,))
