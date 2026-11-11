@@ -2,8 +2,8 @@
 
 지금 구현된 것: 검색 범위 제공 current_scope(D-30), 인덱스 읽기·쓰기 잠금 index_lock(D-31, sync/index_lock.py),
 무결성 검사 check_integrity(D-28),
-문서 스테이징 stage_document(D-24), 미완료 정리 discard_staged_changes(D-27).
-커밋 전환(D-25), 제거 문서·이전 컬렉션 정리(D-26),
+문서 스테이징 stage_document(D-24), 미완료 정리 discard_staged_changes(D-27), 커밋 전환 commit_switch(D-25).
+제거 문서·이전 컬렉션 정리(D-26),
 전체 삭제(D-29), 전체 재동기화 컬렉션(D-32)은 이후 항목이며 같은 클래스에 이어 붙인다.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import datetime
 
 import numpy as np
@@ -26,7 +27,7 @@ from ondevice_rag.device.storage.local_catalog_repository import (
     LocalDocument,
 )
 from ondevice_rag.device.sync.index_lock import IndexLock
-from ondevice_rag.ragcore.domain.api_schemas import ChunkPage, SyncDocEntry
+from ondevice_rag.ragcore.domain.api_schemas import ChunkPage, SyncDocEntry, SyncPlan
 from ondevice_rag.ragcore.domain.objects import ChunkRecord, SearchScope
 from ondevice_rag.ragcore.domain.versions import version_key
 from ondevice_rag.ragcore.ports.vector_store import VectorStore
@@ -46,6 +47,42 @@ _COMMON_EQUIPMENT = "공통"   # chunk가 없는 문서의 장비명(7.3절)
 COLLECTION_PREFIX = "chunks_"
 
 
+class SwitchError(RuntimeError):
+    """commit_switch가 DB 상태와 계획이 맞지 않아 전환하지 않았다(아무것도 바뀌지 않았다).
+
+    STAGED 행이 계획과 다르거나, 내리라는 문서가 ACTIVE가 아니거나, 전환 뒤 권한 밖 문서가 남게 되는 경우다.
+    호출 쪽(D-22)은 이번 동기화를 실패로 끝내고 discard_staged_changes로 정리한 뒤 다음 주기에 새 계획을 받는다."""
+
+
+@dataclass(frozen=True)
+class SwitchResult:
+    """commit_switch의 결과. 호출 쪽(D-22)이 9단계 완료 보고와 안내에 쓴다(6.5절).
+
+    added_doc_ids, removed_doc_ids  이번 전환으로 검색 범위에 새로 들어온/빠진 doc_id. 일반 동기화는 계획의 add·remove이고,
+                    전체 재동기화는 이전 활성 컬렉션의 ACTIVE 집합과 새 집합의 차이다(같은 문서를 다시 받은 것은 세지 않는다).
+    rows_demoted    이번 전환에서 REMOVING으로 내린 행 수(전체 재동기화면 새 컬렉션이 아닌 모든 컬렉션의 ACTIVE 행으로,
+                    비활성 컬렉션의 잔여 행도 센다. 정리(D-26) 대상의 크기)
+    doc_count       전환 뒤 활성 컬렉션의 ACTIVE 문서 수(SyncCompleteRequest.doc_count)
+    collection, previous_collection  전환 뒤 활성 컬렉션과 이전 활성 컬렉션(없었으면 None)
+    previous_applied_level  이전 반영 등급. 저장된 값이 없거나 깨졌으면 None(이 전환이 새 값으로 덮는다)
+    """
+
+    added_doc_ids: frozenset[int]
+    removed_doc_ids: frozenset[int]
+    rows_demoted: int
+    doc_count: int
+    full_resync: bool
+    collection: str
+    previous_collection: str | None
+    previous_applied_level: int | None
+    applied_level: int
+    db_version: int
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _decode_vector(text: str, chunk_id: str) -> np.ndarray:
     """ChunkItem.embedding(float32 리틀엔디언 배열의 Base64)을 벡터로 바꾼다. 깨졌으면 ValueError."""
     try:
@@ -61,7 +98,8 @@ def _decode_vector(text: str, chunk_id: str) -> np.ndarray:
 
 
 class LocalIndexSwitcher:
-    """단말기 로컬 인덱스. 지금은 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사, 문서 스테이징, 미완료 정리가 있다.
+    """단말기 로컬 인덱스. 지금은 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사, 문서 스테이징, 미완료 정리,
+    커밋 전환이 있다.
 
     connect     DB 연결을 여는 함수. `with connect() as conn:`으로 쓰며, 정상 종료면 commit, 예외면 rollback하고
                 닫는 컨텍스트 매니저를 돌려줘야 한다(DeviceIdentityStore, DeviceSettingsView와 같다).
@@ -323,6 +361,203 @@ class LocalIndexSwitcher:
                 "미완료 정리: STAGED 행 %d개(chunk %d개)와 컬렉션 %s을(를) 지웠습니다.", len(staged), chunks, to_drop,
             )
 
+    def commit_switch(
+        self,
+        plan: SyncPlan,
+        *,
+        new_collection: str | None = None,
+        now: datetime | None = None,
+    ) -> SwitchResult:
+        """스테이징한 문서를 한 트랜잭션으로 전환한다(6.5절 7단계, D-25, NFR-13).
+
+        add 문서를 STAGED → ACTIVE로, remove 문서를 ACTIVE → REMOVING으로 바꾸고 device_settings의 db_version,
+        applied_level, synced_at, sync_fail_count(0), rules_version(plan.rules가 있을 때만), 전체 재동기화면
+        active_collection까지 같은 커밋에 쓴다. 질문은 이 커밋 전이나 후 한쪽만 본다. 실패하면(예외) 아무것도 바뀌지
+        않는다. 이 메서드는 STAGED 행을 지우지 않으며, 정리는 호출 쪽이 discard_staged_changes로 한다.
+
+        plan         동기화 계획(SyncPlan). 전체 재동기화(plan.full_resync)면 remove는 비어 있어야 하고, 모든 add 문서의
+                     등급은 plan.applied_level 이하여야 한다(서버가 지킬 계약, 5.7절).
+        new_collection  전체 재동기화가 chunk를 넣은 새 컬렉션 이름(D-32). 전체 재동기화면 필수이고 COLLECTION_PREFIX로
+                     시작해야 하며(접두어가 없으면 정리가 지우지 못한다), 일반 동기화면 None이어야 한다. 일반 동기화는 활성
+                     컬렉션에 스테이징했으므로 거기서 전환한다.
+        now          전환·동기화 시각. None이면 현재 시각(시간대 포함). datetime이 아니면 TypeError.
+
+        계획이나 인자가 잘못되면 DB를 열기 전에 ValueError(TypeError). DB 상태가 계획과 맞지 않으면 쓰기 전에 SwitchError:
+            - 대상 컬렉션의 STAGED doc_id 집합이 add의 doc_id 집합과 같지 않음(모자라면 스테이징이 빠졌고, 남으면 정리
+              (discard_staged_changes)가 빠졌다). 행의 (문서명, 버전, 등급, chunk_count)가 계획 항목과 다름(다른 계획의 잔여).
+            - 전체 재동기화: 새 컬렉션이 활성 컬렉션과 같거나 STAGED가 아닌 행이 이미 있음.
+            - 일반 동기화: 활성 컬렉션이 없음, remove의 doc_id가 활성 컬렉션의 ACTIVE 행이 아님(계획 요청의 doc_ids는
+              활성 컬렉션의 ACTIVE doc_id여야 한다. REMOVING·STAGED·다른 컬렉션의 행을 보고하면 이 오류가 반복된다).
+            - 전환 뒤 활성 컬렉션에 등급이 정수가 아니거나 plan.applied_level보다 높은 ACTIVE 행이 남음(NFR-12.
+              current_scope는 commit_switch가 상위 문서를 내린다고 전제한다). 서버 계획이 틀렸다는 뜻이므로 가리지 않고
+              실패시킨다. 반복되면 실패 횟수가 쌓여 catalog_damaged → 전체 재동기화가 고친다.
+        써 둔 뒤 바뀐 행 수가 기대와 다르면 SwitchError로 rollback한다(사전 검사를 통과한 뒤 일어날 수 없는 방어선).
+        sqlite3 오류(busy 포함)는 그대로 올라가며 이 경우에도 바뀐 것이 없다. 호출 쪽은 Exception 전체를 같은 실패로 본다.
+
+        전체 재동기화는 새 컬렉션이 아닌 모든 컬렉션의 ACTIVE 행을 REMOVING으로 내린다. 활성이 아니던 컬렉션에 남은 ACTIVE
+        잔여 행(D-28 메모 5번)도 함께 정리 대상이 되어 purge_removed(D-26)가 지운다. 이름만 바뀌고 문서가 0개인 새 컬렉션도
+        허용한다(서버에 문서가 없는 경우. Vector DB에는 첫 add 때 생긴다).
+
+        Vector DB는 건드리지 않는다(vector_store 없이 만든 인스턴스에서도 부를 수 있다). 개수는 스테이징이 이미 대조했고
+        Vector DB는 이 트랜잭션에 묶이지 않으므로 여기서 다시 세도 원자적이지 않다. 틀어지면 D-28 무결성 검사가 잡는다.
+
+        잠금: index_lock을 잡지 않는다(6.5절 "7단계 커밋은 잠금 없이"). 읽기·쓰기 잠금 안팎 어디서 불러도 IndexLockError가
+        나지 않는다. 시작은 BEGIN IMMEDIATE라 읽은 값 위에 쓰는 사이에 다른 연결이 끼지 않는다. 이미 트랜잭션이 열려 있는
+        연결이면 RuntimeError. 전제는 D-27과 같다: 같은 인스턴스의 stage_document·discard_staged_changes·purge_removed(D-26)·
+        wipe_all(D-29)과 겹쳐 부르지 않고 동기화 스레드 안에서 차례로 부른다.
+
+        호출 쪽(D-22): 규칙 파일 저장(6단계)이 끝난 뒤에만 부른다(rules_version이 파일보다 앞서면 안 된다). 성공하면
+        sync_fail_count가 0이 된다. 실패하면 건드리지 않으므로 호출 쪽이 정리 뒤 +1한다(+1은 계획을 받은 뒤의 스테이징·
+        전환 실패만 센다). 전체 재동기화가 성공하면 check_integrity()를 다시 부른다(writing() 밖에서). 커밋 뒤 호출 쪽이 예외로
+        실패로 보더라도(KeyboardInterrupt 등) 다음 discard는 STAGED가 없어 무동작이고, 새 활성 컬렉션은 지워지지 않으며,
+        다음 계획은 빈 계획이라 안전하다.
+        """
+        # --- DB를 열기 전 입력 검사
+        if not _is_int(plan.target_db_version) or plan.target_db_version < 0:
+            raise ValueError(f"target_db_version은 0 이상의 정수여야 합니다: {plan.target_db_version!r}")
+        if not _is_int(plan.applied_level):
+            raise ValueError(f"applied_level은 정수여야 합니다: {plan.applied_level!r}")
+        if now is None:
+            now = datetime.now().astimezone()
+        elif not isinstance(now, datetime):
+            raise TypeError(f"now는 datetime이어야 합니다: {now!r} ({type(now).__name__})")
+        full = plan.full_resync
+        if full:
+            if not isinstance(new_collection, str) or len(new_collection) <= len(COLLECTION_PREFIX) \
+                    or not new_collection.startswith(COLLECTION_PREFIX):
+                raise ValueError(
+                    f"전체 재동기화의 new_collection은 {COLLECTION_PREFIX!r}로 시작하는 이름이어야 합니다: {new_collection!r}"
+                )
+            if plan.remove:
+                raise ValueError("전체 재동기화 계획의 remove는 비어 있어야 합니다(이전 컬렉션 전체를 내립니다)")
+        elif new_collection is not None:
+            raise ValueError("일반 동기화에서는 new_collection을 주지 않습니다(활성 컬렉션에서 전환합니다)")
+        add = {d.doc_id: d for d in plan.add}
+        remove = set(plan.remove)
+        if len(add) != len(plan.add):
+            raise ValueError("계획의 add에 같은 doc_id가 중복됩니다")
+        if len(remove) != len(plan.remove):
+            raise ValueError("계획의 remove에 같은 doc_id가 중복됩니다")
+        if add.keys() & remove:
+            raise ValueError(f"계획의 add와 remove에 같은 doc_id가 있습니다: {sorted(add.keys() & remove)}")
+        too_high = sorted(d.doc_id for d in add.values() if d.access_level > plan.applied_level)
+        if too_high:
+            raise ValueError(f"등급이 계획의 applied_level {plan.applied_level}보다 높은 문서를 추가하라고 합니다: {too_high}")
+
+        # --- 한 트랜잭션
+        with self._connect() as conn:
+            if conn.in_transaction:
+                raise RuntimeError("commit_switch는 트랜잭션이 열려 있지 않은 연결이 필요합니다")
+            conn.execute("BEGIN IMMEDIATE")   # 읽은 값 위에 쓰므로 먼저 쓰기 잠금을 잡는다
+            raw = self._settings.get_many(conn, ["active_collection", "applied_level"])
+            active = raw.get("active_collection") or ""
+            rows = self._catalog.list_docs(conn)
+            try:
+                previous_level: int | None = int(raw["applied_level"]) if "applied_level" in raw else None
+            except ValueError:
+                previous_level = None
+
+            if full:
+                assert new_collection is not None
+                target = new_collection
+                if target == active:
+                    raise SwitchError(f"새 컬렉션 {target!r}이(가) 현재 활성 컬렉션과 같습니다")
+            else:
+                target = active
+                if not target:
+                    raise SwitchError("활성 컬렉션이 없습니다. 처음 받는 동기화는 전체 재동기화여야 합니다")
+
+            target_rows = [r for r in rows if r.collection == target]
+            if full:
+                others = [r for r in target_rows if r.status != LocalDocStatus.STAGED]
+                if others:
+                    raise SwitchError(
+                        f"새 컬렉션 {target!r}에 STAGED가 아닌 행이 이미 있습니다(doc_id {sorted(r.doc_id for r in others)})"
+                    )
+            staged = {r.doc_id: r for r in target_rows if r.status == LocalDocStatus.STAGED}
+            if staged.keys() != add.keys():
+                raise SwitchError(
+                    f"컬렉션 {target!r}의 STAGED 문서가 계획의 add와 다릅니다: 스테이징 안 됨 {sorted(add.keys() - staged.keys())}, "
+                    f"계획에 없는 STAGED {sorted(staged.keys() - add.keys())}"
+                )
+            for doc_id, entry in add.items():
+                row = staged[doc_id]
+                if (row.doc_name, row.version, row.access_level, row.chunk_count) != (
+                    entry.doc_name, entry.version, entry.access_level, entry.chunk_count
+                ):
+                    raise SwitchError(
+                        f"doc_id={doc_id}의 STAGED 행 {(row.doc_name, row.version, row.access_level, row.chunk_count)!r}이(가) "
+                        f"계획 항목 {(entry.doc_name, entry.version, entry.access_level, entry.chunk_count)!r}과 다릅니다"
+                    )
+            previous_active_ids = frozenset(
+                r.doc_id for r in rows if r.collection == active and r.status == LocalDocStatus.ACTIVE
+            ) if active else frozenset()
+            if full:
+                demote: dict[str, list[int]] = {}
+                for r in rows:
+                    if r.collection != target and r.status == LocalDocStatus.ACTIVE:
+                        demote.setdefault(r.collection, []).append(r.doc_id)
+                survivors: list[LocalDocument] = []
+            else:
+                active_rows = {r.doc_id: r for r in target_rows if r.status == LocalDocStatus.ACTIVE}
+                missing = sorted(remove - active_rows.keys())
+                if missing:
+                    raise SwitchError(f"remove의 doc_id {missing}이(가) 활성 컬렉션 {target!r}의 ACTIVE 행이 아닙니다")
+                demote = {target: sorted(remove)} if remove else {}
+                survivors = [r for doc_id, r in active_rows.items() if doc_id not in remove]
+            # 전환 뒤 남는 ACTIVE 행(기존 − remove)의 등급. add의 등급은 위에서 확인했고 행이 계획과 같음도 확인했다
+            for r in survivors:
+                if not _is_int(r.access_level) or r.access_level > plan.applied_level:
+                    raise SwitchError(
+                        f"doc_id={r.doc_id}의 등급 {r.access_level!r}이(가) 계획의 applied_level {plan.applied_level}보다 높거나 "
+                        "정수가 아닌데 계획이 내리라고 하지 않았습니다"
+                    )
+
+            # --- 쓰기(위 검사를 모두 통과한 뒤)
+            activated = self._catalog.activate_staged(conn, add.keys(), target, now)
+            if activated != len(add):
+                raise SwitchError(f"{len(add)}개를 ACTIVE로 바꾸려 했는데 {activated}개가 바뀌었습니다")
+            demoted = 0
+            for name, ids in demote.items():
+                changed = self._catalog.mark_removing(conn, ids, name)
+                if changed != len(ids):
+                    raise SwitchError(f"컬렉션 {name!r}의 {len(ids)}개를 REMOVING으로 바꾸려 했는데 {changed}개가 바뀌었습니다")
+                demoted += changed
+            settings: dict[str, str | int] = {
+                "db_version": plan.target_db_version,
+                "applied_level": plan.applied_level,
+                "synced_at": now.isoformat(),
+                "sync_fail_count": 0,
+            }
+            if plan.rules is not None:
+                settings["rules_version"] = plan.rules.version
+            if full:
+                settings["active_collection"] = target
+            self._settings.set_many(conn, settings)
+            doc_count = len(self._catalog.list_docs(conn, target, LocalDocStatus.ACTIVE))
+
+            new_ids = frozenset(add)
+            result = SwitchResult(
+                added_doc_ids=new_ids - previous_active_ids if full else new_ids,
+                removed_doc_ids=previous_active_ids - new_ids if full else frozenset(remove),
+                rows_demoted=demoted,
+                doc_count=doc_count,
+                full_resync=full,
+                collection=target,
+                previous_collection=active or None,
+                previous_applied_level=previous_level,
+                applied_level=plan.applied_level,
+                db_version=plan.target_db_version,
+            )
+        # with를 나오면서 커밋됐다
+        logger.info(
+            "전환 완료: 컬렉션 %r, 추가 %d건·삭제 %d건(행 %d개를 REMOVING으로), 활성 문서 %d개, DB 버전 %d, 등급 %s → %d%s.",
+            result.collection, len(result.added_doc_ids), len(result.removed_doc_ids), result.rows_demoted,
+            result.doc_count, result.db_version, result.previous_applied_level, result.applied_level,
+            " (전체 재동기화)" if full else "",
+        )
+        return result
+
     @staticmethod
     def _collections_to_drop(existing: Iterable[str], active: str, kept: set[str]) -> list[str]:
         """컬렉션째 지울 이름(정렬). 접두어(COLLECTION_PREFIX)로 시작하고, 활성 컬렉션이 아니며, kept에 없는 것.
@@ -369,9 +604,9 @@ class LocalIndexSwitcher:
             - ACTIVE 문서가 0개(처음 실행, 활성 컬렉션만 있고 문서 없음 포함).
             - STAGED·REMOVING 행. 미완료 정리(D-27)와 정리(D-26)가 맡는다.
             - 활성 컬렉션이 아닌 컬렉션의 ACTIVE 행(전환 잔여). 검색되지 않으며(current_scope), 전체 재동기화의
-              전환은 이전 활성 컬렉션의 ACTIVE만 REMOVING으로 내리므로 이 행을 고치지 못한다. 손상으로 보고하면
-              매 동기화가 전체 재동기화가 되는 반복이 생긴다. 그래서 WARNING만 남기고 대조하지 않는다
-              (그 행의 버전·등급도 보지 않는다).
+              전환(commit_switch)이 새 컬렉션이 아닌 모든 컬렉션의 ACTIVE를 REMOVING으로 내려 purge_removed(D-26)가 지우므로
+              다음 전체 재동기화가 정리한다(일반 동기화는 건드리지 않는다). 검색되지 않는 행이라 WARNING만 남기고
+              대조하지 않는다(그 행의 버전·등급도 보지 않는다).
         local_documents·device_settings를 읽지 못하는 SQLite 오류는 그대로 올린다(catalog_damaged는 바뀌지
         않는다). 단말기 자체 DB의 문제는 전체 재동기화로 고쳐지지 않으므로 손상 보고로 가리지 않는다.
         vector_store 없이 만든 인스턴스면 RuntimeError.

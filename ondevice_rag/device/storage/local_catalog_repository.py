@@ -171,7 +171,8 @@ class LocalCatalogRepository:
         """collection에서 doc_ids 중 ACTIVE인 행을 REMOVING으로 바꾼다(D-25). 그 순간부터 검색되지 않는다.
 
         ACTIVE가 아닌 행과 없는 doc_id는 건너뛰고, 바뀐 행 수를 돌려준다(activate_staged와 같은 규칙).
-        전체 재동기화에서 이전 컬렉션을 통째로 내릴 때는 list_docs(collection=이전, status=ACTIVE)의 doc_id를 넘긴다.
+        전체 재동기화에서 이전 컬렉션을 내릴 때는 컬렉션마다 list_docs(collection, status=ACTIVE)의 doc_id를 넘긴다
+        (commit_switch는 새 컬렉션이 아닌 모든 컬렉션을 내린다).
         """
         changed = 0
         for batch in _batches(doc_ids):
