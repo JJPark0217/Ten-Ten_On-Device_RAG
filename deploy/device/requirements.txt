@@ -4,3 +4,8 @@ jinja2
 pydantic>=2
 httpx
 psutil
+# 단말기 sLLM(C-30). 시험한 버전으로 고정한다. PyPI에는 소스(약 77MB)만 있어서 그대로 설치하면 Pi에서 오래 빌드한다.
+# 폐쇄망 설치: 인터넷이 되는 PC에서 미리 빌드된 CPU wheel(https://abetlen.github.io/llama-cpp-python/whl/cpu,
+# Pi용 manylinux aarch64 있음, 64비트 OS 필요)과 의존성을 받아 옮긴 뒤 `pip install --no-index --find-links <폴더>`로
+# 설치한다. 이 절차와 Pi에서의 속도(파일럿 측정과 같은 빌드인지)는 아직 Pi에서 확인하지 않았다.
+llama-cpp-python==0.3.36
