@@ -202,11 +202,28 @@ def test_list_docs_잘못된_status는_빈_목록이_아니라_ValueError(conn, 
         repo.list_docs(conn, status="DELETED")
 
 
+def test_find는_doc_id와_컬렉션이_모두_맞는_행_하나를_상태와_무관하게_찾는다(conn, repo):
+    stage(repo, conn, 1, OLD)
+    stage(repo, conn, 2, OLD)
+    stage(repo, conn, 1, NEW)
+    repo.activate_staged(conn, [2], OLD, T1)
+    repo.mark_removing(conn, [2], OLD)
+
+    found = repo.find(conn, 1, NEW)
+    assert (found.doc_id, found.collection, found.status) == (1, NEW, LocalDocStatus.STAGED)
+    assert found == [d for d in repo.list_docs(conn, NEW) if d.doc_id == 1][0]
+    assert repo.find(conn, 2, OLD).status == LocalDocStatus.REMOVING
+    assert repo.find(conn, 2, NEW) is None      # doc_id는 있지만 다른 컬렉션
+    assert repo.find(conn, 3, OLD) is None      # 없는 doc_id
+    assert repo.find(conn, 1, "없는컬렉션") is None
+
+
 def test_list_docs는_row_factory가_없는_연결에서도_동작한다(repo):
     plain = sqlite3.connect(":memory:")
     plain.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
     stage(repo, plain, 1)
     assert repo.list_docs(plain)[0].doc_id == 1
+    assert repo.find(plain, 1, OLD).doc_id == 1
     assert repo.collections_with_rows(plain) == {OLD}
     plain.close()
 

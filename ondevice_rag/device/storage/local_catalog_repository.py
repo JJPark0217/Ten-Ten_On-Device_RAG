@@ -71,6 +71,22 @@ _COLUMNS = (
 )
 
 
+def _to_document(row: tuple) -> LocalDocument:
+    """_COLUMNS 순서의 행 하나를 LocalDocument로 바꾼다."""
+    return LocalDocument(
+        doc_id=row[0],
+        collection=row[1],
+        doc_name=row[2],
+        version=row[3],
+        access_level=row[4],
+        equipment=row[5],
+        chunk_count=row[6],
+        status=LocalDocStatus(row[7]),
+        staged_at=row[8],
+        activated_at=row[9],
+    )
+
+
 def _to_text(at: datetime) -> str:
     """시각을 저장할 문자열(ISO 8601)로 바꾼다. datetime이 아니면 TypeError.
 
@@ -193,21 +209,17 @@ class LocalCatalogRepository:
         rows = conn.execute(
             f"SELECT {_COLUMNS} FROM local_documents{where} ORDER BY collection, doc_id", params
         ).fetchall()
-        return [
-            LocalDocument(
-                doc_id=row[0],
-                collection=row[1],
-                doc_name=row[2],
-                version=row[3],
-                access_level=row[4],
-                equipment=row[5],
-                chunk_count=row[6],
-                status=LocalDocStatus(row[7]),
-                staged_at=row[8],
-                activated_at=row[9],
-            )
-            for row in rows
-        ]
+        return [_to_document(row) for row in rows]
+
+    def find(self, conn: sqlite3.Connection, doc_id: int, collection: str) -> LocalDocument | None:
+        """(doc_id, collection) 행 하나(상태 무관). 없으면 None. 기본키 조회라 문서 수와 무관하게 한 번에 찾는다.
+
+        쓰는 곳: 스테이징(D-24)의 같은 행 확인. list_docs로 컬렉션 전체를 읽어 찾으면 문서 N개 스테이징이 O(N²)이 된다.
+        """
+        row = conn.execute(
+            f"SELECT {_COLUMNS} FROM local_documents WHERE doc_id = ? AND collection = ?", (doc_id, collection)
+        ).fetchone()
+        return None if row is None else _to_document(row)
 
     def collections_with_rows(self, conn: sqlite3.Connection) -> set[str]:
         """행이 하나라도 남아 있는 컬렉션 이름(상태 무관). D-26·D-27에서 "활성이 아니면서 남은 행이 없는

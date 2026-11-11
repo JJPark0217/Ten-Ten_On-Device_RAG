@@ -1,17 +1,23 @@
 """단말기 로컬 인덱스 전환기 LocalIndexSwitcher (상세설계서 4.2절·6.3절·6.5절, 체크리스트 D-24~32).
 
 지금 구현된 것: 검색 범위 제공 current_scope(D-30), 인덱스 읽기·쓰기 잠금 index_lock(D-31, sync/index_lock.py),
-무결성 검사 check_integrity(D-28).
-문서 스테이징(D-24), 커밋 전환(D-25), 제거 문서·이전 컬렉션 정리(D-26), 미완료 정리(D-27),
+무결성 검사 check_integrity(D-28),
+문서 스테이징 stage_document(D-24).
+커밋 전환(D-25), 제거 문서·이전 컬렉션 정리(D-26), 미완료 정리(D-27),
 전체 삭제(D-29), 전체 재동기화 컬렉션(D-32)은 이후 항목이며 같은 클래스에 이어 붙인다.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
+from datetime import datetime
+
+import numpy as np
 
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
 from ondevice_rag.device.storage.local_catalog_repository import (
@@ -20,7 +26,8 @@ from ondevice_rag.device.storage.local_catalog_repository import (
     LocalDocument,
 )
 from ondevice_rag.device.sync.index_lock import IndexLock
-from ondevice_rag.ragcore.domain.objects import SearchScope
+from ondevice_rag.ragcore.domain.api_schemas import ChunkPage, SyncDocEntry
+from ondevice_rag.ragcore.domain.objects import ChunkRecord, SearchScope
 from ondevice_rag.ragcore.domain.versions import version_key
 from ondevice_rag.ragcore.ports.vector_store import VectorStore
 
@@ -31,8 +38,25 @@ logger = logging.getLogger(__name__)
 _version_key = version_key
 
 
+_COMMON_EQUIPMENT = "공통"   # chunk가 없는 문서의 장비명(7.3절)
+
+
+def _decode_vector(text: str, chunk_id: str) -> np.ndarray:
+    """ChunkItem.embedding(float32 리틀엔디언 배열의 Base64)을 벡터로 바꾼다. 깨졌으면 ValueError."""
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise ValueError(f"chunk {chunk_id}의 벡터가 Base64가 아닙니다") from e
+    if not raw or len(raw) % 4:
+        raise ValueError(f"chunk {chunk_id}의 벡터 길이 {len(raw)}바이트가 float32 배열이 아닙니다")
+    vector = np.frombuffer(raw, dtype="<f4").astype(np.float32)
+    if not np.all(np.isfinite(vector)):
+        raise ValueError(f"chunk {chunk_id}의 벡터에 nan 또는 inf가 있습니다")
+    return vector
+
+
 class LocalIndexSwitcher:
-    """단말기 로컬 인덱스. 지금은 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사만 있다.
+    """단말기 로컬 인덱스. 지금은 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사, 문서 스테이징이 있다.
 
     connect     DB 연결을 여는 함수. `with connect() as conn:`으로 쓰며, 정상 종료면 commit, 예외면 rollback하고
                 닫는 컨텍스트 매니저를 돌려줘야 한다(DeviceIdentityStore, DeviceSettingsView와 같다).
@@ -72,6 +96,153 @@ class LocalIndexSwitcher:
         3단계(2.3절)의 검사가 같은 결과를 다시 낸다. 설정에 저장하면 고쳐진 뒤 지우는 일을 빠뜨렸을 때
         전체 재동기화가 끝없이 반복되고, 재시작 뒤에도 그 잘못된 값이 남는다."""
         return self._catalog_damaged
+
+    def stage_document(
+        self,
+        doc: SyncDocEntry,
+        pages: Iterable[ChunkPage],
+        *,
+        collection: str | None = None,
+    ) -> None:
+        """문서 하나의 chunk를 Vector DB에 넣고 STAGED 행을 커밋한다(6.5절 5단계, D-24).
+
+        doc         동기화 계획의 add 항목. pages는 그 문서의 chunk 페이지들(받는 대로 하나씩 넘겨도 된다).
+        collection  chunk를 넣을 컬렉션. None이면 활성 컬렉션(일반 동기화). 전체 재동기화는 새 컬렉션 이름(D-32)을
+                    넘긴다. 활성 컬렉션이 없는데 None이면 ValueError(처음 받는 동기화는 새 컬렉션을 넘겨야 한다).
+
+        순서: 검사 → Vector DB에 chunk 추가 → 개수 확인 → STAGED 행 insert·commit. 행이 마지막인 이유는 행이 있으면
+        STAGED로 보고 D-27이 폐기·D-25가 전환하기 때문이다. 중간에 죽으면 행 없는 chunk만 남는데, 행이 없어 검색되지도
+        무결성 검사(D-28, ACTIVE 행만 대조)에 걸리지도 않으며 같은 문서를 다시 스테이징할 때 지워진다.
+        실패하면(예외) 이 호출이 넣은 chunk를 지우고 예외를 그대로 올린다. 행은 만들지 않는다.
+
+        검사(실패하면 Vector DB를 건드리지 않고 ValueError):
+            - 버전이 형식(숫자(.숫자)*, 서버 5.3절과 같음)이 아니면 거절한다. 서버가 보낸 값이어도 단말기에 들이지
+              않는다: 들이면 최신 판정(current_scope)이 흐려지고 D-28 손상 보고도 재동기화로 고쳐지지 않는다.
+            - chunk_count가 음수. 같은 (doc_id, collection) 행이 이미 있음(ACTIVE·REMOVING·STAGED 무관. 정리(D-26·D-27)가
+              빠졌다는 뜻이며 같은 chunk id의 add는 Chroma가 조용히 무시하므로 덮어쓰지 않는다).
+        페이지 계약(api_schemas.ChunkPage): page.doc_id = doc.doc_id, page.total = doc.chunk_count, page.offset = 앞서 받은 chunk 수.
+        어긋나면 ValueError. 서버가 줄 수 없는 문서(계획 뒤 삭제·등급 하향)는 404이며, pages에서 올라온 예외
+        (ServerApiError 등)도 같은 정리를 거쳐 그대로 올라간다. 계획이 낡았다는 뜻이므로 호출 쪽(D-22)은 이번 동기화를
+        실패로 끝내고 다음 주기에 새 계획을 받는다.
+        받은 chunk를 검사해 ValueError(그 전에 넣은 chunk는 지운다): 다른 doc_id의 chunk, 문서명·버전·등급이 계획
+        항목과 다른 chunk(행과 chunk 메타데이터가 어긋나지 않게. 깨진 버전이 chunk로 들어오는 길도 막음), 같은 chunk_id 중복, 벡터가 깨졌거나
+        차원이 다름(Base64가 아님, float32 길이가 아님, nan·inf, 빈 벡터), 받은 개수가 doc.chunk_count와 다름.
+        넣은 뒤 Vector DB가 센 개수가 chunk_count와 다르면 RuntimeError(chunk가 조용히 무시됨).
+
+        장비명(equipment)은 첫 chunk(chunk_seq가 가장 작은 것)에서 꺼낸다(계획 항목에 없음). chunk가 0개인 문서
+        (chunk_count==0)는 '공통'이다. chunk_count>0인데 0개를 받으면 오류다.
+
+        잠금: 잡지 않는다. 활성 컬렉션에는 새 doc_id만 넣으므로 읽기(질문·D-28 검사)와 겹치지 않는다(검사는 ACTIVE
+        행만 대조하고, 행은 맨 끝에 생긴다). 동기화 스레드 하나에서 부르는 것이 전제다.
+        """
+        if self._vector_store is None:
+            raise RuntimeError("vector_store 없이 만든 LocalIndexSwitcher에서는 문서를 스테이징할 수 없습니다")
+        if _version_key(doc.version) is None:
+            raise ValueError(f"doc_id={doc.doc_id}의 버전 {doc.version!r}이(가) 형식(숫자(.숫자)*)이 아닙니다")
+        if doc.chunk_count < 0:
+            raise ValueError(f"doc_id={doc.doc_id}의 chunk_count가 음수입니다: {doc.chunk_count}")
+        store = self._vector_store
+
+        with self._connect() as conn:
+            if collection is None:
+                collection = self._settings.get_many(conn, ["active_collection"]).get("active_collection") or ""
+                if not collection:
+                    raise ValueError("활성 컬렉션이 없습니다. 처음 받는 동기화는 새 컬렉션 이름을 넘겨야 합니다")
+            clash = self._catalog.find(conn, doc.doc_id, collection)
+        if clash is not None:
+            raise ValueError(
+                f"doc_id={doc.doc_id}는 컬렉션 {collection!r}에 이미 {clash.status} 행이 있습니다. "
+                "정리(purge_removed·discard_staged_changes)가 먼저 필요합니다"
+            )
+        # 행이 없는데 chunk가 있으면 이전 스테이징이 중간에 죽은 잔여다. 같은 id의 add는 무시되므로 먼저 지운다
+        leftover = store.delete_chunks_of_document(doc.doc_id, collection)
+        if leftover:
+            logger.warning("스테이징: doc_id=%s(컬렉션 %r)의 행 없는 chunk %d개를 지우고 다시 받습니다.",
+                           doc.doc_id, collection, leftover)
+
+        try:
+            equipment = self._add_pages(doc, pages, collection)
+            actual = store.count_chunks_of_document(doc.doc_id, collection)
+            if actual != doc.chunk_count:
+                raise RuntimeError(
+                    f"doc_id={doc.doc_id}(컬렉션 {collection!r}): chunk {doc.chunk_count}개를 넣었는데 Vector DB에는 {actual}개입니다"
+                )
+            with self._connect() as conn:
+                self._catalog.insert_staged(conn, doc, collection, datetime.now().astimezone(), equipment=equipment)
+        except BaseException:
+            try:
+                # 행이 이미 커밋됐으면(커밋 직후 close 근처에서 KeyboardInterrupt 등) chunk를 지우지 않는다. 행은 개수
+                # 대조를 통과한 뒤에만 생기므로 chunk가 온전하고, 지우면 chunk 없는 STAGED 행이 남는다
+                if not self._row_exists(doc.doc_id, collection):
+                    store.delete_chunks_of_document(doc.doc_id, collection)
+            except Exception:
+                logger.exception("스테이징 실패 뒤 doc_id=%s(컬렉션 %r)의 chunk를 지우지 못했습니다. 다음 스테이징이 지웁니다.",
+                                 doc.doc_id, collection)
+            raise
+
+    def _row_exists(self, doc_id: int, collection: str) -> bool:
+        """(doc_id, collection) 행이 있는지. 읽기에 실패하면 False(이전처럼 chunk를 지우는 쪽이 안전: 행이 남았다면
+        chunk 없는 STAGED 행이 되고 D-27이 지운다. 반대로 지우지 않으면 행 없는 chunk가 남아 찾기 어렵다)."""
+        try:
+            with self._connect() as conn:
+                return self._catalog.find(conn, doc_id, collection) is not None
+        except Exception:
+            logger.exception("스테이징 실패 뒤 doc_id=%s(컬렉션 %r)의 행을 확인하지 못했습니다.", doc_id, collection)
+            return False
+
+    def _add_pages(self, doc: SyncDocEntry, pages: Iterable[ChunkPage], collection: str) -> str:
+        """페이지의 chunk를 검사해 Vector DB에 넣고 장비명을 돌려준다. 받은 개수가 chunk_count와 다르면 ValueError."""
+        store = self._vector_store
+        assert store is not None
+        seen: set[str] = set()
+        dim: int | None = None
+        first: tuple[int, str] | None = None   # (chunk_seq, equipment)
+        for page in pages:
+            # 페이지 계약(api_schemas.ChunkPage): doc_id는 요청한 문서, total은 계획의 chunk_count, offset은 이미 받은 개수
+            if page.doc_id != doc.doc_id:
+                raise ValueError(f"doc_id={doc.doc_id}를 요청했는데 doc_id={page.doc_id}의 페이지가 왔습니다")
+            if page.total != doc.chunk_count:
+                raise ValueError(
+                    f"doc_id={doc.doc_id}: 페이지의 total {page.total}이(가) 계획의 chunk_count {doc.chunk_count}와 다릅니다"
+                )
+            if page.offset != len(seen):
+                raise ValueError(f"doc_id={doc.doc_id}: 페이지 offset {page.offset}이(가) 받은 개수 {len(seen)}와 다릅니다")
+            if not page.items and len(seen) < doc.chunk_count:
+                # 끝나기 전의 빈 페이지. 받아들이면 같은 offset을 다시 요청하는 호출 쪽 루프가 끝나지 않는다
+                raise ValueError(f"doc_id={doc.doc_id}: chunk {len(seen)}/{doc.chunk_count}개에서 빈 페이지가 왔습니다")
+            records, vectors = [], []
+            for item in page.items:
+                if item.doc_id != doc.doc_id:
+                    raise ValueError(f"doc_id={doc.doc_id}의 chunk 페이지에 doc_id={item.doc_id}의 chunk {item.chunk_id}가 있습니다")
+                if (item.doc_name, item.version, item.access_level) != (doc.doc_name, doc.version, doc.access_level):
+                    # 행과 chunk의 메타데이터가 어긋나면 인용·버전 필터·등급 필터가 행과 다른 값을 보게 된다.
+                    # 계획 항목의 버전은 위에서 형식 검사를 했으므로 같으면 chunk 버전도 정상이다
+                    raise ValueError(
+                        f"chunk {item.chunk_id}의 (문서명, 버전, 등급) {(item.doc_name, item.version, item.access_level)!r}이(가) "
+                        f"계획의 {(doc.doc_name, doc.version, doc.access_level)!r}과 다릅니다"
+                    )
+                if item.chunk_id in seen:
+                    raise ValueError(f"chunk_id {item.chunk_id}가 중복됩니다")
+                vector = _decode_vector(item.embedding, item.chunk_id)
+                if dim is not None and len(vector) != dim:
+                    raise ValueError(f"chunk {item.chunk_id}의 벡터 차원 {len(vector)}이(가) 앞의 {dim}과 다릅니다")
+                dim = len(vector)
+                seen.add(item.chunk_id)
+                if first is None or item.chunk_seq < first[0]:
+                    first = (item.chunk_seq, item.equipment)
+                records.append(ChunkRecord(
+                    chunk_id=item.chunk_id, doc_id=item.doc_id, doc_name=item.doc_name, version=item.version,
+                    page=item.page, section=item.section, access_level=item.access_level,
+                    equipment=item.equipment, text=item.text, chunk_seq=item.chunk_seq,
+                ))
+                vectors.append(vector)
+            if len(seen) > doc.chunk_count:
+                raise ValueError(f"doc_id={doc.doc_id}: chunk가 계획의 {doc.chunk_count}개보다 많습니다")
+            if records:
+                store.add_chunks(records, np.stack(vectors), collection)
+        if len(seen) != doc.chunk_count:
+            raise ValueError(f"doc_id={doc.doc_id}: 받은 chunk {len(seen)}개가 계획의 {doc.chunk_count}개와 다릅니다")
+        return first[1] if first is not None else _COMMON_EQUIPMENT
 
     def check_integrity(self) -> bool:
         """활성 컬렉션의 ACTIVE 문서마다 local_documents.chunk_count와 Vector DB의 chunk 수를 대조한다(2.3절 3단계).
