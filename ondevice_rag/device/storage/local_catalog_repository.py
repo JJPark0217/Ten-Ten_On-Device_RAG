@@ -222,8 +222,9 @@ class LocalCatalogRepository:
         return None if row is None else _to_document(row)
 
     def collections_with_rows(self, conn: sqlite3.Connection) -> set[str]:
-        """행이 하나라도 남아 있는 컬렉션 이름(상태 무관). D-26·D-27에서 "활성이 아니면서 남은 행이 없는
-        컬렉션"을 고를 때, Vector DB의 컬렉션 목록에서 이 집합과 활성 컬렉션을 빼는 데 쓴다."""
+        """행이 하나라도 남아 있는 컬렉션 이름(상태 무관). D-26에서 "활성이 아니면서 남은 행이 없는 컬렉션"을 고를 때,
+        Vector DB의 컬렉션 목록에서 이 집합과 활성 컬렉션을 빼는 데 쓴다. D-27은 STAGED를 뺀 집합이 필요해서 쓰지
+        않는다(STAGED 행만 있는 컬렉션도 "행 있음"이 되어 지워지지 않는다. list_docs로 상태를 거른다)."""
         return {row[0] for row in conn.execute("SELECT DISTINCT collection FROM local_documents")}
 
     # ------------------------------------------------------------ 지우기 (D-26, D-27, D-29)
@@ -249,7 +250,8 @@ class LocalCatalogRepository:
         return cur.rowcount
 
     def delete_collection_rows(self, conn: sqlite3.Connection, collection: str) -> int:
-        """한 컬렉션의 행을 상태와 무관하게 모두 지운다(D-26·D-27에서 Vector DB 컬렉션을 통째로 지울 때).
+        """한 컬렉션의 행을 상태와 무관하게 모두 지운다(D-26에서 Vector DB 컬렉션을 통째로 지울 때.
+        D-27은 상태와 무관하게 지우는 것이 위험해 쓰지 않는다).
         지운 행 수를 돌려준다. 활성 컬렉션인지는 확인하지 않으므로 호출 쪽이 활성이 아닌 컬렉션만 넘긴다."""
         cur = conn.execute("DELETE FROM local_documents WHERE collection = ?", (collection,))
         return cur.rowcount

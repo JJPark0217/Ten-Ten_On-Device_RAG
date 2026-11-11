@@ -2,8 +2,8 @@
 
 지금 구현된 것: 검색 범위 제공 current_scope(D-30), 인덱스 읽기·쓰기 잠금 index_lock(D-31, sync/index_lock.py),
 무결성 검사 check_integrity(D-28),
-문서 스테이징 stage_document(D-24).
-커밋 전환(D-25), 제거 문서·이전 컬렉션 정리(D-26), 미완료 정리(D-27),
+문서 스테이징 stage_document(D-24), 미완료 정리 discard_staged_changes(D-27).
+커밋 전환(D-25), 제거 문서·이전 컬렉션 정리(D-26),
 전체 삭제(D-29), 전체 재동기화 컬렉션(D-32)은 이후 항목이며 같은 클래스에 이어 붙인다.
 """
 from __future__ import annotations
@@ -40,6 +40,11 @@ _version_key = version_key
 
 _COMMON_EQUIPMENT = "공통"   # chunk가 없는 문서의 장비명(7.3절)
 
+# 단말기가 만드는 컬렉션 이름의 접두어(chunks_<DB 버전>_<생성 시각>, 6.5절). 전체 재동기화의 새 컬렉션(D-32)이 이 접두어로
+# 이름을 만들고, 정리(D-26·D-27)는 이 접두어를 가진 컬렉션만 통째로 지운다. 접두어가 없는 컬렉션(어댑터의 기본 컬렉션 등)은
+# 앱이 만든 것이 아니므로 행이 없어도 지우지 않는다. 컬렉션 삭제는 되돌릴 수 없다.
+COLLECTION_PREFIX = "chunks_"
+
 
 def _decode_vector(text: str, chunk_id: str) -> np.ndarray:
     """ChunkItem.embedding(float32 리틀엔디언 배열의 Base64)을 벡터로 바꾼다. 깨졌으면 ValueError."""
@@ -56,7 +61,7 @@ def _decode_vector(text: str, chunk_id: str) -> np.ndarray:
 
 
 class LocalIndexSwitcher:
-    """단말기 로컬 인덱스. 지금은 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사, 문서 스테이징이 있다.
+    """단말기 로컬 인덱스. 지금은 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사, 문서 스테이징, 미완료 정리가 있다.
 
     connect     DB 연결을 여는 함수. `with connect() as conn:`으로 쓰며, 정상 종료면 commit, 예외면 rollback하고
                 닫는 컨텍스트 매니저를 돌려줘야 한다(DeviceIdentityStore, DeviceSettingsView와 같다).
@@ -112,7 +117,11 @@ class LocalIndexSwitcher:
 
         순서: 검사 → Vector DB에 chunk 추가 → 개수 확인 → STAGED 행 insert·commit. 행이 마지막인 이유는 행이 있으면
         STAGED로 보고 D-27이 폐기·D-25가 전환하기 때문이다. 중간에 죽으면 행 없는 chunk만 남는데, 행이 없어 검색되지도
-        무결성 검사(D-28, ACTIVE 행만 대조)에 걸리지도 않으며 같은 문서를 다시 스테이징할 때 지워진다.
+        무결성 검사(D-28, ACTIVE 행만 대조)에 걸리지도 않는다. 같은 문서를 같은 컬렉션에 다시 스테이징하면 지워지고,
+        새 컬렉션이면 discard_staged_changes(D-27)가 컬렉션째 지운다. 활성 컬렉션에서 이 문서가 다시 add로 오지 않으면
+        (그 사이 서버에서 삭제되거나 단말기 등급이 내려감) 이 chunk는 아무도 지우지 못하고 다음 전체 재동기화가 이전
+        컬렉션을 지울 때까지 남는다. 검색 범위에는 걸리지 않지만 권한 밖 문서의 chunk일 수 있으므로 해결할 항목이
+        필요하다(메모 "활성 컬렉션의 행 없는 잔여 chunk").
         실패하면(예외) 이 호출이 넣은 chunk를 지우고 예외를 그대로 올린다. 행은 만들지 않는다.
 
         검사(실패하면 Vector DB를 건드리지 않고 ValueError):
@@ -243,6 +252,88 @@ class LocalIndexSwitcher:
         if len(seen) != doc.chunk_count:
             raise ValueError(f"doc_id={doc.doc_id}: 받은 chunk {len(seen)}개가 계획의 {doc.chunk_count}개와 다릅니다")
         return first[1] if first is not None else _COMMON_EQUIPMENT
+
+    def discard_staged_changes(self) -> None:
+        """끊긴 동기화의 흔적을 지운다(6.5절 "5~7단계 커밋 전" 행, D-27): STAGED 행과 그 chunk, 그리고 이제 쓸모없는 새 컬렉션.
+
+        시작 때(2.3절 3단계: discard → purge_removed → check_integrity)와 동기화를 시작하기 전(계획 요청 전)에 부른다.
+        없애는 것이 없으면 아무 일도 하지 않으므로 몇 번을 불러도 결과가 같다. 돌려주는 값은 없고(체크리스트 시그니처),
+        지운 것이 있을 때만 INFO 로그를 남긴다(시작 때 지운 것이 있으면 직전 비정상 종료의 잔여물이다).
+
+        지우는 것:
+            - STAGED 행과 그 행의 chunk(행의 컬렉션에서). 컬렉션째 지울 것이면 chunk는 따로 지우지 않는다.
+            - 컬렉션째 지울 것: 이름이 COLLECTION_PREFIX로 시작하고, 활성 컬렉션이 아니며, STAGED 외의 행이 하나도 없는
+              Vector DB 컬렉션(_collections_to_drop). 전체 재동기화가 중간에 끊긴 새 컬렉션과, 행이 생기기 전에
+              끊겨 chunk만 든 새 컬렉션이 여기에 든다.
+        지우지 않는 것:
+            - 활성 컬렉션(이름으로 제외). 그 안의 ACTIVE 문서와 chunk, 행 없는 잔여 chunk도 그대로다. 행 없는 잔여
+              chunk는 같은 문서를 같은 컬렉션에 다시 스테이징할 때만 D-24가 지운다(stage_document 설명의 한계).
+            - ACTIVE나 REMOVING 행이 있는 컬렉션. REMOVING은 전환 뒤 정리 대기 중인 이전 컬렉션이라 purge_removed(D-26)가
+              맡는다. 활성이 아닌 컬렉션에 남은 ACTIVE 행은 D-25의 전체 재동기화 전환이 REMOVING으로 내려야 정리된다
+              (D-28 메모 5번. D-27의 일이 아니다).
+            - 접두어가 없는 컬렉션(어댑터의 기본 컬렉션 등. 앱이 만든 것이 아니다).
+
+        순서와 중단: (1) 한 연결·한 읽기 트랜잭션에서 활성 컬렉션과 전체 행을 읽고 닫은 뒤 Vector DB 컬렉션 목록을 읽어
+        지울 컬렉션을 정한다. (2) 컬렉션째 지우지 않는 STAGED 행의 chunk를 지운다(행의 컬렉션을 넘긴다. None을 넘기면 어댑터
+        기본 컬렉션을 지우게 된다). Vector DB에 없는 컬렉션은 조회하지 않는다. (3) STAGED 행을 지우고 커밋한다. (4) 지울 컬렉션을
+        drop한다. 어느 단계에서 죽거나 예외가 나도 다시 부르면 이어서 지워진다: 2단계 중이면 STAGED 행이 남아 있고,
+        3단계 뒤 4단계 전이면 행 없는 비활성 접두어 컬렉션이 남아 다음 호출이 지운다. chunk 없는 STAGED 행이 남아도
+        검색과 무결성 검사(D-28, ACTIVE만 대조)에는 영향이 없다. 지우기에 쓰는 것은 행의 존재(할 일 목록)와 컬렉션
+        목록뿐이라 활성 컬렉션을 다시 읽어 확인하는 단계는 없다(전제가 지켜지면 늘 아무 일도 하지 않고, 지켜지지 않을
+        때의 경쟁은 다시 읽어도 못 잡는다). 예외는 삼키지 않고 그대로 올린다.
+
+        잠금: index_lock을 잡지 않는다. 읽기·쓰기 잠금 안팎 어디서 불러도 IndexLockError가 나지 않는다. 진행 중인 질문은
+        활성 컬렉션이나 REMOVING 행이 남은 이전 컬렉션(purge가 질문이 모두 끝난 뒤 쓰기 잠금으로 지운다)만 읽으므로
+        여기서 지우는 것과 겹치지 않는다. 전제(문서화하는 유일한 보장): 같은 인스턴스의 stage_document,
+        commit_switch(D-25), purge_removed(D-26), wipe_all(D-29)과 겹쳐 부르지 않고 동기화 스레드 안에서 차례로 부른다.
+        특히 스테이징과 commit_switch 사이에는 부르지 않는다(전환할 STAGED 행이 사라진다). 스테이징 중에 부르면 행이
+        쓰이기 전의 새 컬렉션이 지워질 수 있다.
+
+        호출 쪽: 동기화 전에 실패하면 D-22는 그 동기화를 중단하고(지저분한 상태에서 스테이징하지 않는다) 실패 횟수에 센다.
+        시작 때(D-40)는 purge_removed·check_integrity와 각각 따로 예외를 처리해, 이것이 실패해도 나머지가 돌게 한다.
+        vector_store 없이 만든 인스턴스면 DB를 건드리기 전에 RuntimeError.
+        """
+        if self._vector_store is None:
+            raise RuntimeError("vector_store 없이 만든 LocalIndexSwitcher에서는 미완료 정리를 할 수 없습니다")
+        store = self._vector_store
+        with self._connect() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")   # 활성 컬렉션과 행 목록을 같은 시점에 읽는다
+            active = self._settings.get_many(conn, ["active_collection"]).get("active_collection") or ""
+            rows = self._catalog.list_docs(conn)
+        # 여기서부터 DB 연결은 닫혀 있다
+        staged = [d for d in rows if d.status == LocalDocStatus.STAGED]
+        kept = {d.collection for d in rows if d.status != LocalDocStatus.STAGED}
+        existing = set(store.list_collections())
+        to_drop = self._collections_to_drop(existing, active, kept)
+
+        chunks = 0
+        for d in staged:
+            if d.collection in to_drop or d.collection not in existing:
+                continue   # 컬렉션째 지우거나 Vector DB에 없다(chunk가 없는 문서만 있던 컬렉션)
+            chunks += store.delete_chunks_of_document(d.doc_id, d.collection)
+        if staged:
+            with self._connect() as conn:
+                self._catalog.delete_staged(conn)
+        for name in to_drop:
+            store.drop_collection(name)
+
+        if staged or to_drop:
+            logger.info(
+                "미완료 정리: STAGED 행 %d개(chunk %d개)와 컬렉션 %s을(를) 지웠습니다.", len(staged), chunks, to_drop,
+            )
+
+    @staticmethod
+    def _collections_to_drop(existing: Iterable[str], active: str, kept: set[str]) -> list[str]:
+        """컬렉션째 지울 이름(정렬). 접두어(COLLECTION_PREFIX)로 시작하고, 활성 컬렉션이 아니며, kept에 없는 것.
+
+        kept는 지우면 안 되는 행이 있는 컬렉션 이름이다. discard_staged_changes(D-27)는 STAGED 외의 행이 있는 컬렉션을,
+        purge_removed(D-26)는 남은 행이 있는 컬렉션 전체를 넘긴다. 컬렉션 삭제는 되돌릴 수 없으므로 앱이 만든
+        이름만 대상으로 한다."""
+        return sorted(
+            name for name in existing
+            if name.startswith(COLLECTION_PREFIX) and name != active and name not in kept
+        )
 
     def check_integrity(self) -> bool:
         """활성 컬렉션의 ACTIVE 문서마다 local_documents.chunk_count와 Vector DB의 chunk 수를 대조한다(2.3절 3단계).
