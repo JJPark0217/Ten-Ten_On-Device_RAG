@@ -147,20 +147,20 @@ class LocalIndexSwitcher:
         *,
         collection: str | None = None,
     ) -> None:
-        """문서 하나의 chunk를 Vector DB에 넣고 STAGED 행을 커밋한다(6.5절 5단계, D-24).
+        """문서 하나의 STAGED 행을 먼저 쓰고 chunk를 Vector DB에 넣은 뒤 행을 완료한다(6.5절 5단계, D-24).
 
         doc         동기화 계획의 add 항목. pages는 그 문서의 chunk 페이지들(받는 대로 하나씩 넘겨도 된다).
         collection  chunk를 넣을 컬렉션. None이면 활성 컬렉션(일반 동기화). 전체 재동기화는 새 컬렉션 이름(D-32)을
                     넘긴다. 활성 컬렉션이 없는데 None이면 ValueError(처음 받는 동기화는 새 컬렉션을 넘겨야 한다).
 
-        순서: 검사 → Vector DB에 chunk 추가 → 개수 확인 → STAGED 행 insert·commit. 행이 마지막인 이유는 행이 있으면
-        STAGED로 보고 D-27이 폐기·D-25가 전환하기 때문이다. 중간에 죽으면 행 없는 chunk만 남는데, 행이 없어 검색되지도
-        무결성 검사(D-28, ACTIVE 행만 대조)에 걸리지도 않는다. 같은 문서를 같은 컬렉션에 다시 스테이징하면 지워지고,
-        새 컬렉션이면 discard_staged_changes(D-27)가 컬렉션째 지운다. 활성 컬렉션에서 이 문서가 다시 add로 오지 않으면
-        (그 사이 서버에서 삭제되거나 단말기 등급이 내려감) 이 chunk는 아무도 지우지 못하고 다음 전체 재동기화가 이전
-        컬렉션을 지울 때까지 남는다. 검색 범위에는 걸리지 않지만 권한 밖 문서의 chunk일 수 있으므로 해결할 항목이
-        필요하다(메모 "활성 컬렉션의 행 없는 잔여 chunk").
-        실패하면(예외) 이 호출이 넣은 chunk를 지우고 예외를 그대로 올린다. 행은 만들지 않는다.
+        순서: 검사 → "수신 중" STAGED 행(staged_at=NULL) insert·commit → Vector DB에 chunk 추가 → 개수 확인 →
+        행 완료(staged_at·equipment 채움). 행을 먼저 쓰는 이유: chunk를 넣다 죽어도 행이 할 일 목록이 되어
+        discard_staged_changes(D-27)가 그 행의 컬렉션에서 chunk를 지우기 때문이다(활성 컬렉션에 행 없는 chunk가 남아
+        아무도 못 지우는 일이 없다). 수신 중 행은 검색·무결성 검사(D-28)에 보이지 않고, commit_switch(D-25)는 수신 중
+        행이 있으면 전환하지 않는다.
+        실패하면(예외) 이 호출이 넣은 chunk를 지우고, 지우는 데 성공했을 때만 수신 중 행을 지운 뒤 예외를 그대로 올린다.
+        행이 이미 완료였으면(커밋 직후 중단) 아무것도 지우지 않는다. 행을 읽지 못하거나 chunk 삭제가 실패하면 아무것도
+        지우지 않고 행을 남긴다(D-27이 정리).
 
         검사(실패하면 Vector DB를 건드리지 않고 ValueError):
             - 버전이 형식(숫자(.숫자)*, 서버 5.3절과 같음)이 아니면 거절한다. 서버가 보낸 값이어도 단말기에 들이지
@@ -180,7 +180,7 @@ class LocalIndexSwitcher:
         (chunk_count==0)는 '공통'이다. chunk_count>0인데 0개를 받으면 오류다.
 
         잠금: 잡지 않는다. 활성 컬렉션에는 새 doc_id만 넣으므로 읽기(질문·D-28 검사)와 겹치지 않는다(검사는 ACTIVE
-        행만 대조하고, 행은 맨 끝에 생긴다). 동기화 스레드 하나에서 부르는 것이 전제다.
+        행만 대조하고, 수신 중·STAGED 행은 보지 않는다). 동기화 스레드 하나에서 부르는 것이 전제다.
         """
         if self._vector_store is None:
             raise RuntimeError("vector_store 없이 만든 LocalIndexSwitcher에서는 문서를 스테이징할 수 없습니다")
@@ -196,18 +196,21 @@ class LocalIndexSwitcher:
                 if not collection:
                     raise ValueError("활성 컬렉션이 없습니다. 처음 받는 동기화는 새 컬렉션 이름을 넘겨야 합니다")
             clash = self._catalog.find(conn, doc.doc_id, collection)
-        if clash is not None:
-            raise ValueError(
-                f"doc_id={doc.doc_id}는 컬렉션 {collection!r}에 이미 {clash.status} 행이 있습니다. "
-                "정리(purge_removed·discard_staged_changes)가 먼저 필요합니다"
-            )
-        # 행이 없는데 chunk가 있으면 이전 스테이징이 중간에 죽은 잔여다. 같은 id의 add는 무시되므로 먼저 지운다
-        leftover = store.delete_chunks_of_document(doc.doc_id, collection)
-        if leftover:
-            logger.warning("스테이징: doc_id=%s(컬렉션 %r)의 행 없는 chunk %d개를 지우고 다시 받습니다.",
-                           doc.doc_id, collection, leftover)
+            if clash is not None:
+                raise ValueError(
+                    f"doc_id={doc.doc_id}는 컬렉션 {collection!r}에 이미 {clash.status} 행이 있습니다. "
+                    "정리(purge_removed·discard_staged_changes)가 먼저 필요합니다"
+                )
+            # chunk를 넣기 전에 "수신 중" 행(STAGED, staged_at=NULL)을 먼저 커밋한다(충돌 검사 직후. 그 사이 끼어든 행은 PK가 막는다).
+            # 이 뒤 어디서 죽어도 행이 할 일 목록이 되어 discard_staged_changes(D-27)가 chunk를 지운다
+            self._catalog.insert_receiving(conn, doc, collection)
 
         try:
+            # 행이 없는데 chunk가 있으면 이전 스테이징이 죽은 잔여다. 같은 id의 add는 무시되므로 먼저 지운다
+            leftover = store.delete_chunks_of_document(doc.doc_id, collection)
+            if leftover:
+                logger.warning("스테이징: doc_id=%s(컬렉션 %r)의 행 없는 chunk %d개를 지우고 다시 받습니다.",
+                               doc.doc_id, collection, leftover)
             equipment = self._add_pages(doc, pages, collection)
             actual = store.count_chunks_of_document(doc.doc_id, collection)
             if actual != doc.chunk_count:
@@ -215,27 +218,37 @@ class LocalIndexSwitcher:
                     f"doc_id={doc.doc_id}(컬렉션 {collection!r}): chunk {doc.chunk_count}개를 넣었는데 Vector DB에는 {actual}개입니다"
                 )
             with self._connect() as conn:
-                self._catalog.insert_staged(conn, doc, collection, datetime.now().astimezone(), equipment=equipment)
+                self._catalog.complete_staged(conn, doc.doc_id, collection, datetime.now().astimezone(), equipment)
         except BaseException:
-            try:
-                # 행이 이미 커밋됐으면(커밋 직후 close 근처에서 KeyboardInterrupt 등) chunk를 지우지 않는다. 행은 개수
-                # 대조를 통과한 뒤에만 생기므로 chunk가 온전하고, 지우면 chunk 없는 STAGED 행이 남는다
-                if not self._row_exists(doc.doc_id, collection):
-                    store.delete_chunks_of_document(doc.doc_id, collection)
-            except Exception:
-                logger.exception("스테이징 실패 뒤 doc_id=%s(컬렉션 %r)의 chunk를 지우지 못했습니다. 다음 스테이징이 지웁니다.",
-                                 doc.doc_id, collection)
+            self._abort_receiving(doc.doc_id, collection)
             raise
 
-    def _row_exists(self, doc_id: int, collection: str) -> bool:
-        """(doc_id, collection) 행이 있는지. 읽기에 실패하면 False(이전처럼 chunk를 지우는 쪽이 안전: 행이 남았다면
-        chunk 없는 STAGED 행이 되고 D-27이 지운다. 반대로 지우지 않으면 행 없는 chunk가 남아 찾기 어렵다)."""
+    def _abort_receiving(self, doc_id: int, collection: str) -> None:
+        """스테이징 실패 정리. 행이 할 일 목록이므로 chunk 삭제가 끝난 뒤에만 수신 중 행을 지운다. 예외는 올리지 않는다.
+
+        - 행이 완료(staged_at이 있음)이거나 STAGED가 아니면 아무것도 지우지 않는다(커밋 직후 KeyboardInterrupt 등. chunk가 온전하다).
+        - 행을 읽지 못하면 아무것도 지우지 않는다. 남은 수신 중 행을 D-27이 chunk와 함께 지운다.
+        - 수신 중이면 chunk를 지우고, 성공했을 때만 행을 지운다. chunk 삭제가 실패하면 행을 남겨 D-27에 맡긴다.
+        - 행이 없으면(누군가 지움) chunk만 지운다."""
+        store = self._vector_store
+        assert store is not None
         try:
             with self._connect() as conn:
-                return self._catalog.find(conn, doc_id, collection) is not None
+                row = self._catalog.find(conn, doc_id, collection)
         except Exception:
-            logger.exception("스테이징 실패 뒤 doc_id=%s(컬렉션 %r)의 행을 확인하지 못했습니다.", doc_id, collection)
-            return False
+            logger.exception("스테이징 실패 뒤 doc_id=%s(컬렉션 %r)의 행을 읽지 못해 아무것도 지우지 않았습니다. 다음 정리(D-27)가 지웁니다.",
+                             doc_id, collection)
+            return
+        if row is not None and (row.status != LocalDocStatus.STAGED or row.staged_at is not None):
+            return   # 완료됐거나 이미 다른 상태가 된 행(ACTIVE·REMOVING)의 chunk는 건드리지 않는다
+        try:
+            store.delete_chunks_of_document(doc_id, collection)
+            if row is not None:
+                with self._connect() as conn:
+                    self._catalog.delete_receiving(conn, doc_id, collection)
+        except Exception:
+            logger.exception("스테이징 실패 뒤 doc_id=%s(컬렉션 %r)의 정리에 실패했습니다. 수신 중 행이 남아 다음 정리(D-27)가 지웁니다.",
+                             doc_id, collection)
 
     def _add_pages(self, doc: SyncDocEntry, pages: Iterable[ChunkPage], collection: str) -> str:
         """페이지의 chunk를 검사해 Vector DB에 넣고 장비명을 돌려준다. 받은 개수가 chunk_count와 다르면 ValueError."""
@@ -304,8 +317,8 @@ class LocalIndexSwitcher:
               Vector DB 컬렉션(_collections_to_drop). 전체 재동기화가 중간에 끊긴 새 컬렉션과, 행이 생기기 전에
               끊겨 chunk만 든 새 컬렉션이 여기에 든다.
         지우지 않는 것:
-            - 활성 컬렉션(이름으로 제외). 그 안의 ACTIVE 문서와 chunk, 행 없는 잔여 chunk도 그대로다. 행 없는 잔여
-              chunk는 같은 문서를 같은 컬렉션에 다시 스테이징할 때만 D-24가 지운다(stage_document 설명의 한계).
+            - 활성 컬렉션(이름으로 제외). 그 안의 ACTIVE 문서와 chunk는 그대로다. 단, 스테이징이 죽어 남은 STAGED
+              행(수신 중 포함)의 chunk는 위 2번대로 지운다(stage_document가 행을 먼저 쓰므로 행 없는 잔여 chunk는 없다).
             - ACTIVE나 REMOVING 행이 있는 컬렉션. REMOVING은 전환 뒤 정리 대기 중인 이전 컬렉션이라 purge_removed(D-26)가
               맡는다. 활성이 아닌 컬렉션에 남은 ACTIVE 행은 D-25의 전체 재동기화 전환이 REMOVING으로 내려야 정리된다
               (D-28 메모 5번. D-27의 일이 아니다).
@@ -383,6 +396,7 @@ class LocalIndexSwitcher:
         now          전환·동기화 시각. None이면 현재 시각(시간대 포함). datetime이 아니면 TypeError.
 
         계획이나 인자가 잘못되면 DB를 열기 전에 ValueError(TypeError). DB 상태가 계획과 맞지 않으면 쓰기 전에 SwitchError:
+            - 대상 컬렉션에 수신이 끝나지 않은 STAGED 행(staged_at이 NULL. 스테이징이 죽은 잔여)이 있음.
             - 대상 컬렉션의 STAGED doc_id 집합이 add의 doc_id 집합과 같지 않음(모자라면 스테이징이 빠졌고, 남으면 정리
               (discard_staged_changes)가 빠졌다). 행의 (문서명, 버전, 등급, chunk_count)가 계획 항목과 다름(다른 계획의 잔여).
             - 전체 재동기화: 새 컬렉션이 활성 컬렉션과 같거나 STAGED가 아닌 행이 이미 있음.
@@ -475,6 +489,12 @@ class LocalIndexSwitcher:
                         f"새 컬렉션 {target!r}에 STAGED가 아닌 행이 이미 있습니다(doc_id {sorted(r.doc_id for r in others)})"
                     )
             staged = {r.doc_id: r for r in target_rows if r.status == LocalDocStatus.STAGED}
+            receiving = sorted(d for d, r in staged.items() if r.staged_at is None)
+            if receiving:
+                raise SwitchError(
+                    f"컬렉션 {target!r}에 수신이 끝나지 않은 STAGED 행(staged_at 없음)이 있습니다(doc_id {receiving}). "
+                    "정리(discard_staged_changes)가 먼저 필요합니다"
+                )
             if staged.keys() != add.keys():
                 raise SwitchError(
                     f"컬렉션 {target!r}의 STAGED 문서가 계획의 add와 다릅니다: 스테이징 안 됨 {sorted(add.keys() - staged.keys())}, "

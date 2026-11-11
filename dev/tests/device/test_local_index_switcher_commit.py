@@ -51,12 +51,13 @@ def put_setting(connect, **values) -> None:
         DeviceSettingsRepository().set_many(conn, values)
 
 
-def put_doc(connect, doc_id, collection, status, level=1, version="1", chunk_count=2) -> None:
+def put_doc(connect, doc_id, collection, status, level=1, version="1", chunk_count=2, staged_at="2026-11-01T00:00:00+09:00") -> None:
+    """staged_at=None인 STAGED 행은 "수신 중"(스테이징이 죽은 잔여)이다."""
     with connect() as conn:
         conn.execute(
             "INSERT INTO local_documents (doc_id, collection, doc_name, version, access_level, equipment, "
-            "chunk_count, status) VALUES (?, ?, ?, ?, ?, '공통', ?, ?)",
-            (doc_id, collection, f"매뉴얼{doc_id}", version, level, chunk_count, status),
+            "chunk_count, status, staged_at) VALUES (?, ?, ?, ?, ?, '공통', ?, ?, ?)",
+            (doc_id, collection, f"매뉴얼{doc_id}", version, level, chunk_count, status, staged_at),
         )
 
 

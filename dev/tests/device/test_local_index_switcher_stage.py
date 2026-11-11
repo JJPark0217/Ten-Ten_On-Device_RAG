@@ -266,11 +266,11 @@ def test_Vector_DB가_chunk를_무시하면_RuntimeError(switcher, connect, stor
     assert rows(connect) == []
 
 
-def test_행_insert가_실패하면_chunk를_지운다(switcher, connect, store, monkeypatch):
+def test_행_완료가_실패하면_chunk와_수신_중_행을_지운다(switcher, connect, store, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("insert 실패")
 
-    monkeypatch.setattr(LocalCatalogRepository, "insert_staged", boom)
+    monkeypatch.setattr(LocalCatalogRepository, "complete_staged", boom)
     with pytest.raises(RuntimeError, match="insert"):
         switcher.stage_document(entry(), [page([item(seq=0), item(seq=1)])])
     assert_clean(connect, store)

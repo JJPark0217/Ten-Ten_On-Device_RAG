@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS local_documents (
     equipment    TEXT NOT NULL,
     chunk_count  INTEGER NOT NULL CHECK (chunk_count >= 0),
     status       TEXT NOT NULL CHECK (status IN ('STAGED', 'ACTIVE', 'REMOVING')),
-    staged_at    TEXT,
+    staged_at    TEXT,                      -- STAGED에서 NULL = chunk 수신 중(미완료). 완료되면 시각이 채워진다
     activated_at TEXT,
     PRIMARY KEY (doc_id, collection)        -- 전체 재동기화 중에는 같은 문서가 두 컬렉션에 있다
 );

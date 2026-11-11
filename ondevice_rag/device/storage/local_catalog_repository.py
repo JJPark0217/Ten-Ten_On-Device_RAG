@@ -4,7 +4,8 @@
 중에는 같은 문서가 이전 컬렉션(ACTIVE)과 새 컬렉션(STAGED)에 함께 있으므로 키는 (doc_id, collection)이다.
 
 상태 흐름 (6.5절):
-    STAGED   stage_document(D-24)가 chunk를 Vector DB에 넣은 뒤 쓴다. 아직 검색되지 않는다
+    STAGED   stage_document(D-24)가 chunk를 받기 전에 먼저 쓴다(staged_at NULL = 수신 중, 완료되면 시각이 채워진다).
+             아직 검색되지 않는다
     ACTIVE   commit_switch(D-25)가 STAGED에서 바꾼다. 검색 대상
     REMOVING commit_switch(D-25)가 ACTIVE에서 바꾼다. 검색되지 않으며, purge_removed(D-26)가 chunk와 행을 지운다
     STAGED 행은 discard_staged_changes(D-27)가, 전체는 wipe_all(D-29)이 지운다.
@@ -146,6 +147,48 @@ class LocalCatalogRepository:
                 _to_text(staged_at),
             ),
         )
+
+    def insert_receiving(
+        self, conn: sqlite3.Connection, doc: SyncDocEntry, collection: str
+    ) -> None:
+        """chunk를 받기 시작했다는 표시로 STAGED 행을 먼저 넣는다(D-24 stage_document). 아직 완료가 아니다.
+
+        staged_at=NULL, equipment=''인 STAGED 행이다("수신 중"). 이 행이 있으면 그 문서의 chunk가 Vector DB에
+        들어갔을 수 있다는 뜻이라, 도중에 죽어도 discard_staged_changes(D-27)가 이 행을 보고 chunk를 지운다.
+        완료되면 complete_staged가 staged_at·equipment를 채운다. commit_switch(D-25)는 수신 중인 행이 있으면
+        전환하지 않는다. 같은 (doc_id, collection) 행이 이미 있으면 sqlite3.IntegrityError(insert_staged와 같다)."""
+        conn.execute(
+            f"INSERT INTO local_documents ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, '', ?, ?, NULL, NULL)",
+            (
+                doc.doc_id, collection, doc.doc_name, doc.version, doc.access_level,
+                doc.chunk_count, LocalDocStatus.STAGED.value,
+            ),
+        )
+
+    def complete_staged(
+        self, conn: sqlite3.Connection, doc_id: int, collection: str, staged_at: datetime, equipment: str
+    ) -> None:
+        """수신 중인 행(STAGED, staged_at IS NULL)을 완료로 바꾼다: staged_at과 equipment를 채운다(D-24).
+
+        바뀐 행이 정확히 하나가 아니면(행이 없거나 이미 완료·ACTIVE·REMOVING) RuntimeError. 호출 쪽이 쓴 행이
+        누군가 지웠거나 바꿨다는 뜻이다."""
+        cur = conn.execute(
+            "UPDATE local_documents SET staged_at = ?, equipment = ? "
+            "WHERE doc_id = ? AND collection = ? AND status = ? AND staged_at IS NULL",
+            (_to_text(staged_at), equipment, doc_id, collection, LocalDocStatus.STAGED.value),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError(f"doc_id={doc_id}(컬렉션 {collection!r})의 수신 중 행을 완료로 바꾸지 못했습니다(바뀐 행 {cur.rowcount}개)")
+
+    def delete_receiving(self, conn: sqlite3.Connection, doc_id: int, collection: str) -> int:
+        """수신 중인 행(STAGED, staged_at IS NULL) 하나를 지운다(D-24 실패 정리). 지운 행 수(0 또는 1)를 돌려준다.
+
+        완료된 STAGED, ACTIVE, REMOVING 행은 지우지 않는다."""
+        cur = conn.execute(
+            "DELETE FROM local_documents WHERE doc_id = ? AND collection = ? AND status = ? AND staged_at IS NULL",
+            (doc_id, collection, LocalDocStatus.STAGED.value),
+        )
+        return cur.rowcount
 
     def activate_staged(
         self, conn: sqlite3.Connection, doc_ids: Iterable[int], collection: str, now: datetime
