@@ -1,0 +1,20 @@
+<!doctype html>
+{#
+  단말기 화면(SCR-D01~D05)의 공통 틀(I-43). 각 화면은 {% extends "base.html" %}로 이 틀을 쓰고
+  title·head·content·scripts 블록을 채운다. 화면은 7인치 터치스크린을 세로(600×1024)로 쓴다.
+  url_for가 동작하려면 단말기 앱(FastAPI 객체)에 StaticFiles를 name="static"으로 마운트하고(APIRouter에
+  마운트하면 include_router 때 빠진다), 템플릿 응답에 request를 넘긴다.
+#}
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}On-Device RAG{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='/style.css') }}">
+  {% block head %}{% endblock %}
+</head>
+<body>
+  {% block content %}{% endblock %}
+  {% block scripts %}{% endblock %}
+</body>
+</html>
