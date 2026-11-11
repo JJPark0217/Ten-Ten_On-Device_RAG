@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -22,22 +21,14 @@ from ondevice_rag.device.storage.local_catalog_repository import (
 )
 from ondevice_rag.device.sync.index_lock import IndexLock
 from ondevice_rag.ragcore.domain.objects import SearchScope
+from ondevice_rag.ragcore.domain.versions import version_key
 from ondevice_rag.ragcore.ports.vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
 
-# 서버가 파일명에서 버전을 뽑는 규칙(5.3절 `\d+(?:\.\d+)*`)과 같게 둔다. 서버가 받는 값은 받고, 거절하는 값
-# (' 2', '1_0', '+3' 등 int()는 받아 주는 값)은 깨진 값으로 본다.
-_VERSION = re.compile(r"\d+(?:\.\d+)*")
-
-
-def _version_key(version: object) -> tuple[int, ...] | None:
-    """'3', '1.2' 같은 버전 문자열을 숫자 튜플로 바꾼다('10' > '9', '1.10' > '1.2'). 형식이 아니면 None.
-
-    '01'과 '1'은 같은 버전, '1.2'와 '1.2.0'은 다른 버전('1.2.0'이 더 최신)으로 본다(튜플 비교)."""
-    if not isinstance(version, str) or not _VERSION.fullmatch(version):   # BLOB 등 직접 손상된 값도 깨진 값
-        return None
-    return tuple(int(part) for part in version.split("."))
+# 버전 형식과 비교 규칙은 ragcore/domain/versions.py(서버·검색과 공용). ' 2', '1_0', '+3'처럼 int()는 받아 주지만
+# 서버 정규식은 거절하는 값, BLOB 같은 직접 손상 값은 깨진 값(None)이다.
+_version_key = version_key
 
 
 class LocalIndexSwitcher:
@@ -221,7 +212,8 @@ class LocalIndexSwitcher:
                         commit_switch가 상위 문서를 REMOVING으로 바꾸므로 걸러지는 것이 없는 방어 검사다(NFR-12).
         latest_doc_ids  doc_ids 안에서 문서명별로 버전이 가장 큰 문서(4.6절 3단계). 등급으로 거른 뒤 판정한다
                         (거르기 전에 판정하면 상위 등급의 새 버전 때문에 그 문서명의 최신이 비어 버린다).
-                        가장 큰 버전이 여럿이면(같은 버전의 doc_id 2개, '01'과 '1') 모두 넣는다.
+                        가장 큰 버전이 여럿이면(같은 버전의 doc_id 2개, '01'과 '1', '1.2'와 '1.2.0') 모두 넣는다.
+                        비교 규칙은 ragcore/domain/versions.py.
                         버전이 형식(숫자(.숫자)*)에 맞지 않는 행은 doc_ids에는 남기고, 같은 문서명에 정상 버전이 있으면
                         최신 판정에서 뺀다. 정상 버전이 하나도 없는 문서명이면 그 깨진 행들을 모두 최신으로 둔다(비교할
                         상대가 없는데 빼면 그 문서가 버전 없는 질문에서 사라진다). 같은 행·같은 값은 이 인스턴스에서
@@ -230,6 +222,8 @@ class LocalIndexSwitcher:
                         검사(D-28)는 아직 이 행을 손상으로 보지 않는다(서버에서 온 값이면 재동기화로 고쳐지지 않아
                         전체 재동기화가 반복될 수 있음. 스테이징(D-24)의 형식 검사와 함께 정할 일).
                         문서 등급이 정수가 아닌 행(직접 손상)은 권한을 확인할 수 없으므로 doc_ids에서도 뺀다.
+        doc_versions    doc_ids 문서의 버전 문자열 그대로(깨진 값 포함). C-07이 질문 버전 일치에 쓴다
+                        (SearchScope.doc_ids_with_version. 깨진 버전은 어떤 질문 버전과도 일치하지 않는다).
         collection, db_version  활성 컬렉션이 없으면(한 번도 동기화하지 않음) 빈 집합, collection ''을 돌려준다.
                         db_version이 없으면 0. 비었을 때의 EmptyLocalIndex는 호출 쪽(6.3절)이 올린다.
         db_version이 정수가 아니면 ValueError를 그대로 올린다(검색 범위를 지어내지 않는다).
@@ -260,6 +254,7 @@ class LocalIndexSwitcher:
             access_level=access_level,
             doc_ids=frozenset(d.doc_id for d in allowed),
             latest_doc_ids=self._latest(allowed),
+            doc_versions={d.doc_id: d.version for d in allowed},
             collection=collection,
             db_version=db_version,
         )

@@ -152,10 +152,28 @@ def test_최신_버전이_동점이면_모두_최신이다(switcher, connect, re
     assert switcher.current_scope(1).latest_doc_ids == frozenset({1, 2, 3, 4})
 
 
-def test_뒤에_0이_붙은_버전은_더_최신으로_본다(switcher, connect, ready):
+def test_뒤에_0이_붙은_버전은_같은_버전이라_모두_최신이다(switcher, connect, ready):
     put_doc(connect, 1, name="A", version="1.2")
     put_doc(connect, 2, name="A", version="1.2.0")
-    assert switcher.current_scope(1).latest_doc_ids == frozenset({2})
+    put_doc(connect, 3, name="A", version="1.1.9")
+    assert switcher.current_scope(1).latest_doc_ids == frozenset({1, 2})
+
+
+def test_검색_범위에_문서별_버전이_들어간다(switcher, connect, ready):
+    put_doc(connect, 1, name="A", version="1.2")
+    put_doc(connect, 2, name="A", version="2")
+    scope = switcher.current_scope(1)
+    assert dict(scope.doc_versions) == {1: "1.2", 2: "2"}
+    assert scope.doc_ids_with_version("1.2.0") == frozenset({1})
+
+
+def test_문서별_버전은_등급으로_거른_문서만_깨진_버전도_그대로_담는다(switcher, connect, ready):
+    put_doc(connect, 1, name="A", version="1")
+    put_doc(connect, 2, name="A", version="abc")      # 깨진 버전도 doc_ids에 있으므로 그대로 담는다
+    put_doc(connect, 3, name="B", version="1", level=3)   # 단말기 등급 밖
+    scope = switcher.current_scope(1)
+    assert dict(scope.doc_versions) == {1: "1", 2: "abc"}
+    assert scope.doc_ids_with_version("1") == frozenset({1})
 
 
 @pytest.mark.parametrize("bad", [None, True, False, "1", 1.0])
@@ -204,7 +222,7 @@ def test_읽다_실패하면_rollback하고_연결을_닫는다(connect, db_path
 def test_처음_실행이면_빈_범위를_돌려준다(switcher):
     scope = switcher.current_scope(1)
     assert scope == SearchScope(
-        access_level=1, doc_ids=frozenset(), latest_doc_ids=frozenset(), collection="", db_version=0
+        access_level=1, doc_ids=frozenset(), latest_doc_ids=frozenset(), collection="", db_version=0, doc_versions={}
     )
 
 
