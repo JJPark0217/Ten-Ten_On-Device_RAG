@@ -188,6 +188,17 @@ class SyncPlanRequest(_Request):
 
 
 class SyncDocEntry(_Response):
+    """동기화 계획의 add 항목 하나 (5.7절).
+
+    version   서버가 파일명에서 5.3절 정규식으로 뽑은 값만 넣는다(ragcore/domain/versions.VERSION_PATTERN).
+              단말기는 그 밖의 값이면 거절한다(stage_document(D-24)가 ValueError, 호출하는 동기화 에이전트(D-22)가
+              그 동기화 전체를 실패로 끝낸다). 문서 하나만 건너뛰면 DB
+              버전은 올랐는데 문서가 빠진 상태가 조용히 생기기 때문이다.
+    장비명    일부러 두지 않는다. 단말기는 chunk_seq가 가장 작은 chunk의 equipment를 쓰고, chunk 0개 문서는
+              '공통'이다. 단말기에서 문서 단위 장비명을 읽는 곳이 없고, 출처가 둘이면 어긋날 때 규칙이 또 필요하다.
+    chunk_count  ChunkPage.total과 같아야 한다.
+    """
+
     doc_id: int
     doc_name: str
     version: str
@@ -209,7 +220,14 @@ class SyncPlan(_Response):
 
 
 class ChunkItem(_Response):
-    """동기화로 내려보내는 chunk 한 건 (5.7절). ChunkWithVector의 전송용 형태."""
+    """동기화로 내려보내는 chunk 한 건 (5.7절). ChunkWithVector의 전송용 형태.
+
+    doc_id·doc_name·version·access_level은 계획의 SyncDocEntry와 같아야 한다(단말기가 다르면 거절).
+    embedding은 비어 있지 않은 float32 리틀엔디언 배열의 Base64이며 nan·inf가 없고, 한 문서 안에서 차원이 같아야 한다.
+    또한 L2 정규화된 벡터여야 한다(길이 1, 0벡터 금지). ChunkWithVector와 EmbeddingModel 포트의 출력이 정규화된
+    벡터이므로 서버는 저장된 값을 그대로 보내면 된다. 단말기는 이 요건을 검사하지 않는다(서버 책임). 어기면 오류 없이
+    유사도 값만 틀어질 수 있다.
+    """
 
     chunk_id: str
     text: str
@@ -225,7 +243,19 @@ class ChunkItem(_Response):
 
 
 class ChunkPage(_Response):
-    """chunk 페이지(gzip JSON). 봉투 필드는 설계서에 없어 가정했다: total로 끝을 판단한다."""
+    """chunk 페이지(gzip JSON). GET /sync/documents/{doc_id}/chunks?offset&limit의 응답.
+
+    봉투 필드는 설계서에 없어 단말기 스테이징(D-24, 261111)이 정한 계약이다. 단말기는 어긋나면 그 동기화를 실패로 끝낸다.
+        doc_id   요청한 doc_id
+        offset   요청한 offset(단말기가 이미 받은 chunk 수와 같아야 함)
+        total    그 문서의 전체 chunk 수. 계획의 SyncDocEntry.chunk_count와 같아야 함
+        items    chunk_seq 오름차순으로 offset번째부터 최대 limit개(서버가 지킬 순서. 단말기는 순서를 검사하지 않는다)
+    끝: offset + len(items) >= total이면 마지막 페이지다. 따라서 offset < total인데 items가 비면 안 된다.
+    chunk 0개 문서: offset=0 요청에 total=0, items=[].
+    줄 수 없는 문서(계획 뒤 삭제, 단말기 등급으로 볼 수 없게 됨)는 빈 페이지가 아니라 오류 응답(404, 삭제 중이면
+    409 DOC_DELETING도 됨)이다. 빈 페이지는 chunk 0개 문서와 구분되지 않는다. 단말기는 4xx·5xx를 모두 같은 실패로
+    처리하고 다음 주기에 새 계획을 받는다.
+    """
 
     doc_id: int
     offset: int
