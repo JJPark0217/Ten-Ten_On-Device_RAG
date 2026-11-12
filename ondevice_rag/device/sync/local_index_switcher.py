@@ -718,8 +718,10 @@ class LocalIndexSwitcher:
         )
 
     # D-29 wipe_all이 지우는 설정 키. 지우면 읽을 때 None이라 재승인 뒤 DB 버전 0으로 전체 재동기화가 된다.
-    # verification_cursor는 남긴다: 지우면 재승인 뒤 판정을 처음부터 다시 받아, 지운 offline_history를 가리키는
-    # verification_inbox 행이 FK 위반이 된다(커서에는 문서 본문이 없다).
+    # verification_cursor는 남긴다: 지우면 재승인 뒤 이미 받은 판정을 처음부터 다시 받아, 지운 offline_history를
+    # 가리키는 verification_inbox 행이 FK 위반이 된다(커서에는 문서 본문이 없다). 남겨도 wipe 전에 올린 기록의 판정이
+    # 정지 중·정지 뒤에 나오면 커서 뒤에 붙어 같은 문제가 남는다 → 수신 쪽(PostVerificationInbox)이 offline_history에
+    # 없는 record_id를 건너뛰어야 한다.
     # device_token·device_status·offline_locked·rules_version 등은 남긴다(완료 보고와 재승인에 필요하거나 문서가 아니다).
     _WIPE_SETTING_KEYS = ("active_collection", "db_version", "applied_level", "synced_at", "sync_fail_count")
 
@@ -744,7 +746,7 @@ class LocalIndexSwitcher:
             (3) 목록을 다시 읽어 접두어 컬렉션이 남았으면 RuntimeError(조용한 drop 실패나 사이에 생긴 컬렉션. 호출 쪽이
                 이 메서드가 정상 반환한 뒤에만 wiped=true를 보고해야 한다).
             (4) 한 연결·한 트랜잭션에서 delete_all·이력 삭제·설정 키 삭제를 커밋한다(Vector DB 작업 중에는 SQLite를 쥐지 않는다).
-        예외가 나면 행·설정은 그대로라 다시 부르면 이어서 지운다(서버의 wipe_required는 wiped 보고 때까지 유지된다).
+        예외가 나면 행·이력·설정은 그대로라 다시 부르면 이어서 지운다(서버의 wipe_required는 wiped 보고 때까지 유지된다).
         돌려주는 값은 없고, INFO 로그를 한 줄 남긴다. 끝나면 catalog_damaged는 None(아직 검사 안 함)으로 돌아간다.
 
         잠금·전제: wipe_all이 쓰기 잠금을 직접 잡는다(호출 쪽은 잡지 않는다. 비재진입이라 쥔 채 부르면 아무것도 지우기
