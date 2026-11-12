@@ -3,3 +3,4 @@ pydantic>=2
 httpx
 psutil
 numpy
+jinja2
