@@ -3,7 +3,8 @@
 컬렉션 인자:
     chunk 조작 메서드는 collection을 받는다. None이면 어댑터의 기본 컬렉션을 쓴다
     (서버: manual_chunks. 서버는 컬렉션을 하나만 쓰므로 기존처럼 인자 없이 호출하면 된다).
-    단말기는 전체 재동기화 때 새 컬렉션(chunks_<DB 버전>_<생성 시각>)을 만들어 문서를 받고,
+    단말기는 전체 재동기화 때 새 컬렉션(chunks_<계획의 목표 DB 버전>_<UTC 생성 시각, 밀리초>, 예
+    chunks_57_20261112T063012123Z. LocalIndexSwitcher.new_collection_name)을 만들어 문서를 받고,
     전환 뒤 이전 컬렉션을 지운다(6.5절). 질문은 SearchScope.collection을 넘겨 검색한다.
 """
 from __future__ import annotations

@@ -3,8 +3,8 @@
 지금 구현된 것: 검색 범위 제공 current_scope(D-30), 인덱스 읽기·쓰기 잠금 index_lock(D-31, sync/index_lock.py),
 무결성 검사 check_integrity(D-28),
 문서 스테이징 stage_document(D-24), 미완료 정리 discard_staged_changes(D-27), 커밋 전환 commit_switch(D-25),
-제거 문서·이전 컬렉션 정리 purge_removed(D-26), 전체 삭제 wipe_all(D-29).
-전체 재동기화 컬렉션(D-32)은 이후 항목이며 같은 클래스에 이어 붙인다.
+제거 문서·이전 컬렉션 정리 purge_removed(D-26), 전체 삭제 wipe_all(D-29),
+전체 재동기화의 새 컬렉션 이름 new_collection_name(D-32).
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import threading
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -44,7 +44,11 @@ _COMMON_EQUIPMENT = "공통"   # chunk가 없는 문서의 장비명(7.3절)
 # 단말기가 만드는 컬렉션 이름의 접두어(chunks_<DB 버전>_<생성 시각>, 6.5절). 전체 재동기화의 새 컬렉션(D-32)이 이 접두어로
 # 이름을 만들고, 정리(D-26·D-27)는 이 접두어를 가진 컬렉션만 통째로 지운다. 접두어가 없는 컬렉션(어댑터의 기본 컬렉션 등)은
 # 앱이 만든 것이 아니므로 행이 없어도 지우지 않는다. 컬렉션 삭제는 되돌릴 수 없다.
+# 형식(new_collection_name, D-32): chunks_<계획의 목표 DB 버전>_<UTC 시각 YYYYMMDDTHHMMSSmmmZ, 밀리초는 버림>
+# 예 chunks_57_20261112T063012123Z. 이름을 검사하는 곳(commit_switch, 정리)은 접두어만 본다(형식은 강제하지 않는다).
 COLLECTION_PREFIX = "chunks_"
+_MAX_COLLECTION_NAME = 63      # Chroma 컬렉션 이름 길이 상한(3~63자). 문자 규칙은 C-26 어댑터가 다시 확인한다
+_NAME_ATTEMPTS = 100           # new_collection_name이 시각을 1 ms씩 밀며 시도하는 후보 수(now + 0..99 ms)
 
 
 class SwitchError(RuntimeError):
@@ -83,6 +87,22 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _format_collection_name(db_version: int, t: datetime) -> str:
+    """컬렉션 이름 chunks_<db_version>_<UTC YYYYMMDDTHHMMSSmmmZ>를 만든다(D-32, 순수 함수).
+
+    t는 시간대가 있는 datetime이어야 하고 UTC로 바꿔 쓴다. 밀리초 아래(마이크로초)는 버린다(반올림하지 않는다:
+    .123999 → 123). 연도는 strftime 대신 0을 채운 정수로 쓴다(플랫폼마다 %Y의 0 채움이 다르다).
+    이름이 63자(Chroma 상한)를 넘으면 ValueError(버전이 37자리 이상일 때). 입력의 형식 검사는 호출 쪽이 한다."""
+    u = t.astimezone(timezone.utc)
+    name = (
+        f"{COLLECTION_PREFIX}{db_version}_"
+        f"{u.year:04d}{u.month:02d}{u.day:02d}T{u.hour:02d}{u.minute:02d}{u.second:02d}{u.microsecond // 1000:03d}Z"
+    )
+    if len(name) > _MAX_COLLECTION_NAME:
+        raise ValueError(f"컬렉션 이름이 {len(name)}자로 {_MAX_COLLECTION_NAME}자를 넘습니다(DB 버전 {db_version}): {name!r}")
+    return name
+
+
 def _decode_vector(text: str, chunk_id: str) -> np.ndarray:
     """ChunkItem.embedding(float32 리틀엔디언 배열의 Base64)을 벡터로 바꾼다. 깨졌으면 ValueError."""
     try:
@@ -98,8 +118,8 @@ def _decode_vector(text: str, chunk_id: str) -> np.ndarray:
 
 
 class LocalIndexSwitcher:
-    """단말기 로컬 인덱스. 지금은 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사, 문서 스테이징, 미완료 정리,
-    커밋 전환, 제거 문서 정리가 있다.
+    """단말기 로컬 인덱스. 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사, 문서 스테이징, 미완료 정리,
+    커밋 전환, 제거 문서 정리, 전체 삭제, 전체 재동기화의 새 컬렉션 이름이 있다.
 
     connect     DB 연결을 여는 함수. `with connect() as conn:`으로 쓰며, 정상 종료면 commit, 예외면 rollback하고
                 닫는 컨텍스트 매니저를 돌려줘야 한다(DeviceIdentityStore, DeviceSettingsView와 같다).
@@ -140,6 +160,81 @@ class LocalIndexSwitcher:
         전체 재동기화가 끝없이 반복되고, 재시작 뒤에도 그 잘못된 값이 남는다."""
         return self._catalog_damaged
 
+    def new_collection_name(self, db_version: int, *, now: datetime | None = None) -> str:
+        """전체 재동기화가 chunk를 받을 새 컬렉션 이름을 정해 돌려준다(6.5절, D-32). 아무것도 만들지 않는다.
+
+        db_version  계획의 목표 DB 버전(plan.target_db_version). 컬렉션 내용이 그 버전이고 전환 뒤 db_version 설정과
+                    이름의 숫자가 같아진다(처음 받는 동기화·wipe 뒤에는 단말기 DB 버전이 없다). bool이 아닌 0 이상의
+                    정수가 아니면 ValueError(commit_switch와 같은 조건).
+        now         생성 시각. None이면 datetime.now(timezone.utc). 시간대가 있는 datetime이어야 한다: 시간대가 없으면
+                    ValueError(로컬 시각으로 볼지 UTC로 볼지 기계마다 달라진다), datetime이 아니면 TypeError.
+
+        형식은 COLLECTION_PREFIX 주석과 같다: chunks_<db_version>_<UTC YYYYMMDDTHHMMSSmmmZ>(밀리초 아래는 버림).
+        UTC라 시간대·서머타임이 바뀌어도 이름만으로 순서를 비교할 수 있다. 이름이 63자(Chroma 상한)를 넘으면 ValueError.
+
+        "쓰이지 않은 이름" = 아래 세 출처 어디에도 없는 이름. 출처마다 그것에만 이름이 남는 경로가 있다.
+            - Vector DB의 list_collections(): drop이 실패해 행 없이 남은 컬렉션(겹치면 남의 chunk가 섞인다).
+            - local_documents 모든 행의 collection(상태 무관): 수신 중 행만 커밋되고 컬렉션은 아직 없는 이름(스테이징은
+              행을 먼저 쓰고 컬렉션은 첫 add 때 생긴다), chunk 0개 문서만 있는 컬렉션. discard_staged_changes(D-27)가
+              실패해 잔여가 남아도 그 이름을 다시 내지 않으므로, "discard 실패 시 같은 이름 재사용 금지"를 호출 순서에
+              기대지 않고 여기서 보장한다.
+            - 설정 active_collection: 문서 0개 전체 재동기화의 활성 컬렉션은 Vector DB에도 행에도 없다.
+        흔적이 남은 이름은 이 메서드가 제외하고, 흔적이 없는 이름(시계를 뒤로 돌려 옛 이름과 같아진 경우 등)은 다시 써도
+        무해하다(C-26 약속: 지운 컬렉션의 핸들을 캐시하지 않는다).
+
+        충돌하면 후보 시각을 now + k ms(k = 0..99)로 1 ms씩 밀어 처음 비어 있는 이름을 돌려준다(접미어를 붙이지 않아
+        형식이 하나로 유지되고, 미는 양이 최대 0.1초라 "생성 시각"의 뜻이 거의 안 변한다). 100개가 모두 차 있으면
+        RuntimeError(정상적으로는 일어나지 않는다. 무한 루프 방지).
+
+        읽는 순서: 입력 검사(DB·Vector DB를 건드리기 전) → Vector DB 목록 한 번 → 한 연결·한 읽기 트랜잭션(BEGIN)에서
+        active_collection과 전체 행 한 번. 목록을 먼저 읽는 이유는 _purge_targets와 같다(목록에 보이는 컬렉션의 행은 그 뒤
+        스냅샷에 이미 있다). Vector DB를 읽는 동안 SQLite 연결을 쥐지 않는다. 후보 시도는 메모리 집합으로 한다.
+        list_collections·SQLite 예외는 그대로 올린다.
+
+        잠금: 잡지 않는다(읽기만 한다. 읽기·쓰기 잠금 안팎 어디서 불러도 IndexLockError가 나지 않는다).
+        전제·한계: 이름을 만든 뒤 첫 stage_document 전까지는 이름이 어디에도 기록되지 않는다. 그 사이 다시 부르면 같은
+        밀리초면 같은 이름이 나올 수 있으므로 동기화 스레드 하나에서 차례로 부른다(같은 데이터 폴더를 쓰는 프로세스도
+        하나). 스테이징 없이 끝나면(문서 0개) 흔적이 없어 정리할 것도 없다. 코드로 강제하는 것은 "만들 때 겹치지 않음"
+        까지이며, 호출 쪽이 이 메서드 대신 임의 이름을 넘기는 것은 막지 않는다(commit_switch는 접두어만 검사한다).
+
+        호출 쪽(D-22): plan.full_resync일 때만 한 번 부르고, 같은 이름을 모든 stage_document(..., collection=name)와
+        commit_switch(plan, new_collection=name)에 넘긴다. now는 보통 넘기지 않는다. 스테이징이 실패하면 discard 뒤 다음
+        시도에서 다시 부른다(이름을 저장·재사용하지 않는다). 이 메서드의 예외는 계획을 받은 뒤의 실패라 sync_fail_count +1.
+        vector_store 없이 만든 인스턴스면 DB를 건드리기 전에 RuntimeError.
+        """
+        if self._vector_store is None:
+            raise RuntimeError("vector_store 없이 만든 LocalIndexSwitcher에서는 컬렉션 이름을 정할 수 없습니다")
+        if not _is_int(db_version) or db_version < 0:
+            raise ValueError(f"db_version은 0 이상의 정수여야 합니다: {db_version!r}")
+        if now is None:
+            now = datetime.now(timezone.utc)
+        elif not isinstance(now, datetime):
+            raise TypeError(f"now는 datetime이어야 합니다: {now!r} ({type(now).__name__})")
+        elif now.utcoffset() is None:
+            raise ValueError(f"now에 시간대가 없습니다(시간대가 있는 datetime이어야 합니다): {now!r}")
+        _format_collection_name(db_version, now)   # 길이 검사(버전 자리만 길이가 바뀐다)를 DB를 열기 전에 한다
+        store = self._vector_store
+
+        # Vector DB 목록을 행보다 먼저 읽는다(_purge_targets와 같은 순서)
+        used = set(store.list_collections())
+        with self._connect() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")   # 활성 컬렉션과 행 목록을 같은 시점에 읽는다
+            active = self._settings.get_many(conn, ["active_collection"]).get("active_collection") or ""
+            rows = self._catalog.list_docs(conn)
+        # 여기서부터 DB 연결은 닫혀 있다
+        used.update(d.collection for d in rows)
+        if active:
+            used.add(active)
+
+        for k in range(_NAME_ATTEMPTS):
+            name = _format_collection_name(db_version, now + timedelta(milliseconds=k))
+            if name not in used:
+                return name
+        raise RuntimeError(
+            f"컬렉션 이름 후보 {_NAME_ATTEMPTS}개({_format_collection_name(db_version, now)}부터 1 ms씩)가 모두 쓰이고 있습니다"
+        )
+
     def stage_document(
         self,
         doc: SyncDocEntry,
@@ -150,8 +245,8 @@ class LocalIndexSwitcher:
         """문서 하나의 STAGED 행을 먼저 쓰고 chunk를 Vector DB에 넣은 뒤 행을 완료한다(6.5절 5단계, D-24).
 
         doc         동기화 계획의 add 항목. pages는 그 문서의 chunk 페이지들(받는 대로 하나씩 넘겨도 된다).
-        collection  chunk를 넣을 컬렉션. None이면 활성 컬렉션(일반 동기화). 전체 재동기화는 새 컬렉션 이름(D-32)을
-                    넘긴다. 활성 컬렉션이 없는데 None이면 ValueError(처음 받는 동기화는 새 컬렉션을 넘겨야 한다).
+        collection  chunk를 넣을 컬렉션. None이면 활성 컬렉션(일반 동기화). 전체 재동기화는 새 컬렉션 이름(D-32.
+                    new_collection_name으로 만든 이름)을 넘긴다. 활성 컬렉션이 없는데 None이면 ValueError(처음 받는 동기화는 새 컬렉션을 넘겨야 한다).
 
         순서: 검사 → "수신 중" STAGED 행(staged_at=NULL) insert·commit → Vector DB에 chunk 추가 → 개수 확인 →
         행 완료(staged_at·equipment 채움). 행을 먼저 쓰는 이유: chunk를 넣다 죽어도 행이 할 일 목록이 되어
@@ -397,7 +492,7 @@ class LocalIndexSwitcher:
 
         plan         동기화 계획(SyncPlan). 전체 재동기화(plan.full_resync)면 remove는 비어 있어야 하고, 모든 add 문서의
                      등급은 plan.applied_level 이하여야 한다(서버가 지킬 계약, 5.7절).
-        new_collection  전체 재동기화가 chunk를 넣은 새 컬렉션 이름(D-32). 전체 재동기화면 필수이고 COLLECTION_PREFIX로
+        new_collection  전체 재동기화가 chunk를 넣은 새 컬렉션 이름(D-32. new_collection_name으로 만든 이름). 전체 재동기화면 필수이고 COLLECTION_PREFIX로
                      시작해야 하며(접두어가 없으면 정리가 지우지 못한다), 일반 동기화면 None이어야 한다. 일반 동기화는 활성
                      컬렉션에 스테이징했으므로 거기서 전환한다.
         now          전환·동기화 시각. None이면 현재 시각(시간대 포함). datetime이 아니면 TypeError.
