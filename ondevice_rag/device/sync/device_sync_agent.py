@@ -1,23 +1,32 @@
 """단말기 동기화 에이전트 DeviceSyncAgent (상세설계서 6.5절, 체크리스트 D-21~23).
 
-지금 구현된 것: DB 동기화 sync_database(D-22, 6.5절 4~9단계), 진행률 progress(D-23), 완료 보고 재전송 flush_pending_report.
-연결 주기 run_connected_cycle(D-21: 워커 스레드, 트리거, 전체 삭제, 이력 업로드, 결과 수신)은 이후 항목이다. 그때 지킬 약속은
-클래스 docstring의 "D-21과의 경계"에 있다.
+지금 구현된 것: 연결 주기 run_connected_cycle과 동기화 워커 start·stop·request(D-21, 6.5절 1~3·10단계와 가드),
+DB 동기화 sync_database(D-22, 6.5절 4~9단계), 진행률 progress(D-23), 완료 보고 재전송 flush_pending_report.
+3단계(이력 업로드)와 10단계(결과 수신)는 주입한 uploader·inbox가 None이면 건너뛴다(P 영역 P-01·P-09가 들어오면 넣기만 한다).
 """
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
-from ondevice_rag.device.models import ServerApiError, ServerTimeout, ServerUnreachable
+from ondevice_rag.device.models import (
+    DeviceRejected,
+    LinkStatus,
+    ServerApiError,
+    ServerTimeout,
+    ServerUnreachable,
+)
 from ondevice_rag.device.remote.server_api_client import ServerApiClient
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
 from ondevice_rag.device.storage.local_catalog_repository import LocalCatalogRepository, LocalDocStatus
@@ -29,6 +38,11 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     SyncPlan,
     SyncPlanRequest,
 )
+from ondevice_rag.ragcore.domain.enums import DeviceStatus
+
+if TYPE_CHECKING:
+    from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor
+    from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsView
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +51,11 @@ FAIL_COUNT_FOR_FULL_RESYNC = 3
 
 # 계획을 받은 뒤라도 세지 않는 HTTP 상태: 인증·권한(401·403), 서버가 나중에 다시 하라는 것(408·429). 5xx도 세지 않는다
 _UNCOUNTED_STATUS = frozenset({401, 403, 408, 429})
+
+# 자동 동기화 백오프(D-21): 연속 실패가 이 횟수 이상이면 min(BASE·2^(n−3), MAX)초 동안 자동 시도를 쉰다
+BACKOFF_FROM_FAILURES = 3
+BACKOFF_BASE_S = 60.0
+BACKOFF_MAX_S = 3600.0
 
 
 class SyncStage(str, Enum):
@@ -160,6 +179,61 @@ def is_counted_failure(error: BaseException) -> bool:
     return True
 
 
+class SyncTrigger(str, Enum):
+    """연결 주기를 깨우는 까닭(D-21). 워커가 쌓인 트리거를 합쳐 한 주기로 돈다."""
+
+    RECONNECTED = "RECONNECTED"          # 연결 끊김 → 연결됨
+    SYNC_REQUIRED = "SYNC_REQUIRED"      # heartbeat sync_required 거짓 → 참, 또는 SUSPENDED → ACTIVE
+    WIPE_REQUIRED = "WIPE_REQUIRED"      # heartbeat wipe_required 거짓 → 참
+    RESULTS_READY = "RESULTS_READY"      # heartbeat results_ready 거짓 → 참
+    MANUAL = "MANUAL"                    # 화면의 '지금 동기화'. 백오프를 무시한다
+    STARTUP_DAMAGED = "STARTUP_DAMAGED"  # 시작 검사가 손상을 보고함(프로세스에서 처음 start할 때만)
+
+    def __str__(self) -> str:
+        return self.value
+
+
+# 4~9단계(sync_database)를 도는 트리거. RECONNECTED만으로는 돌지 않는다(실행 중 재접속은 보고 재전송으로 충분)
+_SYNC_TRIGGERS = frozenset({SyncTrigger.SYNC_REQUIRED, SyncTrigger.MANUAL, SyncTrigger.STARTUP_DAMAGED})
+# 10단계(결과 수신)를 도는 트리거(link.results_ready가 참이어도 돈다)
+_PULL_TRIGGERS = frozenset({SyncTrigger.RESULTS_READY, SyncTrigger.MANUAL, SyncTrigger.RECONNECTED})
+
+
+class HistoryUploader(Protocol):
+    """3단계 오프라인 이력 업로드(P-01 OfflineHistoryUploader의 모양). 올린 건수를 돌려준다.
+    서버에 닿지 못하면 ServerUnreachable·ServerTimeout, 사용 중지면 DeviceRejected를 그대로 올린다."""
+
+    def upload_pending(self) -> int: ...
+
+
+class ResultInbox(Protocol):
+    """10단계 사후 검증 결과 수신(P-09 PostVerificationInbox의 모양). 받은 건수를 돌려준다.
+    offline_history에 없는 record_id의 판정은 건너뛴다. 예외 규약은 HistoryUploader와 같다."""
+
+    def pull_results(self) -> int: ...
+
+
+@dataclass(frozen=True)
+class CycleResult:
+    """run_connected_cycle 한 번의 결과(로그·테스트용).
+
+    ran             시작한 단계(실패한 것 포함), 순서대로: "wipe", "upload", "flush", "sync", "pull"
+    summary         sync_database가 성공했으면 그 요약
+    error           sync_database가 SyncFailed로 끝났으면 그 예외
+    skipped_reason  주기를 건너뛰거나 도중에 멈춘 까닭. "pending"·"offline_locked"·"unreachable"·"suspended"·
+                    "rejected"(DeviceRejected)·"wipe_failed", 백오프로 4~9단계만 건너뛰었으면 "backoff". 끝까지 돌았으면 None
+    """
+
+    ran: tuple[str, ...] = ()
+    summary: SyncSummary | None = None
+    error: SyncFailed | None = None
+    skipped_reason: str | None = None
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _parse_int(text: str | None) -> tuple[int | None, bool]:
     """설정 문자열을 정수로. (값, 깨졌는지). 없으면 (None, False), 정수가 아니면 (None, True)."""
     if text is None:
@@ -180,26 +254,43 @@ class DeviceSyncAgent:
     rules_dir   규칙 묶음 사본을 둘 폴더(데이터 기준 폴더의 rules/, 7.6절 var/rules/<버전>.json). 없으면 만든다.
     page_size   chunk 페이지 크기(sync.page_size, 7.5절 200). 1 이상의 정수.
     catalog, settings  저장소. 비우면 새로 만든다.
+    (아래는 D-21 연결 주기용. 모두 키워드 전용·선택이라 sync_database만 쓸 때는 넘기지 않아도 된다)
+    monitor, view       ConnectionMonitor와 DeviceSettingsView. start·run_connected_cycle에 필요하다(없으면 ValueError).
+    uploader, inbox     3단계 이력 업로드(HistoryUploader)·10단계 결과 수신(ResultInbox). None이면 그 단계를 건너뛴다.
+    poll_interval_s     주기 확인 간격(기본 30초). 트리거가 없어도 이 간격으로 깨어나 조건을 본다.
+    settle_s            동기화가 성공한 뒤 heartbeat의 sync_required를 무시하는 시간(기본 10초 = heartbeat 간격 5 +
+                        TIMEOUT_HEARTBEAT 2 + 여유 3). 커밋 직전에 떠난 heartbeat의 낡은 참 값으로 한 번 더 돌지 않게 한다.
+                        시작 조립(D-40)이 ConnectionMonitor의 interval_s와 같은 설정값에서 계산해 넘긴다.
+    clock               백오프·settle 시각을 재는 함수(기본 time.monotonic. 테스트가 가짜 시계를 넣는다).
 
-    전제(LocalIndexSwitcher의 전제와 같다): sync_database·flush_pending_report는 동기화 워커 스레드 하나에서만 차례로
-    부른다. 화면의 '지금 동기화'도 이 메서드를 직접 부르지 않고 워커에 요청한다(D-21 request(MANUAL)): 직접 부르면 오프라인
-    고정·연결·단말기 상태 확인(D-21의 일)을 건너뛰고 워커와 겹친다. 겹쳐 부르면 기다리지 않고 RuntimeError(내부 잠금).
-    같은 데이터 폴더를 쓰는 프로세스는 하나다. 시작 순서(2.3절)의 discard·purge·check_integrity는 워커 시작 전에 끝난다.
+    전제(LocalIndexSwitcher의 전제와 같다): sync_database·flush_pending_report·run_connected_cycle은 동기화 워커 스레드
+    하나에서만 차례로 부른다. 화면의 '지금 동기화'도 이 메서드를 직접 부르지 않고 워커에 요청한다(request(MANUAL)): 직접
+    부르면 오프라인 고정·연결·단말기 상태 확인(가드)을 건너뛰고 워커와 겹친다. 겹쳐 부르면 기다리지 않고 RuntimeError(내부
+    잠금). 같은 데이터 폴더를 쓰는 프로세스는 하나다. 시작 순서(2.3절)의 discard·purge·check_integrity는 워커 시작 전에 끝난다.
 
-    D-21과의 경계(run_connected_cycle이 지킬 약속. 6.5절 1~3·10단계와 가드는 D-21, 4~9단계는 sync_database):
-        - 가드: 오프라인 모드 고정이면 wipe_required일 때 2단계만, 아니면 아무것도 안 함. 연결이 끊겼으면 안 함. 단말기 상태가
-          SUSPENDED면 2단계만, PENDING이면 안 함. sync_database는 이 확인을 다시 하지 않는다.
-        - 2단계: switcher.wipe_all()(index_lock은 잡지 않는다. wipe_all이 직접 잡는다) → 정상 반환 뒤에만 wiped=true 완료 보고. 실패하면 보고하지 않는다.
-          wipe 뒤에는 보내지 못한 완료 보고를 버린다. wipe도 이 클래스의 내부 잠금 안에서 한다.
-        - 4~9단계를 도는 조건: sync_required·'지금 동기화' 트리거, heartbeat의 sync_required가 참으로 남아 있음, 시작 검사의
-          손상, 프로세스 시작 뒤 첫 연결(재시작으로 사라진 완료 보고를 빈 계획으로 다시 보낸다. 실행 중의 재접속은
-          flush_pending_report로 충분하다). 주기 확인은 switcher.catalog_damaged를 조건으로 보지 않는다(SyncSummary.
+    연결 주기(run_connected_cycle. 6.5절 1~3·10단계와 가드, 4~9단계는 sync_database):
+        - 가드: PENDING이면 안 함. 오프라인 모드 고정이면 wipe를 포함해 아무것도 안 함(고정 중에는 서버와 통신하지 않는다.
+          고정 중 사용 중지는 고정을 풀고 처음 연결될 때 반영된다). 연결이 끊겼으면 안 함. SUSPENDED면 wipe_required일 때
+          2단계만. sync_database는 이 확인을 다시 하지 않는다. 단계 사이마다 고정·연결을 다시 보고 바뀌었으면 멈춘다
+          (진행 중인 sync_database는 끊지 않는다).
+        - 2단계: switcher.wipe_all()(index_lock은 잡지 않는다. wipe_all이 직접 잡는다) → 정상 반환 뒤에만 wiped=true 완료 보고.
+          실패하면 보고하지 않는다. wipe 뒤에는 보내지 못한 완료 보고를 버리고 백오프를 0으로 돌리며, 주기를 끝낸다.
+          wipe도 이 클래스의 내부 잠금 안에서 한다. 보고 직후 다음 heartbeat 전에 같은 삭제가 한 번 더 돌 수 있으나 지울 것이
+          없어 바로 끝나고 보고는 멱등이다.
+        - 보내지 못한 완료 보고가 있으면 가드를 통과한 모든 주기에서 4~9단계 앞에 flush_pending_report를 부른다.
+        - 4~9단계를 도는 조건: SYNC_REQUIRED·MANUAL·STARTUP_DAMAGED 트리거, heartbeat의 sync_required가 참으로 남아 있음
+          (성공 직후 settle_s 동안은 무시), 프로세스 시작 뒤 첫 연결(재시작으로 사라진 완료 보고를 빈 계획으로 다시 보낸다.
+          sync_database가 성공해야 끝난다). 주기 확인은 switcher.catalog_damaged를 조건으로 보지 않는다(SyncSummary.
           integrity_damaged_after가 True인 손상을 곧바로 다시 돌면 전체 재동기화가 끝없이 반복된다).
-        - SyncFailed나 integrity_damaged_after=True는 백오프(연속 n회째: n < 3이면 다음 확인 때, n ≥ 3이면 min(60·2^(n−3),
-          3600)초 뒤). '지금 동기화'는 백오프를 무시한다. sync_database가 실패해도 10단계(결과 수신)는 한다.
-        - 실행 중에 새 조건이 생기면 끝난 뒤 한 번 더(쌓인 트리거를 합쳐 한 번). ConnectionMonitor는 LinkStatus가 바뀔 때만
-          알리므로(server_db_version 포함), DB 버전은 그대로이고 권한만 바뀐 경우를 위해 주기 확인을 둔다.
-        - 10단계 판정 수신은 offline_history에 없는 record_id의 판정을 건너뛴다(PostVerificationInbox 몫).
+        - SyncFailed는 원인(__cause__)으로 나눈다. DeviceRejected면 백오프를 올리지 않고 주기를 멈춘다. ServerUnreachable·
+          ServerTimeout이면 실패 직후 연결이 실제로 끊겼을 때만 올리지 않고 멈추며, 아직 연결돼 있으면(heartbeat는 되는데
+          계획·chunk 요청만 시간 초과) 그 밖의 원인과 같이 백오프 +1하고 10단계로 간다. integrity_damaged_after=True도 +1.
+          연속 n회째: n < 3이면 다음 확인 때, n ≥ 3이면 min(60·2^(n−3), 3600)초 뒤. '지금 동기화'는 백오프를 무시한다.
+        - 3·10단계 예외: ServerUnreachable·DeviceRejected면 주기를 멈춘다. ServerTimeout은 연결이 남아 있으면 그 단계만
+          실패로 보고 다음 단계로 간다. 그 밖의 예외는 그 단계만 ERROR 로그.
+        - 워커: 실행 중에 새 조건이 생기면 끝난 뒤 한 번 더(쌓인 트리거를 합쳐 한 번). ConnectionMonitor는 LinkStatus가 바뀔
+          때만 알리므로(server_db_version 포함), DB 버전은 그대로이고 권한만 바뀐 경우를 위해 poll_interval_s마다 주기 확인을 둔다.
+        - 10단계 판정 수신은 offline_history에 없는 record_id의 판정을 건너뛴다(ResultInbox 몫).
     """
 
     _SYNC_SETTING_KEYS = ["db_version", "applied_level", "rules_version", "sync_fail_count", "active_collection"]
@@ -215,11 +306,22 @@ class DeviceSyncAgent:
         page_size: int = 200,
         catalog: LocalCatalogRepository | None = None,
         settings: DeviceSettingsRepository | None = None,
+        monitor: ConnectionMonitor | None = None,
+        view: DeviceSettingsView | None = None,
+        uploader: HistoryUploader | None = None,
+        inbox: ResultInbox | None = None,
+        poll_interval_s: float = 30.0,
+        settle_s: float = 10.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not isinstance(page_size, int) or isinstance(page_size, bool) or page_size < 1:
             raise ValueError(f"page_size는 1 이상의 정수여야 합니다: {page_size!r}")
         if not isinstance(embedding_model_id, str) or not embedding_model_id:
             raise ValueError(f"embedding_model_id가 비어 있습니다: {embedding_model_id!r}")
+        if not (_is_number(poll_interval_s) and poll_interval_s > 0 and math.isfinite(poll_interval_s)):
+            raise ValueError(f"poll_interval_s는 0보다 큰 유한한 수여야 합니다: {poll_interval_s!r}")
+        if not (_is_number(settle_s) and settle_s >= 0 and math.isfinite(settle_s)):
+            raise ValueError(f"settle_s는 0 이상의 유한한 수여야 합니다: {settle_s!r}")
         self._connect = connect
         self._switcher = switcher
         self._api = api
@@ -231,6 +333,25 @@ class DeviceSyncAgent:
         self._busy = threading.Lock()   # 겹친 호출을 기다리지 않고 거절한다(acquire(blocking=False))
         self._progress = SyncProgress()
         self._pending_report: SyncCompleteRequest | None = None
+
+        # D-21 연결 주기. 트리거 집합만 여러 스레드가 만지고(_trigger_lock), 나머지는 워커 스레드만 만진다
+        self._monitor = monitor
+        self._view = view
+        self._uploader = uploader
+        self._inbox = inbox
+        self._poll_interval_s = float(poll_interval_s)
+        self._settle_s = float(settle_s)
+        self._clock = clock
+        self._trigger_lock = threading.Lock()   # swap하는 짧은 동안만 잡는다. 안에서 monitor·api를 부르지 않는다
+        self._triggers: set[SyncTrigger] = set()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started_once = False         # 리스너 등록·STARTUP_DAMAGED는 프로세스에서 처음 start할 때만
+        self._first_sync_done = False      # 프로세스 시작 뒤 sync_database가 한 번 성공했는지
+        self._consecutive_failures = 0     # 자동 동기화 연속 실패(백오프). 메모리에만 둔다
+        self._next_auto_at: float | None = None   # 이 clock() 시각 전에는 자동 4~9단계를 건너뛴다
+        self._settle_until: float | None = None   # 이 clock() 시각 전에는 link.sync_required를 무시한다
 
     # ------------------------------------------------------------ 진행률(D-23)
 
@@ -268,6 +389,322 @@ class DeviceSyncAgent:
             return True
         finally:
             self._busy.release()
+
+    # ------------------------------------------------------------ 동기화 워커(D-21)
+
+    def request(self, trigger: SyncTrigger) -> None:
+        """트리거를 쌓고 워커를 깨운다. 어느 스레드에서든 부를 수 있고 곧바로 돌아온다(연결 알림·화면의 '지금 동기화').
+        워커가 멈춰 있으면 쌓아 두기만 하고 다음 start의 첫 확인이 가져간다."""
+        trigger = SyncTrigger(trigger)
+        with self._trigger_lock:
+            self._triggers.add(trigger)
+        self._wake.set()
+
+    def start(self) -> None:
+        """동기화 워커 스레드(sync-worker, daemon)를 띄운다. 부팅 때 부르고, 연결·고정·단말기 상태는 주기의 가드가 거른다.
+
+        처음 start할 때만 monitor.on_change에 리스너를 등록하고(ConnectionMonitor에 제거 메서드가 없어 다시 등록하면 알림이
+        겹친다), 시작 검사가 손상을 보고했으면 STARTUP_DAMAGED를 요청한다(stop 뒤 start가 고쳐지지 않은 손상으로 전체
+        재동기화를 다시 돌리지 않게). 첫 확인은 기다리지 않고 바로 한다. 이전 워커가 아직 살아 있으면 RuntimeError."""
+        monitor, _ = self._require_link()
+        thread = self._thread
+        if thread is not None and thread.is_alive():   # stop·wake를 건드리기 전에 본다(워커가 둘이 되지 않게)
+            raise RuntimeError("동기화 워커가 이미 돌고 있거나 이전 워커가 아직 끝나지 않았습니다")
+        self._stop.clear()
+        self._wake.clear()
+        if not self._started_once:
+            self._started_once = True
+            monitor.on_change(self._on_link_change)
+            if self._switcher.catalog_damaged is True:
+                self.request(SyncTrigger.STARTUP_DAMAGED)
+        self._thread = threading.Thread(target=self._worker, name="sync-worker", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout_s: float = 3.0) -> None:
+        """워커를 끝낸다(프로그램 종료·시험). 기다리던 워커는 곧바로 깨어 끝난다.
+
+        진행 중인 sync_database는 중간에 끊지 못한다. timeout_s 안에 끝나지 않으면 경고만 남기고 스레드를 기억해 둔다
+        (그동안 start는 RuntimeError. ConnectionMonitor.stop과 같은 방식). 멈춘 동안 연결 알림은 무시한다."""
+        self._stop.set()
+        self._wake.set()
+        thread = self._thread
+        if thread is None or thread is threading.current_thread():
+            return
+        thread.join(timeout_s)
+        if thread.is_alive():
+            logger.warning("동기화 워커가 %.1f초 안에 끝나지 않았습니다", timeout_s)
+        else:
+            self._thread = None
+
+    def _on_link_change(self, old: LinkStatus, new: LinkStatus) -> None:
+        """ConnectionMonitor 알림(확인 스레드에서 불림). 거짓 → 참 전이만 보고 request만 부른다. 알림 중에는 다음 상태
+        변경이 기다리므로 다른 일은 하지 않는다."""
+        if self._stop.is_set():
+            return
+        if not old.reachable and new.reachable:
+            self.request(SyncTrigger.RECONNECTED)
+        if not old.sync_required and new.sync_required:
+            self.request(SyncTrigger.SYNC_REQUIRED)
+        if not old.wipe_required and new.wipe_required:
+            self.request(SyncTrigger.WIPE_REQUIRED)
+        if not old.results_ready and new.results_ready:
+            self.request(SyncTrigger.RESULTS_READY)
+        if old.device_status == DeviceStatus.SUSPENDED and new.device_status == DeviceStatus.ACTIVE:
+            self.request(SyncTrigger.SYNC_REQUIRED)   # 재승인 뒤 동기화가 주기 확인까지 늦지 않게
+
+    def _worker(self) -> None:
+        """기다림 → 신호 지움 → 트리거 꺼냄 → 할 일이 있으면 한 주기. 첫 반복은 기다리지 않는다.
+
+        신호를 꺼내기(swap) 전에 지운다: 뒤에 지우면 그 사이에 들어온 요청의 신호가 사라져 주기 확인까지 늦는다. 주기 중에
+        들어온 트리거는 집합에 쌓였다가 끝난 뒤 한 번으로 합쳐 돈다. 어떤 Exception도 삼킨다(워커가 죽으면 동기화가 멈춘다)."""
+        first = True
+        while not self._stop.is_set():
+            if not first:
+                self._wake.wait(self._poll_interval_s)
+                if self._stop.is_set():
+                    break
+            first = False
+            self._wake.clear()
+            with self._trigger_lock:
+                triggers, self._triggers = self._triggers, set()
+            try:
+                if triggers or self._periodic_due():
+                    self.run_connected_cycle(triggers)
+            except Exception:   # noqa: BLE001
+                logger.exception("연결 주기 중 예상하지 못한 오류가 났습니다. 다음 확인 때 다시 봅니다")
+
+    def _periodic_due(self) -> bool:
+        """트리거 없이 깨어났을 때 주기를 돌 조건(주기 확인). catalog_damaged는 조건이 아니다(클래스 docstring)."""
+        assert self._monitor is not None
+        link = self._monitor.current()
+        return bool(
+            (link.sync_required and not self._settling())
+            or link.wipe_required
+            or link.results_ready
+            or self.has_pending_report
+            or not self._first_sync_done
+        )
+
+    # ------------------------------------------------------------ 연결 주기(D-21)
+
+    def run_connected_cycle(self, triggers: SyncTrigger | Collection[SyncTrigger]) -> CycleResult:
+        """6.5절 1~3·10단계와 가드, 조건이 맞으면 4~9단계(sync_database)를 한 번 돈다. 워커 스레드 전용(테스트는 직접 부름).
+
+        triggers  트리거 하나 또는 합친 집합(비어 있으면 주기 확인).
+        순서: 가드 → (wipe_required면) 2단계 전체 삭제 후 끝 → 3 이력 업로드 → 보내지 못한 완료 보고 재전송 →
+        (조건·백오프 확인 뒤) 4~9 sync_database → 10 결과 수신. 규칙은 클래스 docstring "연결 주기".
+        monitor·view가 없으면 ValueError. sync_database가 겹치면 RuntimeError를 그대로 올린다(전제 위반)."""
+        monitor, view = self._require_link()
+        trig = self._normalize(triggers)
+
+        # --- 1 가드
+        link = monitor.current()
+        status = link.device_status
+        if status == DeviceStatus.PENDING:
+            return self._skip("pending")
+        if view.offline_locked:
+            return self._skip("offline_locked")
+        if not link.reachable:
+            return self._skip("unreachable")
+        # --- 2 전체 삭제. 하면 주기 끝
+        if link.wipe_required:
+            return self._wipe()
+        if status == DeviceStatus.SUSPENDED:
+            return self._skip("suspended")
+
+        ran: list[str] = []
+        summary: SyncSummary | None = None
+        error: SyncFailed | None = None
+        skipped: str | None = None
+
+        def stop_here(reason: str) -> CycleResult:
+            logger.info("연결 주기를 멈춥니다(%s). 실행한 단계: %s", reason, ", ".join(ran) or "없음")
+            return CycleResult(tuple(ran), summary, error, reason)
+
+        # --- 3 이력 업로드
+        if self._uploader is not None:
+            reason, _ = self._recheck()
+            if reason is not None:
+                return stop_here(reason)
+            ran.append("upload")
+            reason = self._outer_stage("오프라인 이력 업로드", self._uploader.upload_pending)
+            if reason is not None:
+                return stop_here(reason)
+
+        # --- 보내지 못한 완료 보고(가드를 통과한 모든 주기. 실패해도 계속)
+        if self.has_pending_report:
+            reason, _ = self._recheck()
+            if reason is not None:
+                return stop_here(reason)
+            ran.append("flush")
+            self.flush_pending_report()
+
+        # --- 4~9 DB 동기화
+        reason, link = self._recheck()
+        if reason is not None:
+            return stop_here(reason)
+        if self._sync_needed(trig, link):
+            if SyncTrigger.MANUAL not in trig and self._backing_off():
+                skipped = "backoff"
+                logger.debug("자동 동기화 백오프 중이라 4~9단계를 건너뜁니다(연속 실패 %d회)", self._consecutive_failures)
+            else:
+                ran.append("sync")
+                try:
+                    summary = self.sync_database()
+                except SyncFailed as e:
+                    error = e
+                    reason = self._after_failure(e)
+                    if reason is not None:
+                        return stop_here(reason)
+                else:
+                    self._after_success(summary)
+
+        # --- 10 결과 수신
+        if self._inbox is not None:
+            reason, link = self._recheck()
+            if reason is not None:
+                return stop_here(reason)
+            if link.results_ready or trig & _PULL_TRIGGERS:
+                ran.append("pull")
+                reason = self._outer_stage("사후 검증 결과 수신", self._inbox.pull_results)
+                if reason is not None:
+                    return stop_here(reason)
+
+        if not ran:
+            logger.debug("연결 주기: 할 일이 없었습니다(트리거 %s)", sorted(trig))
+        return CycleResult(tuple(ran), summary, error, skipped)
+
+    def _require_link(self) -> tuple[ConnectionMonitor, DeviceSettingsView]:
+        if self._monitor is None or self._view is None:
+            raise ValueError("연결 주기에는 monitor와 view가 필요합니다(DeviceSyncAgent 생성 때 넘깁니다)")
+        return self._monitor, self._view
+
+    @staticmethod
+    def _normalize(triggers: SyncTrigger | Collection[SyncTrigger]) -> frozenset[SyncTrigger]:
+        if isinstance(triggers, str):   # SyncTrigger도 str이다. 문자열을 글자 단위로 풀지 않게 먼저 본다
+            return frozenset({SyncTrigger(triggers)})
+        return frozenset(SyncTrigger(t) for t in triggers)
+
+    @staticmethod
+    def _skip(reason: str) -> CycleResult:
+        logger.debug("연결 주기를 건너뜁니다: %s", reason)
+        return CycleResult(skipped_reason=reason)
+
+    def _recheck(self) -> tuple[str | None, LinkStatus]:
+        """단계 앞에서 고정·연결을 다시 본다. 바뀌었으면 (멈출 까닭, 상태)."""
+        assert self._monitor is not None and self._view is not None
+        if self._view.offline_locked:
+            return "offline_locked", self._monitor.current()
+        link = self._monitor.current()
+        if not link.reachable:
+            return "unreachable", link
+        return None, link
+
+    def _wipe(self) -> CycleResult:
+        """2단계 전체 삭제. wipe_all이 정상 반환한 뒤에만 wiped=true를 보고한다. 보고 실패는 WARNING만(서버가
+        wipe_required를 유지하므로 다음 주기에 wipe_all이 다시 돌고, 지울 것이 없어 바로 끝난 뒤 다시 보고한다)."""
+        if not self._busy.acquire(blocking=False):
+            raise RuntimeError("동기화가 이미 진행 중입니다(DeviceSyncAgent는 워커 스레드 하나에서만 부릅니다)")
+        try:
+            logger.info("서버의 전체 삭제 지시로 단말기의 문서·이력을 모두 지웁니다")
+            try:
+                self._switcher.wipe_all()
+            except Exception as e:   # noqa: BLE001 - 보고하지 않으면 서버가 지시를 유지한다
+                logger.error("전체 삭제에 실패해 보고하지 않습니다. 다음 주기에 다시 지웁니다: %s", e, exc_info=True)
+                return CycleResult(("wipe",), skipped_reason="wipe_failed")
+            # 지운 단말기의 이전 완료 보고·실패 기록은 의미가 없다
+            self._pending_report = None
+            self._consecutive_failures = 0
+            self._next_auto_at = None
+            try:
+                self._api.report_sync_complete(
+                    SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, wiped=True)
+                )
+            except Exception as e:   # noqa: BLE001
+                logger.warning("전체 삭제 완료를 보고하지 못했습니다. 다음 주기에 다시 보고합니다: %s", e)
+            else:
+                logger.info("전체 삭제를 마치고 서버에 보고했습니다")
+            return CycleResult(("wipe",))
+        finally:
+            self._busy.release()
+
+    def _outer_stage(self, name: str, step: Callable[[], int]) -> str | None:
+        """3·10단계 하나를 돈다. 주기를 멈춰야 하면 그 까닭, 아니면 None.
+
+        ServerUnreachable·DeviceRejected → 멈춤. ServerTimeout은 연결이 남아 있으면 이 단계만 실패(다른 단계가 굶지 않게),
+        끊겼으면 멈춤. 그 밖의 예외는 이 단계만 ERROR."""
+        assert self._monitor is not None
+        try:
+            count = step()
+        except DeviceRejected as e:
+            logger.warning("%s: 서버가 단말기를 거절했습니다: %s", name, e)
+            return "rejected"
+        except ServerUnreachable as e:
+            logger.info("%s: 서버에 닿지 못했습니다: %s", name, e)
+            return "unreachable"
+        except ServerTimeout as e:
+            if self._monitor.current().reachable:
+                logger.warning("%s: 시간 초과로 이번에는 건너뛰고 다음 단계로 갑니다: %s", name, e)
+                return None
+            logger.info("%s: 시간 초과 뒤 연결이 끊겼습니다: %s", name, e)
+            return "unreachable"
+        except Exception as e:   # noqa: BLE001
+            logger.error("%s에 실패했습니다. 다음 단계로 갑니다: %s", name, e, exc_info=True)
+            return None
+        if count:
+            logger.info("%s: %d건", name, count)
+        return None
+
+    def _sync_needed(self, trig: frozenset[SyncTrigger], link: LinkStatus) -> bool:
+        return bool(
+            trig & _SYNC_TRIGGERS
+            or (link.sync_required and not self._settling())
+            or not self._first_sync_done
+        )
+
+    def _settling(self) -> bool:
+        return self._settle_until is not None and self._clock() < self._settle_until
+
+    def _backing_off(self) -> bool:
+        return self._next_auto_at is not None and self._clock() < self._next_auto_at
+
+    def _after_success(self, summary: SyncSummary) -> None:
+        """전환이 커밋됨. 첫 연결 동기화 끝, 그 전에 쌓인 SYNC_REQUIRED는 버리고 settle_s 동안 낡은 sync_required를 무시한다.
+        전체 재동기화 뒤에도 손상이면 실패처럼 센다(곧바로 다시 돌면 전체 재동기화가 반복된다)."""
+        self._first_sync_done = True
+        self._settle_until = self._clock() + self._settle_s
+        with self._trigger_lock:
+            self._triggers.discard(SyncTrigger.SYNC_REQUIRED)
+        if summary.integrity_damaged_after is True:
+            self._count_failure()
+        else:
+            self._consecutive_failures = 0
+            self._next_auto_at = None
+
+    def _after_failure(self, error: SyncFailed) -> str | None:
+        """SyncFailed를 원인으로 나눈다. 주기를 멈춰야 하면 그 까닭(백오프는 그대로), 아니면 백오프 +1하고 None.
+
+        DeviceRejected → 멈춤(다음 heartbeat가 SUSPENDED와 삭제 지시를 준다). ServerUnreachable·ServerTimeout은 실패 직후
+        연결이 실제로 끊겼을 때만 멈춘다. 아직 연결돼 있으면(heartbeat는 되는데 계획·chunk 요청만 시간 초과) 세지 않으면
+        주기 확인마다 큰 내려받기가 반복되므로 센다."""
+        assert self._monitor is not None
+        cause = error.__cause__
+        if isinstance(cause, DeviceRejected):
+            return "rejected"
+        if isinstance(cause, (ServerUnreachable, ServerTimeout)) and not self._monitor.current().reachable:
+            return "unreachable"
+        self._count_failure()
+        return None
+
+    def _count_failure(self) -> None:
+        self._consecutive_failures += 1
+        n = self._consecutive_failures
+        if n < BACKOFF_FROM_FAILURES:
+            self._next_auto_at = None   # 다음 확인 때 다시
+            return
+        delay = min(BACKOFF_BASE_S * 2 ** min(n - BACKOFF_FROM_FAILURES, 16), BACKOFF_MAX_S)
+        self._next_auto_at = self._clock() + delay
+        logger.warning("자동 동기화가 연속 %d회 실패해 %.0f초 동안 자동 시도를 쉽니다", n, delay)
 
     # ------------------------------------------------------------ DB 동기화(D-22)
 
