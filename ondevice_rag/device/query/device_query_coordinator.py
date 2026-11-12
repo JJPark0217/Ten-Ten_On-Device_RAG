@@ -5,10 +5,10 @@
 
     ask(question)
       ├─ 단말기 상태가 ACTIVE가 아니면 DeviceNotActive (저장된 값이 없으면 PENDING으로 본다, ISS-006)
-      ├─ 내부망(INTERNAL): _ask_server ─ 제출 후 1초마다 조회, 30초 제한(초기값)
+      ├─ 내부망(INTERNAL): _ask_server ─ 제출 후 1초마다 조회, 30초 제한(초기값, 제출 직전부터 잰다)
       │     ├─ 연결 끊김·시간 초과: "서버 연결이 끊겨 단말기에서 답변합니다" 알림 후 같은 질문을 오프라인 처리
-      │     │   (시간 초과면 서버 작업을 먼저 취소한다)
-      │     └─ 403 DEVICE_SUSPENDED: 단말기 상태를 SUSPENDED로 저장하고 DeviceNotActive
+      │     │   (서버가 늦은 것이면, 즉 제한 시간이 지났거나 조회가 시간 초과면 서버 작업을 먼저 취소한다)
+      │     └─ 403 DEVICE_SUSPENDED: 단말기 상태를 SUSPENDED로 저장하고 DeviceNotActive(저장에 실패해도 알린다)
       └─ 오프라인(OFFLINE·OFFLINE_LOCKED): _answer_offline
             읽기 잠금 안에서 검색 범위 계산 → 문서가 없으면 EmptyLocalIndex → 파이프라인 실행.
             잠금을 푼 뒤 답변·보류를 offline_history에 PENDING으로 기록한다(사후 검증 대상, FR-25).
@@ -18,12 +18,25 @@
     EmptyLocalIndex   단말기에 쓸 문서가 없다(첫 동기화 전 포함, ISS-107). '단말기에 문서가 없습니다' 팝업
     QueryCancelled    사용자가 취소했다. 이력은 남기지 않는다
     ServerApiError    서버가 거절했다(5xx 등). 오프라인으로 넘기지 않는다(device/models.py의 예외 구분)
-    처리 실패         검색 범위 계산·파이프라인이 실패하면 status=FAILED(최종 모드 ERROR) 결과를 돌려준다
+    처리 실패         status=FAILED(최종 모드 ERROR) 결과를 돌려준다. 경우와 결과의 처리 주체·운용 모드:
+                      - 단말기 상태·운용 모드를 읽지 못함(sqlite3.Error): DEVICE·OFFLINE(모드를 정하기 전이라)
+                      - 권한 등급·검색 범위를 만들지 못함(sqlite3.Error, 깨진 db_version 등의 ValueError·
+                        TypeError, ISS-107): DEVICE·그 질문의 모드
+                      - 파이프라인 예외: DEVICE·그 질문의 모드
+                      - 서버 작업이 결과 없이 끝남(서버 결함): SERVER·INTERNAL
+                      DeviceSettingsView·decide_operating_mode는 DB 오류를 그대로 올리고 이 클래스가 다룬다
+                      (체크리스트 의존 관계)
+
+제한 시간의 한계:
+    조회 한 번은 ServerApiClient의 요청 제한 시간(10초)까지 걸릴 수 있어, 제한 직전에 보낸 조회가 늦으면
+    전환이 그만큼 늦어진다. 취소 요청도 같다. 호출마다 제한 시간을 줄 수 있게 되면 남은 시간으로 줄인다.
 
 취소 (D-20):
-    cancel()은 취소 플래그를 세운다. 단계 사이(서버 조회 대기, 검색 범위 계산 뒤, 파이프라인 실행 전)에서
-    확인하고, sLLM 생성 중에는 LlamaCppEngine의 중단 콜백(C-31)이 cancel_requested()를 토큰마다 확인한다.
-    조립(D-40)에서 LlamaCppEngine(cancel_requested=coordinator.cancel_requested)으로 잇는다.
+    cancel()은 취소 플래그를 세운다. 단계 사이(서버 제출 전·조회 대기·조회 직후, 오프라인 전환 전, 검색 범위
+    계산 뒤, 파이프라인 실행 전후)에서 확인하고, sLLM 생성 중에는 LlamaCppEngine의 중단 콜백(C-31)이
+    cancel_requested()를 토큰마다 확인한다. 조립(D-40)에서 LlamaCppEngine(cancel_requested=
+    coordinator.cancel_requested)으로 잇는다. 진행 중인 HTTP 요청·읽기 잠금 대기·자원 스냅샷 대기는 끊지 못하고,
+    끝난 뒤에 확인한다. ask()가 시작할 때 플래그를 지우므로, ask()가 불리기 전에 누른 취소는 듣지 않는다.
 
 알아 둘 것:
     - QueryResult에는 위험도가 없어서 offline_history.risk_level은 지금 NULL로 남는다(파이프라인이 결과에 담게
@@ -36,6 +49,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -126,7 +140,9 @@ def result_from_body(body: QueryResultBody) -> QueryResult:
     """서버 질의 결과(QueryResultBody)를 QueryResult로 바꾼다(QueryResultBody.from_domain의 반대).
 
     서버는 보류 안내의 근거 chunk 본문을 보내지 않고 출처(SourceRef)만 보낸다. AbstainNotice.evidence는
-    RetrievedChunk(본문 포함)라서 비워 두고, 보류일 때 그 출처를 sources에 담는다.
+    RetrievedChunk(본문 포함)라서 비워 두고, 보류일 때 그 출처를 sources에 담는다. sources가 이미 있으면
+    sources를 그대로 두고 근거 출처는 버린다. 화면(SCR-D04)이 근거 원문을 보이려면 chunk_id로 단말기
+    색인에서 찾아야 한다.
     """
     abstain = None
     sources = tuple(body.sources)
@@ -178,8 +194,9 @@ class DeviceQueryCoordinator:
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
     ) -> None:
-        if server_timeout_s <= 0 or poll_interval_s <= 0:
-            raise ValueError("server_timeout_s와 poll_interval_s는 0보다 커야 합니다")
+        # nan은 비교가 모두 False라 `<= 0` 검사를 지나 영원히 조회하게 되므로, 유한한 양수인지 묻는다
+        if not (0 < server_timeout_s < math.inf and 0 < poll_interval_s < math.inf):
+            raise ValueError("server_timeout_s와 poll_interval_s는 0보다 큰 유한한 값이어야 합니다")
         self.settings = settings
         self.runtime = runtime
         self.server = server
@@ -206,20 +223,25 @@ class DeviceQueryCoordinator:
         try:
             self._cancel.clear()
             self.progress.reset()
-            status = self.settings.device_status
-            if status is not DeviceStatus.ACTIVE:          # 마지막으로 확인한 상태(연결이 끊겨도 유지)
-                raise DeviceNotActive(status if status is not None else DeviceStatus.PENDING)
-            asked_at = self._now()
-            mode = self.runtime.decide_operating_mode()
+            try:
+                status = self.settings.device_status
+                if status is not DeviceStatus.ACTIVE:      # 마지막으로 확인한 상태(연결이 끊겨도 유지)
+                    raise DeviceNotActive(status if status is not None else DeviceStatus.PENDING)
+                asked_at = self._now()
+                mode = self.runtime.decide_operating_mode()
+            except sqlite3.Error:
+                logger.exception("단말기 상태·운용 모드를 읽지 못했습니다")
+                return self._failed(None, ProcessedBy.DEVICE, OperatingMode.OFFLINE)
             if mode is OperatingMode.INTERNAL:
                 try:
                     return self._ask_server(question)
                 except (ServerUnreachable, ServerTimeout) as e:
+                    self._raise_if_cancelled()             # 요청 중에 취소했으면 전환하지 않는다
                     logger.info("서버 질의를 단말기 처리로 전환합니다: %s", e)
                     self.progress.notify(SWITCH_NOTICE)
                     return self._answer_offline(question, asked_at, True, OperatingMode.OFFLINE)
                 except DeviceRejected:                     # 403 DEVICE_SUSPENDED: 질문 사이에 사용 중지됨
-                    self.settings.device_status = DeviceStatus.SUSPENDED
+                    self._save_suspended()
                     raise DeviceNotActive(DeviceStatus.SUSPENDED) from None
             return self._answer_offline(question, asked_at, False, mode)
         finally:
@@ -236,18 +258,27 @@ class DeviceQueryCoordinator:
     # ------------------------------------------------------------ 내부망 (D-18)
 
     def _ask_server(self, question: str) -> QueryResult:
-        """제출 후 poll_interval_s마다 조회한다. server_timeout_s가 지나면 서버 작업을 취소하고 ServerTimeout."""
+        """제출 후 poll_interval_s마다 조회한다. server_timeout_s가 지나면 서버 작업을 취소하고 ServerTimeout.
+
+        제한 시간은 제출 직전부터 잰다(제출 응답이 늦은 시간도 사용자가 기다린 시간이다). 조회가 시간 초과
+        (ServerTimeout)면 서버는 닿지만 느린 것이므로(5.6절 GPU 과부하) 작업을 취소한 뒤 그대로 올린다.
+        """
         self._raise_if_cancelled()
         self.progress.set_stage(STAGE_SUBMIT)
-        job_id = self.server.submit_query(question, uuid.uuid4().hex).job_id
         deadline = self._clock() + self.server_timeout_s
+        job_id = self.server.submit_query(question, uuid.uuid4().hex).job_id
         while True:
             if self._cancel.is_set():
                 self._cancel_server_job(job_id)
                 raise QueryCancelled()
-            reply = self.server.poll_query(job_id)
+            try:
+                reply = self.server.poll_query(job_id)
+            except ServerTimeout:
+                self._cancel_server_job(job_id)
+                raise
             self.progress.set_stage(reply.stage)
             if reply.status is not QueryJobStatus.RUNNING:
+                self._raise_if_cancelled()                    # 조회하는 동안 취소했으면 결과를 버린다
                 return self._server_result(reply, job_id)
             remaining = deadline - self._clock()
             if remaining <= 0:
@@ -269,6 +300,14 @@ class DeviceQueryCoordinator:
         except Exception as e:   # 연결 끊김·시간 초과·서버 오류 모두 기록만 한다
             logger.warning("서버 작업 %s를 취소하지 못했습니다: %s", job_id, e)
 
+    def _save_suspended(self) -> None:
+        """403을 받았을 때 SUSPENDED를 저장한다. 저장에 실패해도(DB 잠김 등) 사용자에게는 사용 중지를 알린다.
+        다음 연결 확인(heartbeat)이 서버의 상태를 다시 저장한다."""
+        try:
+            self.settings.device_status = DeviceStatus.SUSPENDED
+        except Exception:
+            logger.exception("단말기 상태를 SUSPENDED로 저장하지 못했습니다")
+
     # ------------------------------------------------------------ 오프라인 (D-19)
 
     def _answer_offline(
@@ -276,12 +315,12 @@ class DeviceQueryCoordinator:
     ) -> QueryResult:
         self._raise_if_cancelled()
         self.progress.set_stage(_FIRST_STAGE)
-        resource = self.runtime.current_resource()            # 질문 처리를 시작할 때의 스냅샷(6.2절)
+        resource = self._resource()
         with self.index.index_lock.reading():                 # 검색 범위 계산부터 답변까지 동기화 정리와 겹치지 않게
-            applied_level = self.settings.applied_level
-            if applied_level is None:                         # 첫 동기화 전(ISS-107)
-                raise EmptyLocalIndex()
             try:
+                applied_level = self.settings.applied_level
+                if applied_level is None:                     # 첫 동기화 전(ISS-107)
+                    raise EmptyLocalIndex()
                 scope = self.index.current_scope(applied_level)
             except (ValueError, TypeError, sqlite3.Error):
                 logger.exception("단말기 검색 범위를 만들지 못했습니다")
@@ -302,6 +341,16 @@ class DeviceQueryCoordinator:
         if result.status in (QueryStatus.ANSWERED, QueryStatus.ABSTAINED):
             self._record(result, switched_to_offline, question, asked_at, scope.access_level)
         return result
+
+    def _resource(self) -> ResourceSnapshot | None:
+        """질문 처리를 시작할 때의 자원 스냅샷(6.2절). 읽기 잠금 밖에서 부른다(최대 2초 기다릴 수 있어서,
+        잠금 안에서 기다리면 그동안 색인 교체가 막힌다). 스냅샷이 없으면(ResourceMonitor.start() 전 등) None을
+        넘기고, 파이프라인은 None이면 자원 상태를 모르는 것으로 처리 모드를 정한다."""
+        try:
+            return self.runtime.current_resource()
+        except Exception:
+            logger.warning("자원 스냅샷을 얻지 못해 스냅샷 없이 처리합니다", exc_info=True)
+            return None
 
     def _record(
         self, result: QueryResult, switched: bool, question: str, asked_at: datetime, access_level: int
