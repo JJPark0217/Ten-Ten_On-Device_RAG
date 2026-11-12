@@ -471,6 +471,56 @@ def test_timeout에_nan은_ValueError이고_대기_표시를_남기지_않는다
         pass
 
 
+@bounded
+def test_ensure_not_held는_잠금을_쥐지_않았으면_아무것도_하지_않는다(lock):
+    assert lock.ensure_not_held() is None
+    with lock.reading():
+        pass
+    lock.ensure_not_held()   # 풀린 뒤에도 정상
+    with lock.writing():
+        pass
+    lock.ensure_not_held()
+
+
+@bounded
+def test_ensure_not_held는_읽기_잠금을_쥐고_있으면_IndexLockError(lock):
+    with lock.reading():
+        with pytest.raises(IndexLockError, match="읽기"):
+            lock.ensure_not_held()
+        assert lock.readers == 1   # 잠금 상태는 그대로
+    assert lock.readers == 0
+    lock.ensure_not_held()
+
+
+@bounded
+def test_ensure_not_held는_쓰기_잠금을_쥐고_있으면_IndexLockError(lock):
+    with lock.writing():
+        with pytest.raises(IndexLockError, match="쓰기"):
+            lock.ensure_not_held()
+        assert lock.writer_active
+    assert not lock.writer_active
+    lock.ensure_not_held()
+
+
+def test_ensure_not_held는_다른_스레드가_쥔_잠금과_무관하고_기다리지_않는다(lock, run):
+    for mode in ("reading", "writing"):
+        held, release = threading.Event(), threading.Event()
+
+        def holder():
+            with getattr(lock, mode)():
+                held.set()
+                release.wait(T)
+
+        t = run.start(holder)
+        assert held.wait(T)
+        start = time.monotonic()
+        lock.ensure_not_held()
+        assert time.monotonic() - start < 1.0
+        release.set()
+        t.join(T)
+    run.join_all()
+
+
 def test_관찰용_속성은_읽기_전용이다(lock):
     for name in ("readers", "writer_active", "writers_waiting"):
         with pytest.raises(AttributeError):

@@ -60,6 +60,17 @@ class IndexLock:
             raise IndexLockError("읽기 잠금을 쥔 채 쓰기 잠금을 잡을 수 없습니다(업그레이드 불가)")
         raise IndexLockError(f"쓰기 잠금을 쥔 채 {requested} 잠금을 잡을 수 없습니다")
 
+    def ensure_not_held(self) -> None:
+        """이 스레드가 읽기나 쓰기 잠금을 쥐고 있으면 IndexLockError, 아니면 아무것도 하지 않는다.
+
+        잠금 안에서 부르면 안 되는 작업(쓰기 잠금을 필요할 때만 잡는 purge_removed 등)이 맨 앞에서 부른다.
+        잠금이 필요 없는 경로(지울 것이 없음)에서도 같은 잘못된 호출을 일관되게 거절해, 데이터 상태에 따라
+        될 때도 있고 안 될 때도 있는 호출이 생기지 않게 한다. 스레드별 상태만 보며 다른 스레드가 쥔 잠금과는
+        무관하다(기다리지 않는다)."""
+        held = self._held()
+        if held is not None:
+            raise IndexLockError(f"이 스레드가 인덱스 {held} 잠금을 쥐고 있습니다. 잠금 밖에서 불러야 합니다")
+
     # 관찰용 읽기 전용 값(테스트·진단). 읽는 순간 이미 바뀌었을 수 있으므로 동작 판단에 쓰지 않는다.
     @property
     def readers(self) -> int:

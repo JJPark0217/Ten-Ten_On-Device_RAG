@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS local_documents (
     equipment    TEXT NOT NULL,
     chunk_count  INTEGER NOT NULL CHECK (chunk_count >= 0),
     status       TEXT NOT NULL CHECK (status IN ('STAGED', 'ACTIVE', 'REMOVING')),
-    staged_at    TEXT,
+    staged_at    TEXT,                      -- STAGED에서 NULL = chunk 수신 중(미완료). 완료되면 시각이 채워진다
     activated_at TEXT,
     PRIMARY KEY (doc_id, collection)        -- 전체 재동기화 중에는 같은 문서가 두 컬렉션에 있다
 );
@@ -50,5 +50,6 @@ CREATE TABLE IF NOT EXISTS device_settings (key TEXT PRIMARY KEY, value TEXT NOT
 *   device_id, reg_secret, device_token, device_status, device_name, applied_level, db_version,
 *   synced_at, offline_locked, stale_warning_days, active_collection,
 *   rules_version, embedding_model_id, verification_cursor,
+*   sync_fail_count (연속 동기화 실패 횟수. +1은 DeviceSyncAgent(D-22), 0으로 되돌리는 것은 commit_switch(D-25)),
 *   registered (등록 요청을 서버에 이미 보냈는지. DeviceIdentityStore가 쓴다. '1'/'0')
 */

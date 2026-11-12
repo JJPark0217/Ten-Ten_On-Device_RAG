@@ -173,7 +173,7 @@ def test_doc_id가_한_문장의_변수_한도보다_많아도_처리한다(conn
     assert count(conn) == 0
 
 
-# ---------------------------------------------------------------- list_docs / collections_with_rows
+# ---------------------------------------------------------------- list_docs / find
 
 def test_list_docs는_컬렉션과_상태로_거른다(conn, repo):
     stage(repo, conn, 2, OLD)
@@ -224,20 +224,7 @@ def test_list_docs는_row_factory가_없는_연결에서도_동작한다(repo):
     stage(repo, plain, 1)
     assert repo.list_docs(plain)[0].doc_id == 1
     assert repo.find(plain, 1, OLD).doc_id == 1
-    assert repo.collections_with_rows(plain) == {OLD}
     plain.close()
-
-
-def test_collections_with_rows는_상태와_무관하게_행이_남은_컬렉션(conn, repo):
-    assert repo.collections_with_rows(conn) == set()
-    stage(repo, conn, 1, OLD)
-    stage(repo, conn, 2, OLD)
-    stage(repo, conn, 1, NEW)
-    repo.activate_staged(conn, [1], OLD, T1)
-    repo.mark_removing(conn, [1], OLD)
-    assert repo.collections_with_rows(conn) == {OLD, NEW}
-    repo.delete_staged(conn)
-    assert repo.collections_with_rows(conn) == {OLD}   # REMOVING 행이 남아 있다
 
 
 # ---------------------------------------------------------------- 지우기
@@ -277,18 +264,6 @@ def test_delete_staged는_모든_컬렉션의_STAGED만_지운다(conn, repo):
     assert repo.delete_staged(conn) == 0
 
 
-def test_delete_collection_rows는_그_컬렉션만_상태와_무관하게_지운다(conn, repo):
-    stage(repo, conn, 1, OLD)
-    stage(repo, conn, 2, OLD)
-    stage(repo, conn, 3, OLD)
-    stage(repo, conn, 1, NEW)
-    repo.activate_staged(conn, [1, 2], OLD, T1)
-    repo.mark_removing(conn, [2], OLD)
-    assert repo.delete_collection_rows(conn, OLD) == 3
-    assert statuses(conn) == {(1, NEW): "STAGED"}
-    assert repo.delete_collection_rows(conn, "없는컬렉션") == 0
-
-
 def test_delete_all은_모든_행을_지운다(conn, repo):
     stage(repo, conn, 1, OLD)
     stage(repo, conn, 1, NEW)
@@ -313,7 +288,6 @@ def test_메서드는_commit하지_않으므로_rollback하면_모두_원상복�
     repo.mark_removing(conn, [1], OLD)
     repo.delete_removing(conn, [1], OLD)
     repo.delete_staged(conn)
-    repo.delete_collection_rows(conn, OLD)
     repo.delete_all(conn)
     assert conn.in_transaction
     conn.rollback()
@@ -326,7 +300,7 @@ def test_rollback하면_새로_넣은_행도_남지_않는다(conn, repo):
     repo.activate_staged(conn, [1], NEW, T1)
     conn.rollback()
     assert count(conn) == 0
-    assert repo.collections_with_rows(conn) == set()
+    assert repo.list_docs(conn) == []
 
 
 def test_문서_전환과_설정_갱신을_한_트랜잭션으로_묶어_함께_취소된다(conn, repo):
