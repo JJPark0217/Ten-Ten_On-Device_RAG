@@ -66,6 +66,9 @@ class DocumentRegistrationService:
         self.original_store = original_store
         self.worker = ingestion_worker
         self.batch_store = batch_store
+        # Prevent two simultaneous admin uploads from replacing the same original before
+        # the UNIQUE(doc_name, version) constraint rejects one of their catalog rows.
+        self._intake_lock = threading.RLock()
 
     @staticmethod
     def parse_doc_key(filename: str) -> tuple[str, str]:
@@ -88,45 +91,47 @@ class DocumentRegistrationService:
         ]
         batch_id = self.batch_store.create(entries)
 
-        for index, (filename, content) in enumerate(file_list):
-            try:
-                doc_name, version = self.parse_doc_key(filename)
-                connection = self.db_connect()
+        with self._intake_lock:
+            for index, (filename, content) in enumerate(file_list):
                 try:
-                    existing = connection.execute(
-                        "SELECT status FROM documents WHERE doc_name = ? AND version = ?",
-                        (doc_name, version),
-                    ).fetchone()
-                finally:
-                    connection.close()
-                if existing is not None:
-                    status = "DUPLICATE" if existing["status"] == "REGISTERED" else "FAILED"
-                    reason = "이미 등록된 문서입니다." if status == "DUPLICATE" else "동일한 문서가 처리 중이거나 삭제 중입니다."
-                    self.batch_store.update_file(batch_id, index, status, reason, 100.0)
-                    continue
-
-                original_path, digest = self.original_store.save_original(filename, content, access_level)
-                connection = self.db_connect()
-                try:
-                    cursor = connection.execute(
-                        """INSERT INTO documents(
-                               doc_name, version, access_level, equipment, status,
-                               chunk_count, original_path, file_hash, uploaded_at
-                           ) VALUES (?, ?, ?, '공통', 'PROCESSING', 0, ?, ?, ?)""",
-                        (doc_name, version, access_level, str(original_path), digest,
-                         datetime.now(timezone.utc).isoformat()),
-                    )
-                    doc_id = int(cursor.lastrowid)
-                    connection.commit()
-                except Exception:
-                    connection.rollback()
-                    self.original_store.remove_original(original_path)
-                    raise
-                finally:
-                    connection.close()
-                self.worker.enqueue(doc_id, original_path, batch_id, index)
-            except Exception as exc:
-                self.batch_store.update_file(batch_id, index, "FAILED", str(exc), 100.0)
+                    doc_name, version = self.parse_doc_key(filename)
+                    connection = self.db_connect()
+                    try:
+                        existing = connection.execute(
+                            "SELECT status FROM documents WHERE doc_name = ? AND version = ?",
+                            (doc_name, version),
+                        ).fetchone()
+                    finally:
+                        connection.close()
+                    if existing is not None:
+                        status = "DUPLICATE" if existing["status"] == "REGISTERED" else "FAILED"
+                        reason = "이미 등록된 문서입니다." if status == "DUPLICATE" else "동일한 문서가 처리 중이거나 삭제 중입니다."
+                        self.batch_store.update_file(batch_id, index, status, reason, 100.0)
+                        continue
+    
+                    original_path, digest = self.original_store.save_original(filename, content, access_level)
+                    connection = self.db_connect()
+                    try:
+                        cursor = connection.execute(
+                            """INSERT INTO documents(
+                                   doc_name, version, access_level, equipment, status,
+                                   chunk_count, original_path, file_hash, uploaded_at
+                               ) VALUES (?, ?, ?, '공통', 'PROCESSING', 0, ?, ?, ?)""",
+                            (doc_name, version, access_level, str(original_path), digest,
+                             datetime.now(timezone.utc).isoformat()),
+                        )
+                        doc_id = int(cursor.lastrowid)
+                        connection.commit()
+                    except Exception:
+                        connection.rollback()
+                        self.original_store.remove_original(original_path)
+                        raise
+                    finally:
+                        connection.close()
+                    self.worker.enqueue(doc_id, original_path, batch_id, index)
+                except Exception as exc:
+                    self.batch_store.update_file(batch_id, index, "FAILED", str(exc), 100.0)
+    
         return batch_id
 
     def get_batch(self, batch_id: str) -> UploadBatchResponse | None:

@@ -125,6 +125,7 @@ class IngestionWorker:
             return
 
         try:
+            self._set_file_status(job, "PROCESSING", None, 5.0)
             if self.pdf_extractor is None or self.embedder is None or self.vector_store is None:
                 raise RuntimeError("PDF 추출기, 임베딩 모델, Vector DB 어댑터가 연결되지 않았습니다.")
             if not job.file_path.is_file():
@@ -133,11 +134,13 @@ class IngestionWorker:
             pages = self.pdf_extractor.extract_pages(job.file_path)
             if not pages:
                 raise ValueError("NO_TEXT: PDF에서 텍스트를 추출할 수 없습니다.")
+            self._set_file_status(job, "PROCESSING", None, 20.0)
             texts = [self._page_text(page) for page in pages]
             avg_chars = sum(len(text) for text in texts) / max(len(texts), 1)
             if avg_chars < self.min_chars_per_page:
                 raise ValueError("NO_TEXT: 페이지당 평균 텍스트가 기준보다 적습니다.")
 
+            self._set_file_status(job, "PROCESSING", None, 35.0)
             equipment = str(self.equipment_resolver(row["doc_name"], pages) or "공통")
             drafts = self.chunker.split_pages(pages)
             if not drafts:
@@ -159,6 +162,7 @@ class IngestionWorker:
                 for draft in drafts
             ]
 
+            self._set_file_status(job, "PROCESSING", None, 50.0)
             # Recovery may retry an interrupted PROCESSING document. Purge its partial index first.
             self.vector_store.delete_chunks_of_document(int(job.doc_id), collection="manual_chunks")
             for offset in range(0, len(records), self.embedding_batch_size):
@@ -170,10 +174,13 @@ class IngestionWorker:
                 if not np.isfinite(vectors).all():
                     raise ValueError("임베딩 결과에 유효하지 않은 값이 있습니다.")
                 self.vector_store.add_chunks(batch, vectors, collection="manual_chunks")
+                progress = 50.0 + 40.0 * min((offset + len(batch)) / len(records), 1.0)
+                self._set_file_status(job, "PROCESSING", None, progress)
 
             stored = self.vector_store.count_chunks_of_document(int(job.doc_id), collection="manual_chunks")
             if int(stored) != len(records):
                 raise RuntimeError(f"저장된 chunk 수가 일치하지 않습니다: {stored}/{len(records)}")
+            self._set_file_status(job, "PROCESSING", None, 95.0)
 
             connection = self.db_connect()
             try:
