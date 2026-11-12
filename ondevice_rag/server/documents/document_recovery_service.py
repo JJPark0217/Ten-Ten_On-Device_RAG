@@ -56,11 +56,20 @@ class DocumentRecoveryService:
 
         orphans = self.original_store.find_orphans(known)
         orphan_queued = 0
-        for path in orphans:
-            try:
-                level = int(path.parent.name)
-                self.registration.accept_uploads([(path.name, path.read_bytes())], level)
-                orphan_queued += 1
-            except Exception:
-                failed += 1
+        adapters_ready = (
+            self.worker.pdf_extractor is not None
+            and self.worker.embedder is not None
+            and self.worker.vector_store is not None
+        )
+        if not adapters_ready:
+            # Keep orphaned originals too; they may be re-registered after adapters are installed.
+            failed += len(orphans)
+        else:
+            for path in orphans:
+                try:
+                    level = int(path.parent.name)
+                    self.registration.accept_uploads([(path.name, path.read_bytes())], level)
+                    orphan_queued += 1
+                except Exception:
+                    failed += 1
         return RecoveryReport(queued, deleted, failed, orphan_queued)
