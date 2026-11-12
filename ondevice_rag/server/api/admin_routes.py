@@ -313,6 +313,17 @@ def devices_page(request: Request):
     )
 
 
+@router.get("/admin/post-verifications")
+def post_verifications_page(request: Request):
+    if not _is_admin(request):
+        return RedirectResponse(url="/admin/login", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="post_verifications.html",
+        context={"title": "사후 검증 결과"},
+    )
+
+
 @router.get("/admin/password")
 def password_page(request: Request):
     if not _is_admin(request):
