@@ -42,6 +42,13 @@ async def start_upload(
         return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
     if access_level not in (1, 2, 3):
         return _error(422, ErrorCode.INVALID_INPUT, "권한 등급은 1, 2, 3 중 하나여야 합니다.")
+    worker = request.app.state.ingestion_worker
+    if worker.pdf_extractor is None or worker.embedder is None or worker.vector_store is None:
+        return _error(
+            503,
+            ErrorCode.INVALID_INPUT,
+            "서버의 PDF 추출기, 임베딩 모델, Vector DB 어댑터가 아직 설정되지 않았습니다.",
+        )
     payload: list[tuple[str, bytes]] = []
     total_bytes = 0
     for upload in files:

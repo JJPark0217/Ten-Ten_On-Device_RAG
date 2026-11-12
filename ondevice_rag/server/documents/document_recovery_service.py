@@ -40,6 +40,15 @@ class DocumentRecoveryService:
                     self.deletion.finish_deletion(int(row["doc_id"]))
                     deleted += 1
                 else:
+                    # Do not discard interrupted originals merely because the deployment
+                    # has not yet installed its PDF/embedding/vector adapters.
+                    if (
+                        self.worker.pdf_extractor is None
+                        or self.worker.embedder is None
+                        or self.worker.vector_store is None
+                    ):
+                        failed += 1
+                        continue
                     self.worker.enqueue_existing(int(row["doc_id"]), row["original_path"])
                     queued += 1
             except Exception:
