@@ -1,5 +1,9 @@
+PyYAML>=6.0
 pytest
 pydantic>=2
 httpx
 psutil
 numpy
+fastapi
+jinja2
+python-multipart

@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="page-heading"><div><p class="eyebrow">MANUAL CATALOG</p><h1>업무 매뉴얼 목록</h1><p class="muted">등록된 문서와 삭제가 진행 중인 문서를 조회하고 삭제를 재시도합니다.</p></div><a href="/admin/upload" class="button primary">문서 등록</a></section>
+<section class="panel"><form id="filter-form" class="filters"><input id="keyword" placeholder="문서명 검색"><select id="level"><option value="">전체 등급</option><option value="1">일반</option><option value="2">제한</option><option value="3">기밀</option></select><button class="button" type="submit">검색</button></form>
+<div class="table-wrap"><table><thead><tr><th></th><th>문서명</th><th>버전</th><th>권한</th><th>장비</th><th>상태</th><th>Chunk</th><th>등록 일시</th></tr></thead><tbody id="document-rows"><tr><td colspan="8">불러오는 중...</td></tr></tbody></table></div>
+<div class="actions"><button id="delete-selected" class="danger">선택 문서 삭제 / 삭제 재시도</button><span id="message" class="message"></span></div></section>
+{% endblock %}
+{% block scripts %}<script>
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function loadDocuments(){const p=new URLSearchParams();const keyword=document.getElementById("keyword").value.trim();const level=document.getElementById("level").value;
+if(keyword)p.set("keyword",keyword);if(level)p.set("access_level",level);const r=await fetch("/admin/api/documents?"+p);const d=await r.json().catch(()=>({}));
+if(!r.ok){document.getElementById("message").textContent=d.message||"목록을 불러오지 못했습니다.";return;}
+const rows=d.items||[];const tbody=document.getElementById("document-rows");
+tbody.innerHTML=rows.length?rows.map(x=>'<tr><td><input type="checkbox" class="doc-check" value="'+x.doc_id+'"></td><td>'+esc(x.doc_name)+'</td><td>'+esc(x.version)+'</td><td>'+x.access_level+'</td><td>'+esc(x.equipment)+'</td><td>'+esc(x.status)+'</td><td>'+x.chunk_count+'</td><td>'+esc(x.registered_at||x.uploaded_at||"")+'</td></tr>').join(""):'<tr><td colspan="8">등록된 문서가 없습니다.</td></tr>';}
+document.getElementById("filter-form").addEventListener("submit",e=>{e.preventDefault();loadDocuments();});
+document.getElementById("delete-selected").addEventListener("click",async()=>{const ids=[...document.querySelectorAll(".doc-check:checked")].map(x=>Number(x.value));
+if(!ids.length){document.getElementById("message").textContent="삭제할 문서를 선택해 주세요.";return;}if(!window.confirm("선택한 문서를 삭제할까요?"))return;
+const r=await fetch("/admin/api/documents/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({doc_ids:ids})});const d=await r.json().catch(()=>({}));
+document.getElementById("message").textContent="성공 "+(d.success_count||0)+"건 / 실패 "+(d.failure_count||0)+"건";loadDocuments();});
+loadDocuments();
+</script>{% endblock %}

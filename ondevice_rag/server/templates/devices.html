@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="page-heading"><div><p class="eyebrow">DEVICES</p><h1>단말기 현황</h1><p class="muted">단말기 등록·승인·권한 변경은 DeviceRegistry 담당 모듈과 연동합니다.</p></div></section>
+<section class="panel"><div class="table-wrap"><table><thead><tr><th>단말기명</th><th>상태</th><th>권한</th><th>동기화 대기</th><th>마지막 연결</th><th>DB 버전</th><th>사후 검증 대기</th></tr></thead><tbody id="device-rows"><tr><td colspan="7">불러오는 중...</td></tr></tbody></table></div><p id="message" class="message"></p></section>
+{% endblock %}
+{% block scripts %}<script>
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+(async()=>{const r=await fetch("/admin/api/devices");const d=await r.json().catch(()=>({}));if(!r.ok){document.getElementById("message").textContent=d.message||"목록을 불러오지 못했습니다.";return;}
+const rows=d.items||[];document.getElementById("device-rows").innerHTML=rows.map(x=>'<tr><td>'+esc(x.device_name||x.device_id)+'</td><td>'+esc(x.status)+'</td><td>'+(x.access_level??"-")+'</td><td>'+(x.sync_pending?"대기":"완료")+'</td><td>'+esc(x.last_seen_at||"-")+'</td><td>'+(x.synced_db_version??"-")+'</td><td>'+x.pending_verification_count+'</td></tr>').join("")||'<tr><td colspan="7">등록된 단말기가 없습니다.</td></tr>';})();
+</script>{% endblock %}
