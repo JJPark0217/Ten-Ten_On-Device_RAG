@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
-from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
+from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode, OperatingMode, ResourceLevel
 
 
 # ---------------------------------------------------------------- 예외
@@ -88,3 +89,24 @@ class LinkStatus:
     sync_required: bool = False            # 동기화 시작 조건 (6.5절 1단계)
     wipe_required: bool = False
     results_ready: bool = False
+
+
+@dataclass(frozen=True)
+class DeviceStatusView:
+    """대화 화면(SCR-D01) 위쪽 상태 묶음. DeviceStatusPresenter.snapshot()(D-33)이 만들고 GET /ui/status가 보낸다.
+
+    None은 읽지 못했거나 아직 없는 값이다. settings_ok가 False면 device_settings를 읽지 못한 것이라,
+    권한 등급·DB 버전·동기화 시각이 None이어도 '동기화 전'이라는 뜻이 아니다(화면은 앞 값을 유지하면 된다).
+    """
+
+    operating_mode: OperatingMode | None
+    resource_level: ResourceLevel | None
+    access_level: int | None            # 단말기에 반영된 권한 등급(applied_level). 동기화 전이면 None
+    db_version: int | None              # 동기화 전이면 None
+    synced_at: datetime | None          # 마지막 동기화 시각(UTC). 동기화 전이거나 읽지 못하면 None
+    db_stale: bool                      # 오래된 DB 경고를 띄울지 (D-34)
+    stale_warning_days: int             # 판단에 쓴 경고 기간(일)
+    offline_locked: bool | None         # 오프라인 모드 고정(자물쇠). 운용 모드를 모르면 None
+    device_status: DeviceStatus         # 마지막으로 확인한 단말기 상태(승인 대기·사용 중지 안내)
+    reachable: bool                     # 서버 연결 여부
+    settings_ok: bool = True            # device_settings를 읽었는지
