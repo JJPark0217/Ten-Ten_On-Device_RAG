@@ -718,6 +718,8 @@ class LocalIndexSwitcher:
         )
 
     # D-29 wipe_all이 지우는 설정 키. 지우면 읽을 때 None이라 재승인 뒤 DB 버전 0으로 전체 재동기화가 된다.
+    # verification_cursor는 남긴다: 지우면 재승인 뒤 판정을 처음부터 다시 받아, 지운 offline_history를 가리키는
+    # verification_inbox 행이 FK 위반이 된다(커서에는 문서 본문이 없다).
     # device_token·device_status·offline_locked·rules_version 등은 남긴다(완료 보고와 재승인에 필요하거나 문서가 아니다).
     _WIPE_SETTING_KEYS = ("active_collection", "db_version", "applied_level", "synced_at", "sync_fail_count")
 
@@ -725,10 +727,12 @@ class LocalIndexSwitcher:
         """단말기의 문서·chunk·컬렉션을 모두 지운다(사용 중지 단말기의 전체 삭제, 6.5절 2단계, D-29, NFR-12).
 
         지우는 것: local_documents 행 전부(상태 무관), 이름이 COLLECTION_PREFIX로 시작하는 Vector DB 컬렉션 전부(활성·
-        비활성·수신 중 모두), device_settings의 active_collection·db_version·applied_level·synced_at·sync_fail_count.
+        비활성·수신 중 모두), offline_history·verification_inbox 전부(질문·답변·근거에 문서 본문이 들어 있고 사용 중지
+        단말기는 업로드가 403이라 올릴 수도 없다. NFR-12), device_settings의 active_collection·db_version·applied_level·
+        synced_at·sync_fail_count.
         설정을 지우므로 재승인되면 DB 버전 0으로 전체 재동기화가 돈다(안 지우면 서버와 버전이 같아 보여 빈 DB가 최신이 된다).
-        남기는 것: device_token·device_status·offline_locked·rules_version 등(wiped 보고와 재승인에 필요하거나 문서가
-        아니다), 오프라인 이력·검증 수신함(문서 chunk가 아니다. 지울지는 별도 결정).
+        남기는 것: device_token·device_status·offline_locked·rules_version·verification_cursor 등(wiped 보고와
+        재승인에 필요하거나 문서가 아니다. 커서를 지우면 재승인 뒤 지운 이력을 가리키는 판정을 다시 받아 FK 위반이 난다).
 
         접두어 없는 컬렉션(어댑터 기본 컬렉션 등)은 지우지 않고 이름만 WARNING으로 남긴다. 앱은 chunk를 늘 행의 컬렉션
         (chunks_...)에 넣고, 개발 환경처럼 서버와 Chroma 경로를 나눠 쓰면 기본 컬렉션(manual_chunks)이 서버 인덱스일 수
@@ -739,7 +743,7 @@ class LocalIndexSwitcher:
             (2) list_collections()의 접두어 컬렉션을 모두 drop한다. 하나가 실패해도 나머지를 시도하고 첫 예외를 올린다.
             (3) 목록을 다시 읽어 접두어 컬렉션이 남았으면 RuntimeError(조용한 drop 실패나 사이에 생긴 컬렉션. 호출 쪽이
                 이 메서드가 정상 반환한 뒤에만 wiped=true를 보고해야 한다).
-            (4) 한 연결·한 트랜잭션에서 delete_all과 설정 키 삭제를 커밋한다(Vector DB 작업 중에는 SQLite를 쥐지 않는다).
+            (4) 한 연결·한 트랜잭션에서 delete_all·이력 삭제·설정 키 삭제를 커밋한다(Vector DB 작업 중에는 SQLite를 쥐지 않는다).
         예외가 나면 행·설정은 그대로라 다시 부르면 이어서 지운다(서버의 wipe_required는 wiped 보고 때까지 유지된다).
         돌려주는 값은 없고, INFO 로그를 한 줄 남긴다. 끝나면 catalog_damaged는 None(아직 검사 안 함)으로 돌아간다.
 
@@ -771,6 +775,8 @@ class LocalIndexSwitcher:
                 raise RuntimeError(f"전체 삭제 뒤에도 컬렉션이 남아 있습니다: {left}")
             with self._connect() as conn:
                 rows = self._catalog.delete_all(conn)
+                conn.execute("DELETE FROM verification_inbox")   # offline_history를 참조하므로 먼저 지운다
+                conn.execute("DELETE FROM offline_history")
                 self._settings.delete_many(conn, self._WIPE_SETTING_KEYS)
             # with를 나오면서 커밋됐다
         self._catalog_damaged = None

@@ -390,3 +390,80 @@ def test_실패하면_catalog_damaged를_그대로_둔다(connect, store):
     with pytest.raises(RuntimeError):
         s.wipe_all()
     assert s.catalog_damaged is True
+
+
+def put_history(connect):
+    with connect() as conn:
+        for rid, status in (("r1", "PENDING"), ("r2", "UPLOADED")):
+            conn.execute(
+                "INSERT INTO offline_history (record_id, asked_at, question, processing_mode, answer_text, evidence_json, "
+                "regenerations, switched_to_offline, db_version, access_level_at_query, upload_status) "
+                "VALUES (?, '2999-01-01', '질문', 'LOCAL', '답', '[]', 0, 1, 3, 2, ?)", (rid, status),
+            )
+        conn.execute(
+            "INSERT INTO verification_inbox (record_id, verdict, server_answer, verified_at, notify) "
+            "VALUES ('r2', 'MISMATCH', '서버 답', '2026-11-02', 1)"
+        )
+        conn.execute(   # notify=0·acknowledged=1인 행도 지워야 FK 때문에 이력 삭제가 막히지 않는다
+            "INSERT INTO verification_inbox (record_id, verdict, verified_at, notify, acknowledged) "
+            "VALUES ('r1', 'MATCH', '2026-11-02', 0, 1)"
+        )
+
+
+def history_counts(connect):
+    with connect() as conn:
+        return tuple(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("offline_history", "verification_inbox"))
+
+
+def test_오프라인_이력과_검증_수신함도_지운다(switcher, connect, store):
+    populate(connect, store)
+    put_history(connect)
+    assert history_counts(connect) == (2, 2)
+    switcher.wipe_all()
+    assert history_counts(connect) == (0, 0)
+
+
+def test_이력_삭제가_실패하면_행_설정_이력이_모두_그대로다(switcher, connect, store):
+    populate(connect, store)
+    put_history(connect)
+    with connect() as conn:
+        conn.execute("CREATE TRIGGER block BEFORE DELETE ON offline_history BEGIN SELECT RAISE(ABORT, 'x'); END")
+    before = (rows(connect), settings(connect), history_counts(connect))
+    with pytest.raises(sqlite3.DatabaseError):
+        switcher.wipe_all()
+    assert (rows(connect), settings(connect), history_counts(connect)) == before
+
+
+def test_행이_없어도_이력은_지운다(switcher, connect, store):
+    put_history(connect)
+    switcher.wipe_all()
+    assert history_counts(connect) == (0, 0)
+
+
+def test_drop이_실패하면_이력도_그대로다(connect, store):
+    populate(connect, store)
+    put_history(connect)
+    store.fail_names = {OLD}
+    s = LocalIndexSwitcher(connect, vector_store=store)
+    store.lock = s.index_lock
+    with pytest.raises(RuntimeError):
+        s.wipe_all()
+    assert history_counts(connect) == (2, 2)
+    store.fail_names = set()
+    store.silent = {OLD}   # 조용한 drop 실패
+    with pytest.raises(RuntimeError, match="남아"):
+        s.wipe_all()
+    assert history_counts(connect) == (2, 2)
+
+
+def test_설정_삭제가_실패하면_이력도_그대로다(switcher, connect, store):
+    populate(connect, store)
+    put_history(connect)
+
+    def boom(conn, keys):
+        raise sqlite3.OperationalError("disk")
+
+    switcher._settings.delete_many = boom
+    with pytest.raises(sqlite3.OperationalError):
+        switcher.wipe_all()
+    assert history_counts(connect) == (2, 2)
