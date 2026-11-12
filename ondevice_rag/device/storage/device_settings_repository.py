@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 
 from ondevice_rag.ragcore.domain.enums import DeviceStatus
@@ -106,6 +106,14 @@ class DeviceSettingsRepository:
         """여러 key를 쓴다. 호출 쪽 트랜잭션 안에서 한꺼번에 반영된다."""
         for key, value in values.items():
             self.set(conn, key, value)
+
+    def delete_many(self, conn: sqlite3.Connection, keys: Iterable[str]) -> int:
+        """key들을 없앤다(D-29 wipe_all). 없는 key는 무시하고, 지운 key 수를 돌려준다.
+        없어진 key는 읽으면 None이다(DeviceSettingsView.db_version은 None → 연결 모니터가 0을 보낸다)."""
+        deleted = 0
+        for key in keys:
+            deleted += conn.execute("DELETE FROM device_settings WHERE key = ?", (key,)).rowcount
+        return deleted
 
     def set_if_absent(self, conn: sqlite3.Connection, values: Mapping[str, SettingValue]) -> None:
         """없는 key만 쓰고, 이미 있는 key는 그대로 둔다.

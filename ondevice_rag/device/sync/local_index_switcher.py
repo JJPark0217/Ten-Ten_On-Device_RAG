@@ -3,8 +3,8 @@
 지금 구현된 것: 검색 범위 제공 current_scope(D-30), 인덱스 읽기·쓰기 잠금 index_lock(D-31, sync/index_lock.py),
 무결성 검사 check_integrity(D-28),
 문서 스테이징 stage_document(D-24), 미완료 정리 discard_staged_changes(D-27), 커밋 전환 commit_switch(D-25),
-제거 문서·이전 컬렉션 정리 purge_removed(D-26).
-전체 삭제(D-29), 전체 재동기화 컬렉션(D-32)은 이후 항목이며 같은 클래스에 이어 붙인다.
+제거 문서·이전 컬렉션 정리 purge_removed(D-26), 전체 삭제 wipe_all(D-29).
+전체 재동기화 컬렉션(D-32)은 이후 항목이며 같은 클래스에 이어 붙인다.
 """
 from __future__ import annotations
 
@@ -716,6 +716,67 @@ class LocalIndexSwitcher:
             name for name in existing
             if name.startswith(COLLECTION_PREFIX) and name != active and name not in kept
         )
+
+    # D-29 wipe_all이 지우는 설정 키. 지우면 읽을 때 None이라 재승인 뒤 DB 버전 0으로 전체 재동기화가 된다.
+    # device_token·device_status·offline_locked·rules_version 등은 남긴다(완료 보고와 재승인에 필요하거나 문서가 아니다).
+    _WIPE_SETTING_KEYS = ("active_collection", "db_version", "applied_level", "synced_at", "sync_fail_count")
+
+    def wipe_all(self) -> None:
+        """단말기의 문서·chunk·컬렉션을 모두 지운다(사용 중지 단말기의 전체 삭제, 6.5절 2단계, D-29, NFR-12).
+
+        지우는 것: local_documents 행 전부(상태 무관), 이름이 COLLECTION_PREFIX로 시작하는 Vector DB 컬렉션 전부(활성·
+        비활성·수신 중 모두), device_settings의 active_collection·db_version·applied_level·synced_at·sync_fail_count.
+        설정을 지우므로 재승인되면 DB 버전 0으로 전체 재동기화가 돈다(안 지우면 서버와 버전이 같아 보여 빈 DB가 최신이 된다).
+        남기는 것: device_token·device_status·offline_locked·rules_version 등(wiped 보고와 재승인에 필요하거나 문서가
+        아니다), 오프라인 이력·검증 수신함(문서 chunk가 아니다. 지울지는 별도 결정).
+
+        접두어 없는 컬렉션(어댑터 기본 컬렉션 등)은 지우지 않고 이름만 WARNING으로 남긴다. 앱은 chunk를 늘 행의 컬렉션
+        (chunks_...)에 넣고, 개발 환경처럼 서버와 Chroma 경로를 나눠 쓰면 기본 컬렉션(manual_chunks)이 서버 인덱스일 수
+        있어 되돌릴 수 없기 때문이다(D-26·D-27과 같은 규칙).
+
+        순서(Vector DB 먼저, 행·설정은 나중에. 할 일 목록은 list_collections()라 어디서 죽어도 다시 부르면 수렴):
+            (1) index_lock.writing()을 잡는다(지울 것이 없어도. 진행 중인 질문이 끝난 뒤 지우고, 이후 질문은 빈 범위를 본다).
+            (2) list_collections()의 접두어 컬렉션을 모두 drop한다. 하나가 실패해도 나머지를 시도하고 첫 예외를 올린다.
+            (3) 목록을 다시 읽어 접두어 컬렉션이 남았으면 RuntimeError(조용한 drop 실패나 사이에 생긴 컬렉션. 호출 쪽이
+                이 메서드가 정상 반환한 뒤에만 wiped=true를 보고해야 한다).
+            (4) 한 연결·한 트랜잭션에서 delete_all과 설정 키 삭제를 커밋한다(Vector DB 작업 중에는 SQLite를 쥐지 않는다).
+        예외가 나면 행·설정은 그대로라 다시 부르면 이어서 지운다(서버의 wipe_required는 wiped 보고 때까지 유지된다).
+        돌려주는 값은 없고, INFO 로그를 한 줄 남긴다. 끝나면 catalog_damaged는 None(아직 검사 안 함)으로 돌아간다.
+
+        잠금·전제: wipe_all이 쓰기 잠금을 직접 잡는다(호출 쪽은 잡지 않는다. 비재진입이라 쥔 채 부르면 아무것도 지우기
+        전에 IndexLockError, IndexLock.ensure_not_held). 같은 인스턴스의 stage_document·discard_staged_changes·
+        commit_switch·purge_removed와 겹쳐 부르지 않고 동기화 스레드에서 차례로 부른다.
+        vector_store 없이 만든 인스턴스면 DB를 건드리기 전에 RuntimeError.
+        """
+        if self._vector_store is None:
+            raise RuntimeError("vector_store 없이 만든 LocalIndexSwitcher에서는 전체 삭제를 할 수 없습니다")
+        store = self._vector_store
+        self.index_lock.ensure_not_held()
+        with self.index_lock.writing():
+            existing = list(store.list_collections())
+            foreign = sorted(n for n in existing if not n.startswith(COLLECTION_PREFIX))
+            targets = sorted(n for n in existing if n.startswith(COLLECTION_PREFIX))
+            first_error: BaseException | None = None
+            for name in targets:
+                try:
+                    store.drop_collection(name)
+                except Exception as e:   # noqa: BLE001 - 나머지도 지워 본 뒤 첫 예외를 올린다
+                    logger.error("전체 삭제: 컬렉션 %r 삭제에 실패했습니다: %s", name, e)
+                    if first_error is None:
+                        first_error = e
+            if first_error is not None:
+                raise first_error
+            left = sorted(n for n in store.list_collections() if n.startswith(COLLECTION_PREFIX))
+            if left:
+                raise RuntimeError(f"전체 삭제 뒤에도 컬렉션이 남아 있습니다: {left}")
+            with self._connect() as conn:
+                rows = self._catalog.delete_all(conn)
+                self._settings.delete_many(conn, self._WIPE_SETTING_KEYS)
+            # with를 나오면서 커밋됐다
+        self._catalog_damaged = None
+        if foreign:
+            logger.warning("전체 삭제: 접두어(%s)가 없는 컬렉션 %s은(는) 앱이 만든 것이 아니라 지우지 않았습니다.", COLLECTION_PREFIX, foreign)
+        logger.info("전체 삭제: 행 %d개와 컬렉션 %s을(를) 지웠습니다.", rows, targets)
 
     def check_integrity(self) -> bool:
         """활성 컬렉션의 ACTIVE 문서마다 local_documents.chunk_count와 Vector DB의 chunk 수를 대조한다(2.3절 3단계).
