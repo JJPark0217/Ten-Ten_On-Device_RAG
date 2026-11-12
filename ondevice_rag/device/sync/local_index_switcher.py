@@ -2,8 +2,8 @@
 
 지금 구현된 것: 검색 범위 제공 current_scope(D-30), 인덱스 읽기·쓰기 잠금 index_lock(D-31, sync/index_lock.py),
 무결성 검사 check_integrity(D-28),
-문서 스테이징 stage_document(D-24), 미완료 정리 discard_staged_changes(D-27), 커밋 전환 commit_switch(D-25).
-제거 문서·이전 컬렉션 정리(D-26),
+문서 스테이징 stage_document(D-24), 미완료 정리 discard_staged_changes(D-27), 커밋 전환 commit_switch(D-25),
+제거 문서·이전 컬렉션 정리 purge_removed(D-26).
 전체 삭제(D-29), 전체 재동기화 컬렉션(D-32)은 이후 항목이며 같은 클래스에 이어 붙인다.
 """
 from __future__ import annotations
@@ -99,7 +99,7 @@ def _decode_vector(text: str, chunk_id: str) -> np.ndarray:
 
 class LocalIndexSwitcher:
     """단말기 로컬 인덱스. 지금은 검색 범위 제공(SearchScopeProvider, 4.2절), index_lock, 무결성 검사, 문서 스테이징, 미완료 정리,
-    커밋 전환이 있다.
+    커밋 전환, 제거 문서 정리가 있다.
 
     connect     DB 연결을 여는 함수. `with connect() as conn:`으로 쓰며, 정상 종료면 commit, 예외면 rollback하고
                 닫는 컨텍스트 매니저를 돌려줘야 한다(DeviceIdentityStore, DeviceSettingsView와 같다).
@@ -341,7 +341,9 @@ class LocalIndexSwitcher:
         특히 스테이징과 commit_switch 사이에는 부르지 않는다(전환할 STAGED 행이 사라진다). 스테이징 중에 부르면 행이
         쓰이기 전의 새 컬렉션이 지워질 수 있다.
 
-        호출 쪽: 동기화 전에 실패하면 D-22는 그 동기화를 중단하고(지저분한 상태에서 스테이징하지 않는다) 실패 횟수에 센다.
+        호출 쪽: 동기화 전에 실패하면 D-22는 그 동기화를 중단한다(지저분한 상태에서 스테이징하지 않는다. 계획 요청부터
+        전환까지(4~9단계)만 건너뛰고 이력 업로드·결과 수신은 그대로 한다). 실패 횟수(sync_fail_count)에는 세지 않는다
+        (계획을 받기 전의 실패다. +1은 계획을 받은 뒤의 스테이징·전환 실패만 센다).
         시작 때(D-40)는 purge_removed·check_integrity와 각각 따로 예외를 처리해, 이것이 실패해도 나머지가 돌게 한다.
         vector_store 없이 만든 인스턴스면 DB를 건드리기 전에 RuntimeError.
         """
@@ -583,12 +585,132 @@ class LocalIndexSwitcher:
         )
         return result
 
+    def purge_removed(self) -> None:
+        """전환 뒤 검색에서 빠진 흔적을 지운다(6.5절 8단계, 2.3절 3단계, D-26): REMOVING 행과 그 chunk, 그리고 이제
+        쓸모없는 비활성 컬렉션.
+
+        부르는 곳: 시작 때(2.3절 3단계: discard_staged_changes → purge → check_integrity), 동기화를 시작하기 전
+        (discard → purge → 계획 요청), 전환(commit_switch) 직후(8단계). 지울 것이 없으면 아무 일도 하지 않으므로 몇 번을
+        불러도 결과가 같다. 돌려주는 값은 없고(체크리스트 시그니처), 지운 것이 있을 때만 INFO 로그를 한 줄 남긴다.
+
+        지우는 것:
+            - REMOVING 행 전부(컬렉션 무관): 일반 동기화가 활성 컬렉션에서 내린 remove 문서, 전체 재동기화가 내린 이전
+              컬렉션의 문서, 비활성 컬렉션에 남아 있다가 전체 재동기화가 내린 잔여 행. 그 chunk는 행의 컬렉션에서 문서별로
+              지운다(None을 넘기면 어댑터 기본 컬렉션을 지우게 되므로 늘 행의 컬렉션을 넘긴다). 컬렉션째 지울 컬렉션과
+              Vector DB에 없는 컬렉션의 행은 문서별로 지우지 않고 행만 지운다(전체 재동기화 뒤 이전 컬렉션의 chunk를
+              문서 수만큼 지우지 않고 drop 한 번으로 끝낸다).
+            - 컬렉션째 지울 것: 이름이 COLLECTION_PREFIX로 시작하고, 활성 컬렉션이 아니며, REMOVING이 아닌 행(ACTIVE·
+              STAGED·수신 중)이 하나도 없는 Vector DB 컬렉션(_collections_to_drop). 전체 재동기화 뒤의 이전 컬렉션, 그리고
+              drop이 실패했거나 비정상 종료로 남은 행 없는 접두어 컬렉션이 여기에 든다.
+        지우지 않는 것:
+            - ACTIVE·STAGED(수신 중 포함) 행과 그 chunk. 같은 doc_id가 다른 컬렉션에 REMOVING으로 있어도 이 행의 chunk는
+              그대로다(chunk 삭제는 늘 REMOVING 행의 컬렉션에만 한다).
+            - 활성 컬렉션(행이 없어도), 접두어가 없는 컬렉션(어댑터 기본 컬렉션 등, 앱이 만든 것이 아니다).
+            - REMOVING이 아닌 행이 남은 비활성 컬렉션. STAGED가 남았으면 discard_staged_changes(D-27)의 몫이고, ACTIVE
+              잔여 행은 전체 재동기화의 전환이 REMOVING으로 내린 뒤에야 대상이 된다.
+
+        순서와 중단(원칙: Vector DB를 먼저, 행은 나중에 지운다. 행이 할 일 목록이다):
+            (0) 잠금 없이: 한 연결·한 읽기 트랜잭션에서 활성 컬렉션과 전체 행을 읽고 닫은 뒤 Vector DB 컬렉션 목록을 읽어
+                지울 행(REMOVING)과 지울 컬렉션을 정한다. 둘 다 없으면 잠금을 잡지 않고 돌아온다.
+            (1) index_lock.writing() 안에서 같은 방법으로 다시 읽고 다시 정한다(쓰기 잠금을 기다린 사이를 믿지 않는다).
+            (2) 컬렉션째 지우지 않고 Vector DB에 있는 컬렉션의 REMOVING 행마다 그 컬렉션에서 chunk를 지운다.
+            (3) 한 연결에서 컬렉션별로 REMOVING 행을 지우고 커밋한다. 지운 수가 기대보다 적으면 WARNING만 남긴다(이미 없는
+                행은 수렴한 상태다).
+            (4) 지울 컬렉션을 drop한다.
+        어느 단계에서 죽거나 예외가 나도 다시 부르면 이어서 지워진다: (2) 중이면 REMOVING 행이 남아 있고, (3) 뒤 (4) 전이면
+        행 없는 비활성 접두어 컬렉션이 남아 다음 purge(또는 discard)가 지운다. drop을 행 삭제 뒤에 두므로 drop 실패가
+        되풀이돼도 REMOVING 행은 사라져 동기화를 막지 않는다(남는 것은 디스크뿐). discard와 달리 지우기 전에 상태를 바꿔
+        커밋하지 않는다: REMOVING은 다른 상태로 돌아가지 않고 검색·무결성 검사(D-28)·commit_switch 어디에도 쓰이지 않아,
+        chunk가 반쯤 지워진 REMOVING 행이 완료로 보일 길이 없다. Vector DB를 다루는 동안에는 SQLite 연결·트랜잭션을 쥐지
+        않는다(롤백 저널 모드에서 다른 연결의 commit이 막히지 않게). 예외는 삼키지 않고 그대로 올린다.
+
+        잠금: 지울 것(REMOVING 행이나 지울 컬렉션)이 있을 때만 index_lock.writing()을 잡는다. 진행 중인 질문(읽기 잠금)이
+        모두 끝난 뒤 지우므로, 질문이 읽던 이전 컬렉션이 도중에 사라지지 않는다. 쓰기 우선이라 기다리는 동안 새 질문도
+        기다린다. timeout은 두지 않는다(D-31). 쓰기 잠금을 쥐는 시간은 REMOVING 문서 수 × 문서별 chunk 삭제 + drop 수에
+        비례한다(등급 하향으로 remove가 수천 건이면 그동안 질문이 막힌다. 실제 Chroma 측정 뒤 판단). drop만 할 때는 엄밀히는
+        잠금이 필요 없지만(행 없는 비활성 컬렉션을 읽는 질문은 없다. 범위가 빈 질문은 검색하지 않는다(EmptyLocalIndex,
+        6.3절)) "지울 것이 있으면 쓰기 잠금" 한 규칙으로 둔다. 잠금 순서는 index_lock → SQLite이며, 쓰기 잠금 안에서도
+        SQLite는 짧게만 연다. 같은 스레드가 index_lock(읽기·쓰기)을 쥔 채 부르면 지울 것이 없어도 아무것도 하지 않고
+        IndexLockError(IndexLock.ensure_not_held. 쓰기 우선 잠금의 재진입은 교착이다).
+
+        전제(D-27·D-25와 같다): 같은 인스턴스의 stage_document·discard_staged_changes·commit_switch·wipe_all(D-29)과 겹쳐
+        부르지 않고 동기화 스레드 안에서 차례로 부른다. 수신 중 행을 먼저 쓰는 스테이징 뒤로는 겹쳐도 STAGED 행이 있는
+        컬렉션은 kept에 들고 이 메서드는 REMOVING만 지우므로 STAGED는 안전하지만, 그에 기대지 않고 전제로 둔다.
+
+        호출 쪽(D-22·D-40):
+            - 동기화 전 purge가 실패하면 로그만 남기고 계속 진행한다(중단하지 않는다). discard 실패만 중단한다. 남은
+              REMOVING 행이 문제 되는 것은 같은 doc_id가 같은 컬렉션에 add로 올 때뿐이고, stage_document의 충돌 검사가
+              ValueError로 막는다. 그 실패는 계획을 받은 뒤라 sync_fail_count +1 → 3회면 catalog_damaged → 전체
+              재동기화(새 컬렉션)로 빠져나간다. 중단하면 계획 요청 전이라 +1도 catalog_damaged도 없어 영원히 멈춘다.
+            - 전환(7단계) 뒤 purge 실패는 동기화 성공으로 보고한다(전환은 커밋됐고 검색은 이미 새 상태다). 실패 횟수에
+              세지 않으며 다음 시작·동기화 전 purge가 다시 지운다.
+            - index_lock 밖에서 부른다. 전체 재동기화 뒤 check_integrity와는 순서 무관하다.
+            - 시작 때(D-40)는 discard·check_integrity와 각각 따로 예외를 처리해 하나가 실패해도 나머지가 돌게 한다.
+        vector_store 없이 만든 인스턴스면 DB를 건드리기 전에 RuntimeError.
+        """
+        if self._vector_store is None:
+            raise RuntimeError("vector_store 없이 만든 LocalIndexSwitcher에서는 제거 문서 정리를 할 수 없습니다")
+        store = self._vector_store
+        self.index_lock.ensure_not_held()
+        removing, to_drop, _ = self._purge_targets(store)
+        if not removing and not to_drop:
+            return   # 지울 것이 없으면 쓰기 잠금을 잡지 않는다(진행 중인 질문을 기다리지 않는다)
+
+        with self.index_lock.writing():
+            # 쓰기 잠금을 얻을 때까지 기다린 사이를 믿지 않고 다시 읽는다
+            removing, to_drop, existing = self._purge_targets(store)
+            chunks = 0
+            for d in removing:
+                if d.collection in to_drop or d.collection not in existing:
+                    continue   # 컬렉션째 지우거나 Vector DB에 없다(chunk가 없는 문서만 있던 컬렉션)
+                chunks += store.delete_chunks_of_document(d.doc_id, d.collection)
+            short: list[tuple[str, int, int]] = []
+            if removing:
+                by_collection: dict[str, list[int]] = {}
+                for d in removing:
+                    by_collection.setdefault(d.collection, []).append(d.doc_id)
+                with self._connect() as conn:
+                    for name, ids in by_collection.items():
+                        deleted = self._catalog.delete_removing(conn, ids, name)
+                        if deleted != len(ids):
+                            short.append((name, len(ids), deleted))
+                # with를 나오면서 커밋됐다
+            for name, expected, deleted in short:
+                logger.warning(
+                    "정리: 컬렉션 %r의 REMOVING 행 %d개를 지우려 했는데 %d개만 지웠습니다(이미 없는 행은 정리된 것으로 봅니다).",
+                    name, expected, deleted,
+                )
+            for name in to_drop:
+                store.drop_collection(name)
+
+        if removing or to_drop:
+            logger.info(
+                "제거 문서 정리: REMOVING 행 %d개(chunk %d개)와 컬렉션 %s을(를) 지웠습니다.", len(removing), chunks, to_drop,
+            )
+
+    def _purge_targets(self, store: VectorStore) -> tuple[list[LocalDocument], list[str], set[str]]:
+        """purge_removed가 지울 것: (REMOVING 행, 컬렉션째 지울 이름, Vector DB의 컬렉션 이름).
+
+        활성 컬렉션과 전체 행은 한 연결·한 읽기 트랜잭션에서 읽고, 연결을 닫은 뒤 Vector DB 목록을 읽는다."""
+        # Vector DB 컬렉션 목록을 행보다 먼저 읽는다: 스테이징은 행을 커밋한 뒤 chunk를 넣어 컬렉션을 만들므로,
+        # 목록에 보이는 컬렉션의 행은 그 뒤에 읽는 스냅샷에 이미 들어 있다(겹쳐 불러도 새 컬렉션이 kept에서 빠지지 않는다).
+        existing = set(store.list_collections())
+        with self._connect() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")   # 활성 컬렉션과 행 목록을 같은 시점에 읽는다
+            active = self._settings.get_many(conn, ["active_collection"]).get("active_collection") or ""
+            rows = self._catalog.list_docs(conn)
+        # 여기서부터 DB 연결은 닫혀 있다
+        removing = [d for d in rows if d.status == LocalDocStatus.REMOVING]
+        kept = {d.collection for d in rows if d.status != LocalDocStatus.REMOVING}
+        return removing, self._collections_to_drop(existing, active, kept), existing
+
     @staticmethod
     def _collections_to_drop(existing: Iterable[str], active: str, kept: set[str]) -> list[str]:
         """컬렉션째 지울 이름(정렬). 접두어(COLLECTION_PREFIX)로 시작하고, 활성 컬렉션이 아니며, kept에 없는 것.
 
         kept는 지우면 안 되는 행이 있는 컬렉션 이름이다. discard_staged_changes(D-27)는 STAGED 외의 행이 있는 컬렉션을,
-        purge_removed(D-26)는 남은 행이 있는 컬렉션 전체를 넘긴다. 컬렉션 삭제는 되돌릴 수 없으므로 앱이 만든
+        purge_removed(D-26)는 REMOVING이 아닌 행(ACTIVE·STAGED·수신 중)이 있는 컬렉션을 넘긴다. 컬렉션 삭제는 되돌릴 수 없으므로 앱이 만든
         이름만 대상으로 한다."""
         return sorted(
             name for name in existing
