@@ -22,6 +22,14 @@ from ondevice_rag.server.documents.original_file_store import OriginalFileStore
 from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
 
 
+def _session_idle_seconds(config: dict) -> int:
+    """config.yaml의 admin.session_idle_min(분, T-17)을 초로 바꾼다. 없으면 10분, 양의 정수가 아니면 ValueError."""
+    minutes = (config.get("admin") or {}).get("session_idle_min", 10)
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0:
+        raise ValueError(f"admin.session_idle_min은 양의 정수(분)여야 합니다: {minutes!r}")
+    return minutes * 60
+
+
 def create_app(
     *,
     config_dir: str | Path | None = None,
@@ -47,7 +55,7 @@ def create_app(
 
     settings_connection = db_connect()
     admin_auth = AdminAuthService(ServerSettingsRepository(settings_connection))
-    admin_sessions = AdminSessionStore(idle_timeout_seconds=600)
+    admin_sessions = AdminSessionStore(idle_timeout_seconds=_session_idle_seconds(config))
     original_store = OriginalFileStore(resolved_data_root)
     batch_store = UploadBatchStore()
     worker = IngestionWorker(
@@ -71,8 +79,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        worker.start()
+        # R-03 시작 순서: 문서 복구(③) 다음에 워커 시작(④). 복구가 다시 큐에 넣은 작업을 워커가 시작하기 전에 확정해 둔다.
         app.state.recovery_report = recovery.recover_unfinished_documents()
+        worker.start()
         try:
             yield
         finally:

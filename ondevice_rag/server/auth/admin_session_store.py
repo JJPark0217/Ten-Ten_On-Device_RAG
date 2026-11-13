@@ -1,4 +1,4 @@
-"""In-memory administrator sessions with a 10-minute idle timeout."""
+"""In-memory administrator sessions that expire after an idle timeout (default 10 minutes)."""
 from __future__ import annotations
 
 import secrets
@@ -7,7 +7,10 @@ import time
 
 
 class AdminSessionStore:
-    """Issue opaque session tokens and expire them after 10 minutes of inactivity."""
+    """Issue opaque session tokens and expire them after the idle timeout.
+
+    main.create_app passes config.yaml admin.session_idle_min (T-17) converted to seconds.
+    """
 
     def __init__(self, idle_timeout_seconds: int = 600) -> None:
         if idle_timeout_seconds <= 0:

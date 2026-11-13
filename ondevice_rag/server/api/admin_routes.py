@@ -81,7 +81,8 @@ def login(payload: LoginRequest, request: Request) -> Response:
     if not service.is_initialized():
         return _error(409, ErrorCode.INVALID_INPUT, "먼저 관리자 암호를 설정해야 합니다.")
     if not service.verify_password(payload.password):
-        return _error(401, ErrorCode.SESSION_EXPIRED, "암호가 올바르지 않습니다.")
+        # 로그인 암호 불일치는 세션 만료가 아니므로 LOGIN_FAILED를 쓴다(401). 화면은 이 코드로 "암호 오류"와 "세션 만료"를 구분한다.
+        return _error(401, ErrorCode.LOGIN_FAILED, "암호가 올바르지 않습니다.")
     token = request.app.state.admin_sessions.open_session()
     response = Response(status_code=204)
     _refresh_cookie(request, response, token)
