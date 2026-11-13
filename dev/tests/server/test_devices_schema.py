@@ -20,6 +20,7 @@ EXPECTED_COLUMNS = {
     "device_token_hash": ("TEXT", False, None),
     "credential_pickup_pending": ("INTEGER", True, "0"),
     "wipe_required": ("INTEGER", True, "0"),
+    "wipe_seq": ("INTEGER", True, "0"),   # 전체 삭제 지시 번호(PR #25)
     "synced_db_version": ("INTEGER", False, None),
     "synced_at": ("TEXT", False, None),
     "last_seen_at": ("TEXT", False, None),
@@ -66,6 +67,7 @@ def test_pending_row_needs_only_required_columns(conn):
     assert row["device_token_hash"] is None
     assert row["credential_pickup_pending"] == 0
     assert row["wipe_required"] == 0
+    assert row["wipe_seq"] == 0
 
 
 @pytest.mark.parametrize("status", [s.value for s in DeviceStatus])
@@ -106,14 +108,35 @@ def test_unknown_access_level_is_rejected(conn, level):
 @pytest.mark.parametrize("column", ["credential_pickup_pending", "wipe_required"])
 @pytest.mark.parametrize("value", [2, -1])
 def test_flag_columns_accept_only_zero_or_one(conn, column, value):
+    # wipe_required는 번호 CHECK가 아니라 0/1 CHECK 때문에 거부되는지 보려고 번호를 1로 준다
+    extra = {"wipe_seq": 1} if column == "wipe_required" else {}
     with pytest.raises(sqlite3.IntegrityError):
-        insert_device(conn, **{column: value})
+        insert_device(conn, **{column: value}, **extra)
 
 
 @pytest.mark.parametrize("column", ["credential_pickup_pending", "wipe_required"])
 def test_flag_columns_accept_one(conn, column):
-    insert_device(conn, **{column: 1})
+    extra = {"wipe_seq": 1} if column == "wipe_required" else {}   # 삭제 지시 중이면 번호는 1 이상
+    insert_device(conn, **{column: 1}, **extra)
     assert conn.execute(f"SELECT {column} FROM devices").fetchone()[0] == 1
+
+
+def test_wipe_seq_cannot_be_negative(conn):
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_device(conn, wipe_seq=-1)
+
+
+def test_wipe_required_needs_wipe_seq_of_one_or_more(conn):
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_device(conn, wipe_required=1, wipe_seq=0)
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_device(conn, wipe_required=1)   # 기본값 0이므로 거부
+
+
+def test_wipe_seq_may_stay_positive_after_wipe_is_done(conn):
+    """삭제 완료(wipe_required=0) 뒤에도 번호는 그대로 남는다."""
+    insert_device(conn, wipe_required=0, wipe_seq=3)
+    assert conn.execute("SELECT wipe_seq FROM devices").fetchone()[0] == 3
 
 
 def test_referenced_access_level_cannot_be_deleted(conn):
