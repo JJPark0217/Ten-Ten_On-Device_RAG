@@ -1,0 +1,154 @@
+/*
+ * 단말기 화면(SCR-D01~D04) 공통 CSS. 7인치 터치스크린을 세로(600×1024)로 쓴다(6.7절, 그림 2 시안).
+ * 버튼과 입력창은 장갑을 낀 손으로도 누를 수 있게 48px 이상이다(I-40): 위쪽 아이콘 버튼 52px, 말풍선 안 버튼 52px,
+ * 출처 버튼 48px, 입력창·보내기 56px.
+ * 화면 높이는 부모(.vk-page 또는 body)에 맞춘다. 가상 키보드(PR #15)가 올라오면 .vk-page가 줄어들고 화면도 함께 줄어
+ * 입력창이 키보드 바로 위에 남는다. 팝업(원문 창·확인 창)은 position: absolute로 화면(.app) 안에 둔다.
+ */
+:root {
+  --bg: #ffffff; --panel: #f5f5f3; --line: #e2e1dc; --text: #1f1e1c; --sub: #5f5e5a; --muted: #8a8984;
+  --accent: #185fa5; --accent-bg: #e6f1fb; --accent-text: #0c447c; --ok: #3b6d11; --ok-bg: #eaf3de;
+  --warn: #854f0b; --warn-bg: #faeeda; --warn-line: #ef9f27; --bad: #a32d2d; --bad-bg: #fcebeb; --bad-line: #e7a3a3;
+  --btn-line: #c9c8c2; --off: #d3d1c7; --off-text: #888780; --dis: #b4b2a9;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Noto Sans CJK KR", "Noto Sans KR", "Malgun Gothic", "맑은 고딕", sans-serif;
+  word-break: keep-all;               /* 한글은 낱말(띄어쓰기) 단위로 줄을 바꾼다. 긴 낱말은 말풍선의 overflow-wrap이 자른다 */
+  -webkit-tap-highlight-color: transparent;
+}
+
+button, input { font-family: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+
+.app { position: relative; height: 100%; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+svg.i { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+svg.s { width: 18px; height: 18px; }
+.grow { flex: 1; }
+.row { display: flex; align-items: center; gap: 8px; }
+
+/* ---------- 위쪽 상태 표시 */
+.head { flex: none; border-bottom: 1px solid var(--line); padding: 6px 10px 6px 14px; }
+.chip { display: inline-flex; align-items: center; gap: 5px; font-size: 16px; padding: 5px 10px; border-radius: 8px; background: var(--panel); color: var(--sub); white-space: nowrap; }
+.chip.net { background: var(--accent-bg); color: var(--accent); }
+.chip.off { background: var(--warn-bg); color: var(--warn); }
+.chip.good { background: var(--ok-bg); color: var(--ok); }
+.chip.mid { background: var(--warn-bg); color: var(--warn); }
+.chip.bad { background: var(--bad-bg); color: var(--bad); }
+.meta { font-size: 15px; color: var(--sub); margin-top: 4px; min-height: 22px; }
+.meta.stale { color: var(--warn); }
+
+.ib { position: relative; width: 52px; height: 52px; padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.ib:disabled { color: var(--dis); background: var(--panel); }
+.ib.active { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
+.ib.busy { background: var(--accent-bg); color: var(--accent); border-color: #85b7eb; }   /* 동기화 중(누를 수 없음) */
+.ib.busy svg.i { animation: spin 1.2s linear infinite; }
+.badge { position: absolute; top: -6px; right: -6px; min-width: 24px; height: 24px; border-radius: 12px; background: var(--bad); color: #fff; font-size: 14px; display: flex; align-items: center; justify-content: center; padding: 0 6px; }
+
+.prog { flex: none; height: 5px; background: var(--panel); overflow: hidden; }
+.prog > div { height: 5px; width: 0; background: var(--accent); transition: width .3s; }
+.prog.indeterminate > div { width: 30%; animation: slide 1.4s ease-in-out infinite; }
+.banner { flex: none; font-size: 16px; padding: 8px 14px; display: flex; gap: 8px; align-items: center; }
+.banner.warn { background: var(--warn-bg); color: var(--warn); }
+
+/* ---------- 대화 영역 */
+.chat { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; }
+.chat-log { display: flex; flex-direction: column; gap: 12px; margin-top: auto; }
+.toast { align-self: center; max-width: 92%; text-align: center; font-size: 15px; background: var(--ok-bg); color: var(--ok); border-radius: 16px; padding: 5px 14px; }
+.toast.info { background: var(--accent-bg); color: var(--accent); }
+.toast.warn { background: var(--warn-bg); color: var(--warn); }
+
+.u { align-self: flex-end; max-width: 80%; background: var(--accent-bg); color: var(--accent-text); border-radius: 16px 16px 4px 16px; padding: 11px 15px; font-size: 19px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.a { align-self: flex-start; max-width: 92%; background: var(--panel); border-radius: 16px 16px 16px 4px; padding: 12px 15px; font-size: 19px; line-height: 1.6; overflow-wrap: anywhere; }
+.a.warnline { border: 1.5px solid var(--warn-line); }
+.a.muted { color: var(--sub); font-size: 17px; }
+.a.bad { color: var(--bad); }
+.tag { display: inline-block; font-size: 14px; padding: 2px 8px; border-radius: 6px; margin-right: 6px; vertical-align: 2px; }
+.tag.srv { background: var(--accent-bg); color: var(--accent); }
+.tag.off { background: var(--warn-bg); color: var(--warn); }
+.small { font-size: 15px; color: var(--muted); }
+.ref { color: var(--accent); }
+.answer-text { white-space: pre-wrap; }
+.offline-note { margin-top: 8px; }
+.inline-warn { font-size: 15px; color: var(--warn); margin-top: 6px; display: flex; gap: 6px; align-items: center; }
+
+.srcs { display: flex; flex-wrap: wrap; }
+.src { display: inline-flex; align-items: center; min-height: 48px; min-width: 48px; padding: 0 14px; margin: 8px 8px 0 0; border: 1px solid var(--btn-line); border-radius: 10px; font-size: 16px; color: var(--sub); background: var(--bg); text-align: left; }
+.src.sel { border-color: var(--accent); color: var(--accent); }
+
+.btn { min-height: 52px; min-width: 52px; padding: 0 18px; border: 1px solid var(--btn-line); border-radius: 10px; background: var(--bg); font-size: 18px; color: var(--text); display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.btn.pri { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn.danger { background: var(--bad); color: #fff; border-color: var(--bad); }
+.btn:disabled { color: var(--off-text); background: var(--panel); }
+
+/* 답변 로딩(SCR-D02) */
+.a.loading { min-width: 78%; }
+.notice-line { font-size: 16px; color: var(--warn); display: flex; gap: 6px; align-items: center; }
+.stage { font-size: 21px; font-weight: 700; margin: 6px 0; display: flex; gap: 8px; align-items: center; }
+svg.spin { animation: spin 1s linear infinite; }
+.steps { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 16px; color: var(--muted); margin-top: 6px; }
+.steps .done { color: var(--ok); }
+.steps .done::before { content: "✓ "; }
+.steps .now { color: var(--text); font-weight: 700; }
+.a .acts { margin-top: 12px; }
+
+/* 보류 안내(SCR-D04) */
+.abstain-title { display: flex; gap: 6px; align-items: flex-start; }
+.abstain-title .warn-icon { display: inline-flex; margin-top: 6px; }
+.a.warnline .abstain-title { font-weight: 700; color: var(--warn); }
+.next-action { margin-top: 4px; }
+.cands { display: flex; flex-wrap: wrap; gap: 10px 8px; margin-top: 10px; }
+.vals { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.val { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font-size: 15px; color: var(--sub); }
+.val b { display: block; font-size: 24px; color: var(--text); }
+
+/* 승인 대기·사용 중지 안내 */
+.notice { flex: none; align-self: stretch; margin: 0 8px; border: 1.5px solid var(--line); border-radius: 16px; padding: 22px 20px; text-align: center; background: var(--panel); }
+.notice svg.i { width: 40px; height: 40px; }
+.notice .big { font-size: 22px; font-weight: 700; margin: 10px 0 6px; }
+.notice .msg { font-size: 18px; color: var(--sub); line-height: 1.6; }
+.notice.warn { border-color: var(--warn-line); background: var(--warn-bg); }
+.notice.warn svg.i { color: var(--warn); }
+.notice.bad { border-color: var(--bad-line); background: var(--bad-bg); }
+.notice.bad svg.i, .notice.bad .big { color: var(--bad); }
+/* 대화가 비어 있으면(승인 대기로 처음 켰을 때) 안내를 가운데에 둔다 */
+.chat-log:empty:has(~ .notice:not([hidden])) { margin-top: 0; }
+.chat-log:empty ~ .notice { margin: auto 8px; }
+
+/* ---------- 질문 입력 */
+.inbar { flex: none; display: flex; gap: 10px; align-items: center; padding: 10px 12px; border-top: 1px solid var(--line); margin: 0; }
+.field { flex: 1; min-width: 0; height: 56px; border: 1px solid var(--btn-line); border-radius: 12px; padding: 0 16px; font-size: 19px; color: var(--text); background: var(--bg); outline: none; }
+.field::placeholder { color: var(--muted); }
+.field:focus { border-color: var(--accent); }
+.field:disabled { background: var(--panel); }
+.send { width: 56px; height: 56px; padding: 0; border: 0; border-radius: 12px; background: var(--accent); color: #fff; display: flex; align-items: center; justify-content: center; flex: none; }
+.send:disabled { background: var(--off); color: var(--off-text); }
+
+/* ---------- 원문 창·확인 창 */
+.overlay { position: absolute; left: 0; right: 0; bottom: 0; top: 0; z-index: 20;   /* top은 chat.js가 위쪽 상태 표시 높이로 맞춘다 */ background: rgba(0, 0, 0, .4); display: flex; align-items: flex-end; }
+.sheet { width: 100%; max-height: 100%; overflow-y: auto; background: var(--bg); border-radius: 18px 18px 0 0; padding: 14px 18px 22px; }
+.sheet-title { font-size: 20px; }
+.sheet-sub { margin: 2px 0 10px; }
+.sheet-text { font-size: 19px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sheet-text.missing { color: var(--muted); font-size: 17px; }
+.dim { position: absolute; inset: 0; z-index: 30; background: rgba(0, 0, 0, .4); display: flex; align-items: center; justify-content: center; padding: 24px; }
+.dialog { width: 100%; background: var(--bg); border-radius: 16px; padding: 22px 20px 18px; }
+.dialog .t { font-size: 21px; font-weight: 700; }
+.dialog .d { font-size: 18px; color: var(--sub); margin: 8px 0 18px; line-height: 1.6; }
+.dialog .acts { display: flex; gap: 10px; justify-content: flex-end; }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) {
+  .ib.busy svg.i, svg.spin, .prog.indeterminate > div { animation: none; }
+}

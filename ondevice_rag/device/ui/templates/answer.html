@@ -1,0 +1,12 @@
+{#
+  답변 말풍선 SCR-D03(I-38). main.html의 <template id="tpl-answer">으로 들어가고 chat.js가 복사해 채운다.
+  처리 위치('서버 답변'·'오프라인 답변'), DB 버전과 동기화 시각, 답변(근거 번호 [n] 강조), 출처 버튼(누르면 원문 창),
+  오프라인 안내 문구, 오래된 DB 경고.
+#}
+<div class="a answer" data-role="answer">
+  <div class="meta-line"><span class="tag" data-slot="place"></span><span class="small" data-slot="meta"></span></div>
+  <div class="answer-text" data-slot="text"></div>
+  <div class="srcs" data-slot="sources"></div>
+  <div class="small offline-note" data-slot="offline-note" hidden></div>
+  <div class="inline-warn" data-slot="stale" hidden><svg class="i s"><use href="#ic-alert"/></svg><span data-slot="stale-text"></span></div>
+</div>
