@@ -4,4 +4,6 @@ pydantic>=2
 httpx
 psutil
 numpy
+fastapi
 jinja2
+python-multipart

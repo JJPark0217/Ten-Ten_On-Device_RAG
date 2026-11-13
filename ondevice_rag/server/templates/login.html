@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/style.css"></head>
+<body class="auth-body"><main class="auth-card"><div class="brand auth-brand">TEN-TEN <span>관리 서버</span></div><h1>{{ title }}</h1>
+<p class="muted">{% if mode == "setup" %}최초 실행입니다. 관리자 암호를 설정해 주세요.{% else %}관리자 계정으로 로그인해 주세요.{% endif %}</p>
+<form id="auth-form"><label>암호<input id="password" type="password" minlength="8" autocomplete="current-password" required></label><button type="submit" class="primary">{% if mode == "setup" %}암호 설정{% else %}로그인{% endif %}</button></form><p id="message" class="message"></p></main>
+<script>
+const mode={{ mode|tojson }};
+document.getElementById("auth-form").addEventListener("submit",async e=>{
+ e.preventDefault();const password=document.getElementById("password").value;
+ const endpoint=mode==="setup"?"/admin/api/setup-password":"/admin/api/login";
+ const body=mode==="setup"?{new_password:password}:{password:password};
+ const r=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+ if(r.ok){location.href="/admin";return;}
+ const d=await r.json().catch(()=>({message:"요청에 실패했습니다."}));
+ document.getElementById("message").textContent=d.message||"암호를 확인해 주세요.";
+});
+</script></body></html>
