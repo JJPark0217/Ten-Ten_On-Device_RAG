@@ -1,0 +1,1114 @@
+"""단말기 App 조립·시작 시험(device/main.py, D-40·R-04·R-05·R-06).
+
+실제 SQLite 파일 DB, 실제 모니터·코디네이터·동기화 워커·화면 API를 쓰고, 아직 없는 공통 코어 부품(Vector DB·임베더·
+sLLM·답변 검증기·QueryPipeline)은 가짜를 넣는다. 서버는 httpx.MockTransport로 '연결 안 됨'을 흉내 낸다.
+다른 모듈 문서에 적힌 조립 약속(main.py 머리말 '지키는 약속')을 하나씩 확인한다.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import sqlite3
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ondevice_rag.device import main as m
+from ondevice_rag.device.main import (
+    CancelLink,
+    CoreParts,
+    DefaultDeviceCore,
+    DeviceApp,
+    DeviceConfig,
+    DeviceConfigError,
+    DeviceStartError,
+    MissingComponent,
+    UnavailablePipeline,
+)
+from ondevice_rag.device.models import ServerApiError
+from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
+from ondevice_rag.device.sync.local_index_switcher import LocalIndexSwitcher
+from ondevice_rag.device.ui.ui_routes import JobState
+from ondevice_rag.ragcore.domain.enums import FinalProcessingMode, OperatingMode, ProcessedBy, QueryStatus
+from ondevice_rag.ragcore.domain.objects import QueryResult
+
+from .fake_vector_store import FakeVectorStore
+
+
+# ---------------------------------------------------------------- 가짜 부품
+
+class FakeSensor:
+    def read_cpu_percent(self) -> float:
+        return 10.0
+
+    def read_ram_percent(self) -> float:
+        return 20.0
+
+    def read_cpu_temp_c(self) -> float | None:
+        return 40.0
+
+
+class FakeEmbedder:
+    model_id = "multilingual-e5-small"
+    dimension = 4
+
+    def embed_texts(self, texts):
+        raise AssertionError("이 시험에서는 임베딩하지 않는다")
+
+
+class FakeEngine:
+    def __init__(self, cancel_requested, on_generation_end) -> None:
+        self.cancel_requested = cancel_requested
+        self.on_generation_end = on_generation_end
+
+
+class FakePipeline:
+    def __init__(self, parts: CoreParts) -> None:
+        self.parts = parts
+        self.calls: list[tuple] = []
+
+    def run(self, question, scope, resource) -> QueryResult:
+        self.calls.append((question, scope, resource))
+        return QueryResult(query_id="dev-1", status=QueryStatus.ANSWERED, processing_mode=FinalProcessingMode.NORMAL,
+                           processed_by=ProcessedBy.SERVER, operating_mode=OperatingMode.INTERNAL,
+                           db_version=scope.db_version, answer="주 차단기를 내린다 [1]")
+
+
+class FakeCore:
+    """DeviceCore. missing에 든 부품은 MissingComponent를 낸다. events에 부른 순서를 남긴다."""
+
+    def __init__(self, missing: set[str] = frozenset(), store: FakeVectorStore | None = None) -> None:
+        self.missing = set(missing)
+        self.store = store if store is not None else FakeVectorStore()
+        self.events: list[str] = []
+        self.engine_obj: FakeEngine | None = None
+        self.pipeline_obj: FakePipeline | None = None
+        self.checker_engine = "unset"
+
+    def _check(self, name: str) -> None:
+        self.events.append(name)
+        if name in self.missing:
+            raise MissingComponent(name, "시험에서 뺀 부품")
+
+    def vector_store(self, config):
+        self._check("vector_store")
+        return self.store
+
+    def embedder(self, config):
+        self._check("embedder")
+        return FakeEmbedder()
+
+    def risk_classifier(self, config):
+        self._check("risk_classifier")
+        return "classifier"
+
+    def engine(self, config, *, cancel_requested, on_generation_end):
+        self._check("engine")
+        self.engine_obj = FakeEngine(cancel_requested, on_generation_end)
+        return self.engine_obj
+
+    def answer_checker(self, config, engine):
+        self._check("answer_checker")
+        self.checker_engine = engine
+        return object()
+
+    def pipeline(self, parts):
+        self._check("pipeline")
+        self.pipeline_obj = FakePipeline(parts)
+        return self.pipeline_obj
+
+
+def unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("서버 없음", request=request)
+
+
+def config_for(tmp_path: Path, **device) -> DeviceConfig:
+    # 각 부품의 기본값과 다른 값을 쓴다. 조립이 설정값을 넘기지 않으면 기본값이 들어가 시험이 잡는다
+    cfg = {
+        "device": {"server_url": "http://server.test", "heartbeat_interval_s": 4, "server_timeout_s": 25, **device},
+        "models": {"device_llm": "qwen2.5-1.5b-instruct-q4_k_m", "embedding": "multilingual-e5-small"},
+        "sync": {"page_size": 150},
+        "paths": {"data_root": "var"},
+        "resource": {"cpu_percent": [55, 80], "ram_percent": [65, 90], "cpu_temp_c": [60, 70]},
+    }
+    return DeviceConfig.from_mapping(cfg, base_dir=tmp_path)
+
+
+@pytest.fixture
+def app_factory(tmp_path):
+    apps: list[DeviceApp] = []
+
+    def build(core: FakeCore | None = None, app_cls=DeviceApp, sensor=None, **kwargs) -> DeviceApp:
+        kwargs.setdefault('allow_insecure_http', True)      # 시험 서버 주소는 http://server.test
+        app = app_cls(config_for(tmp_path), core=core or FakeCore(), sensor=sensor or FakeSensor(),
+                      transport=httpx.MockTransport(unreachable), **kwargs)
+        apps.append(app)
+        return app
+
+    yield build
+    for app in apps:
+        app.stop()
+
+
+def settings_of(db: Path) -> dict[str, str]:
+    conn = sqlite3.connect(db)
+    try:
+        return dict(conn.execute("SELECT key, value FROM device_settings").fetchall())
+    finally:
+        conn.close()
+
+
+def write_settings(app_or_db, values: dict) -> None:
+    db = app_or_db if isinstance(app_or_db, Path) else app_or_db.config.paths.db
+    conn = sqlite3.connect(db)
+    try:
+        DeviceSettingsRepository().set_many(conn, values)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 설정
+
+def test_config_reads_device_keys_and_resolves_paths(tmp_path):
+    cfg = DeviceConfig.from_mapping({
+        "device": {"server_url": "https://10.0.0.5:8443", "ui_port": 8080, "heartbeat_interval_s": 4,
+                   "server_timeout_s": 25.5},
+        "models": {"device_llm": "qwen", "embedding": "e5", "device_llm_path": "models/llm/",
+                   "embedding_path": str(tmp_path.parent / "shared_embedding")},
+        "sync": {"page_size": 100},
+        "paths": {"data_root": "var/"},
+        "tls": {"pinned_cert_path": "certs/pinned/server.pem"},
+        "answer_check": {"device": "recheck"},
+        "resource": {"cpu_percent": [50, 80]},
+    }, base_dir=tmp_path)
+    assert (cfg.server_url, cfg.ui_port, cfg.heartbeat_interval_s, cfg.server_timeout_s, cfg.page_size) == \
+        ("https://10.0.0.5:8443", 8080, 4.0, 25.5, 100)
+    assert (cfg.device_llm_id, cfg.embedding_id, cfg.answer_check) == ("qwen", "e5", "RECHECK")
+    assert cfg.paths.data_root == tmp_path / "var"
+    assert cfg.paths.db == tmp_path / "var" / "db" / "device.sqlite3"
+    assert cfg.device_llm_path == tmp_path / "models" / "llm"
+    assert cfg.embedding_path == tmp_path.parent / "shared_embedding"      # 절대 경로는 그대로
+    assert cfg.pinned_cert_path == tmp_path / "certs" / "pinned" / "server.pem"
+    assert (cfg.cpu_bounds, cfg.ram_bounds, cfg.temp_bounds) == ((50.0, 80.0), (70.0, 85.0), (65.0, 75.0))
+    assert cfg.settle_s == 4 + 2 + 3      # heartbeat 간격 + TIMEOUT_HEARTBEAT + 여유(DeviceSyncAgent 문서)
+
+
+def test_config_defaults(tmp_path):
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                     "models": {"device_llm": "a", "embedding": "b"}}, base_dir=tmp_path)
+    assert (cfg.ui_port, cfg.answer_check, cfg.device_llm_path, cfg.pinned_cert_path) == (None, "NONE", None, None)
+    assert (cfg.heartbeat_interval_s, cfg.server_timeout_s, cfg.page_size) == (5.0, 30.0, 200)   # 7.5절 초기값
+    assert (cfg.cpu_bounds, cfg.ram_bounds, cfg.temp_bounds) == ((60.0, 85.0), (70.0, 85.0), (65.0, 75.0))
+    assert cfg.settle_s == 10.0           # DeviceSyncAgent의 기본값과 같다(5 + 2 + 3)
+    assert cfg.paths.data_root == tmp_path / "var"
+    assert config_for(tmp_path).settle_s == 9.0      # 4 + 2 + 3
+
+
+@pytest.mark.parametrize("change, key", [
+    ({"device": {}}, "device.server_url"),
+    ({"device": {"server_url": "server.test"}}, "http://"),
+    ({"device": {"server_url": "http://s", "ui_port": 0}}, "device.ui_port"),
+    ({"device": {"server_url": "http://s", "ui_port": "8080"}}, "device.ui_port"),
+    ({"device": {"server_url": "http://s", "heartbeat_interval_s": 0}}, "heartbeat_interval_s"),
+    ({"device": {"server_url": "http://s", "heartbeat_interval_s": True}}, "heartbeat_interval_s"),
+    ({"device": {"server_url": "http://s", "server_timeout_s": float("nan")}}, "server_timeout_s"),
+    ({"sync": {"page_size": 0}}, "sync.page_size"),
+    ({"answer_check": {"device": "ENSEMBLE"}}, "answer_check.device"),
+    ({"resource": {"ram_percent": [85, 70]}}, "resource.ram_percent"),
+    ({"resource": {"cpu_temp_c": [65]}}, "resource.cpu_temp_c"),
+    ({"models": {"device_llm": "a"}}, "models.embedding"),
+    ({"paths": {"data_root": ""}}, "paths.data_root"),
+    ({"device": "http://s"}, "device"),
+])
+def test_config_errors_name_the_key(tmp_path, change, key):
+    cfg = {"device": {"server_url": "http://s"}, "models": {"device_llm": "a", "embedding": "b"}}
+    cfg.update(change)
+    with pytest.raises(DeviceConfigError, match=key.replace(".", r"\.")):
+        DeviceConfig.from_mapping(cfg, base_dir=tmp_path)
+
+
+# ---------------------------------------------------------------- 시작과 조립 약속
+
+def test_start_wires_components_as_promised(app_factory):
+    core = FakeCore()
+    app = app_factory(core)
+    logging.getLogger("httpx").setLevel(logging.DEBUG)         # 다른 시험이 올려 둔 값에 기대지 않게
+    app.start()
+    assert app.started and app.missing == []
+
+    # 1단계: DB와 식별 정보(연결 모니터 시작 전, ISS-007)
+    assert app.config.paths.db.exists() and app.identity.device_id
+    assert settings_of(app.config.paths.db)["device_id"] == app.identity.device_id
+    for folder in ("chroma", "rules", "logs/app"):
+        assert (app.config.paths.data_root / folder).is_dir()
+
+    # 엔진 콜백(PR #7·#10·#19): 생성 종료 → ARC, 취소 → 코디네이터
+    engine = core.engine_obj
+    assert engine.on_generation_end == app.runtime.mark_generation_finished
+    assert engine.cancel_requested() is False
+    app.coordinator.cancel()
+    assert engine.cancel_requested() is True
+
+    # 같은 LocalIndexSwitcher·index_lock, Vector DB를 넘김
+    assert app.coordinator.index is app.switcher and app.sync_agent._switcher is app.switcher
+    assert app.switcher.index_lock is app.index_lock
+    assert app.switcher._vector_store is core.store
+
+    # 동기화 워커: settle_s·임베더 model_id·연결 모니터·View
+    assert app.sync_agent._settle_s == 9.0           # heartbeat 4초 + 2 + 3
+    assert app.sync_agent._embedding_model_id == "multilingual-e5-small"
+    assert app.sync_agent._monitor is app.connection_monitor and app.sync_agent._view is app.settings
+    assert app.sync_agent._page_size == 150 and app.sync_agent._rules_dir == app.config.paths.rules
+    assert app.connection_monitor._interval_s == 4.0                 # 같은 설정값(device.heartbeat_interval_s)
+    assert (app.resource_monitor._cpu_bounds, app.resource_monitor._ram_bounds,
+            app.resource_monitor._temp_bounds) == ((55.0, 80.0), (65.0, 90.0), (60.0, 70.0))
+
+    # 연결 모니터는 DB 대기 시간이 짧은 View를 쓴다(ISS-075)
+    assert app.connection_monitor._settings is app.monitor_settings
+    assert (app.monitor_connect.timeout, app.connect.timeout) == (m.MONITOR_DB_TIMEOUT_S, m.DB_TIMEOUT_S)
+    assert app.monitor_connect.timeout < app.config.heartbeat_interval_s
+
+    # 공통 코어(D-40): 파이프라인이 엔진·임베더·Vector DB·답변 검증기를 받는다
+    parts = core.pipeline_obj.parts
+    assert (parts.engine, parts.vector_store, parts.config) == (engine, core.store, app.config)
+    assert isinstance(parts.embedder, FakeEmbedder) and parts.answer_checker is not None
+    assert parts.risk_classifier == "classifier"
+    assert core.checker_engine is engine
+    assert app.coordinator.pipeline is core.pipeline_obj
+    assert app.coordinator.server_timeout_s == 25.0
+
+    # 화면 API(ISS-139)
+    assert app.worker._coordinator is app.coordinator and app.endpoints._sync is app.sync_agent
+    status = app.endpoints.get_status()
+    assert status.status == 200 and status.body["sync"]["available"] is True
+
+    # 스레드(R-04): 자원 모니터·연결 모니터·동기화 워커
+    assert app.resource_monitor._thread.is_alive()
+    assert app.connection_monitor._thread.is_alive()
+    assert app.sync_agent._thread.is_alive()
+    assert logging.getLogger("httpx").level == logging.WARNING      # ISS-076
+
+    threads = [app.resource_monitor._thread, app.connection_monitor._thread, app.sync_agent._thread]
+    app.stop()
+    assert not app.started
+    assert all(not t.is_alive() for t in threads)
+
+
+def test_core_parts_are_made_in_order_after_storage(app_factory):
+    core = FakeCore()
+    seen: dict[str, object] = {}
+
+    class Recording(DeviceApp):
+        def _step2_core(self):
+            seen["identity_before_core"] = settings_of(self.config.paths.db).get("device_id")
+            super()._step2_core()
+
+        def _step3_cleanup(self):
+            seen["monitors_at_cleanup"] = (self.resource_monitor._thread, self.connection_monitor._thread)
+            super()._step3_cleanup()
+
+        def _step5_screen_and_sync(self):
+            seen["monitors_before_sync"] = (self.resource_monitor._thread is not None,
+                                            self.connection_monitor._thread is not None)
+            super()._step5_screen_and_sync()
+
+    app = app_factory(core, app_cls=Recording)
+    app.start()
+    assert seen["identity_before_core"]                         # 1단계가 2단계보다 먼저
+    assert core.events == ["vector_store", "embedder", "risk_classifier", "engine", "answer_checker", "pipeline"]
+    assert seen["monitors_at_cleanup"] == (None, None)          # 3단계 정리는 모니터 시작 전
+    assert seen["monitors_before_sync"] == (True, True)         # 동기화 워커는 모니터 다음
+
+
+def test_cleanup_steps_fail_independently(app_factory, monkeypatch, caplog):
+    calls: list[str] = []
+
+    def failing(name):
+        def call(self):
+            calls.append(name)
+            raise sqlite3.OperationalError(f"{name} 실패")
+        return call
+
+    for name in ("discard_staged_changes", "purge_removed", "check_integrity"):
+        monkeypatch.setattr(LocalIndexSwitcher, name, failing(name))
+    app = app_factory()
+    caplog.set_level(logging.ERROR, logger="ondevice_rag.device.main")
+    app.start()
+    assert calls == ["discard_staged_changes", "purge_removed", "check_integrity"]
+    assert sum("시작 정리 중" in r.message for r in caplog.records) == 3
+    assert app.started
+
+
+def test_integrity_damage_is_reported(app_factory, monkeypatch, caplog):
+    monkeypatch.setattr(LocalIndexSwitcher, "check_integrity", lambda self: True)
+    app = app_factory()
+    app.start()
+    assert any("손상" in r.message for r in caplog.records)
+
+
+def test_offline_locked_boot_does_not_start_connection_monitor(app_factory, tmp_path):
+    cfg = config_for(tmp_path)
+    m.open_device_database(cfg.paths)
+    write_settings(cfg.paths.db, {"offline_locked": True})
+    app = app_factory()
+    app.start()
+    assert app.connection_monitor._thread is None
+    assert app.connection_monitor.current().reachable is False
+    assert app.resource_monitor._thread.is_alive() and app.sync_agent._thread.is_alive()
+    # 화면에서 고정을 풀면 연결 확인을 시작한다(POST /ui/offline-lock)
+    reply = app.endpoints.post_offline_lock({"locked": False})
+    assert reply.status == 200
+    assert app.connection_monitor._thread is not None and app.connection_monitor._thread.is_alive()
+
+
+def test_offline_question_runs_through_real_switcher_and_records_history(app_factory):
+    # 활성 컬렉션에 문서 하나가 있는 단말기. 서버는 닿지 않으므로 오프라인으로 답한다(D-19 경로 전체)
+    core = FakeCore()
+    app = app_factory(core)
+    m.open_device_database(app.config.paths)
+    write_settings(app, {"device_status": "ACTIVE", "applied_level": 2, "db_version": 57,
+                         "active_collection": "chunks_57_x"})
+    conn = sqlite3.connect(app.config.paths.db)
+    conn.execute("INSERT INTO local_documents (doc_id, collection, doc_name, version, access_level, equipment, "
+                 "chunk_count, status, staged_at, activated_at) VALUES (7, 'chunks_57_x', '운용교범', '2', 1, "
+                 "'MEP-803A', 0, 'ACTIVE', '2026-11-13T00:00:00+00:00', '2026-11-13T00:00:00+00:00')")
+    conn.commit()
+    conn.close()
+    app.start()
+    job_id = app.endpoints.post_query({"question": "비상 정지 절차는?"}).body["job_id"]
+    deadline = time.monotonic() + 10
+    while app.worker.view(job_id).state is JobState.RUNNING and time.monotonic() < deadline:
+        time.sleep(0.02)
+    view = app.worker.view(job_id)
+    assert view.state is JobState.DONE, view
+    assert view.result.processed_by is ProcessedBy.DEVICE and view.result.operating_mode is OperatingMode.OFFLINE
+    # 질의 워커가 답한 직후의 상태 묶음을 남긴다(QueryWorker(snapshot=presenter.snapshot), 답변 말풍선의 동기화 시각)
+    assert view.status_at_answer is not None and view.status_at_answer.db_version == 57
+    assert app.endpoints.get_query(job_id).body["result"]["meta_text"].startswith("DB v57")
+    (question, scope, resource), = core.pipeline_obj.calls
+    assert question == "비상 정지 절차는?"
+    assert scope.doc_ids == frozenset({7}) and scope.collection == "chunks_57_x" and scope.db_version == 57
+    assert resource is not None and resource.cpu_percent == 10.0     # ARC.current_resource() 스냅샷
+    conn = sqlite3.connect(app.config.paths.db)
+    rows = conn.execute("SELECT question, upload_status, access_level_at_query FROM offline_history").fetchall()
+    conn.close()
+    assert rows == [("비상 정지 절차는?", "PENDING", 2)]
+
+
+def test_missing_core_stops_start_by_default(app_factory):
+    app = app_factory(FakeCore(missing={"pipeline"}))
+    with pytest.raises(DeviceStartError) as raised:
+        app.start()
+    assert raised.value.step == 2 and "질의 파이프라인" in str(raised.value)
+    assert not app.started and app._stoppers == []
+
+
+def test_missing_core_allowed_for_development(app_factory, caplog):
+    core = FakeCore(missing={"vector_store", "engine"})
+    app = app_factory(core, allow_missing_core=True)
+    caplog.set_level(logging.WARNING)
+    app.start()
+    assert app.missing == ["vector_store", "engine"]
+    assert isinstance(app.coordinator.pipeline, UnavailablePipeline)
+    assert "pipeline" not in core.events                       # 빠진 부품이 있으면 파이프라인을 만들지 않는다
+    with pytest.raises(RuntimeError, match="vector_store"):
+        app.coordinator.pipeline.run("q", None, None)
+    assert sum("없이 시작합니다" in r.message for r in caplog.records) == 2
+    # Vector DB가 없으면 시작 정리를 건너뛰고 동기화 워커를 시작하지 않는다(전체 삭제가 30초마다 실패하지 않게)
+    assert app.sync_agent is None and app.endpoints._sync is None
+    assert app.endpoints.post_sync().status == 503
+    assert any("동기화 워커를 시작하지 않습니다" in r.message for r in caplog.records)
+    assert any("시작 정리" in r.message and r.levelno == logging.WARNING for r in caplog.records)
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    assert app.endpoints.get_status().status == 200           # 화면·상태는 동작한다
+
+
+def test_missing_embedder_uses_configured_model_id(app_factory):
+    app = app_factory(FakeCore(missing={"embedder"}), allow_missing_core=True)
+    app.start()
+    assert app.sync_agent._embedding_model_id == "multilingual-e5-small"
+
+
+def test_embedder_model_id_mismatch_is_warned(app_factory, caplog):
+    class OtherEmbedder(FakeEmbedder):
+        model_id = "multilingual-e5-base"
+
+    core = FakeCore()
+    core.embedder = lambda config: OtherEmbedder()
+    app = app_factory(core)
+    app.start()
+    assert app.sync_agent._embedding_model_id == "multilingual-e5-base"
+    assert any("다릅니다" in r.message for r in caplog.records)
+
+
+def test_failure_in_late_step_stops_started_parts(app_factory, monkeypatch):
+    def broken(*args, **kwargs):
+        raise OSError("rules 폴더에 쓸 수 없음")
+
+    monkeypatch.setattr(m, "DeviceSyncAgent", broken)
+    app = app_factory()
+    with pytest.raises(DeviceStartError) as raised:
+        app.start()
+    assert raised.value.step == 5 and "OSError" in str(raised.value)
+    assert app.resource_monitor._thread is None and app.connection_monitor._thread is None
+    assert app.api._http.is_closed
+
+
+def test_start_twice_and_stop_twice(app_factory):
+    app = app_factory()
+    app.start()
+    with pytest.raises(RuntimeError):
+        app.start()
+    app.stop()
+    app.stop()
+
+
+def test_pinned_certificate_must_exist_for_https(tmp_path):
+    cfg = DeviceConfig.from_mapping({
+        "device": {"server_url": "https://server.test"},
+        "models": {"device_llm": "a", "embedding": "b"},
+        "paths": {"data_root": "var"},
+        "tls": {"pinned_cert_path": "certs/pinned/missing.pem"},
+    }, base_dir=tmp_path)
+    app = DeviceApp(cfg, core=FakeCore(), sensor=FakeSensor(), transport=httpx.MockTransport(unreachable))
+    with pytest.raises(DeviceStartError) as raised:
+        app.start()
+    assert raised.value.step == 1 and "pinned_cert_path" in str(raised.value)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 파일 권한(600)만 확인한다")
+def test_database_file_is_private(tmp_path):
+    cfg = config_for(tmp_path)
+    m.open_device_database(cfg.paths)
+    assert (cfg.paths.db.stat().st_mode & 0o777) == 0o600
+
+
+def test_open_database_is_idempotent(tmp_path):
+    cfg = config_for(tmp_path)
+    m.open_device_database(cfg.paths)
+    write_settings(cfg.paths.db, {"db_version": 3})
+    m.open_device_database(cfg.paths)                         # 다시 열어도 값이 남는다(CREATE … IF NOT EXISTS)
+    assert settings_of(cfg.paths.db)["db_version"] == "3"
+
+
+# ---------------------------------------------------------------- 실제 부품 불러오기(DefaultDeviceCore)
+
+def test_default_core_reports_missing_modules(tmp_path, monkeypatch):
+    def absent(module):
+        raise ImportError(f"No module named {module}")
+
+    monkeypatch.setattr(m.importlib, "import_module", absent)
+    core, cfg = DefaultDeviceCore(), config_for(tmp_path)
+    with pytest.raises(MissingComponent, match="C-26"):
+        core.vector_store(cfg)
+    with pytest.raises(MissingComponent, match="PassThroughAnswerChecker"):
+        core.answer_checker(cfg, engine=None)
+    with pytest.raises(MissingComponent, match="C-20"):
+        core.pipeline(CoreParts(cfg, None, None, None, None))
+
+
+def test_default_core_checks_constructor_assumption(tmp_path, monkeypatch):
+    class OtherStore:
+        def __init__(self, path):            # D-40은 persist_dir로 넘긴다
+            self.path = path
+
+    class Module:
+        ChromaVectorStore = OtherStore
+
+    monkeypatch.setattr(m.importlib, "import_module", lambda name: Module)
+    with pytest.raises(MissingComponent, match="persist_dir"):
+        DefaultDeviceCore().vector_store(config_for(tmp_path))
+
+
+def test_default_core_builds_store_with_persist_dir(tmp_path, monkeypatch):
+    class Store:
+        def __init__(self, persist_dir):
+            self.persist_dir = persist_dir
+
+    class Module:
+        ChromaVectorStore = Store
+
+    monkeypatch.setattr(m.importlib, "import_module", lambda name: Module)
+    cfg = config_for(tmp_path)
+    assert DefaultDeviceCore().vector_store(cfg).persist_dir == cfg.paths.chroma
+
+
+def test_default_core_engine_passes_model_id_and_callbacks(tmp_path, monkeypatch):
+    from ondevice_rag.ragcore.adapters import llama_cpp_engine
+
+    captured = {}
+
+    def from_path(model_path, model_id=None, **kwargs):
+        captured.update(model_path=model_path, model_id=model_id, **kwargs)
+        return "engine"
+
+    monkeypatch.setattr(llama_cpp_engine.LlamaCppEngine, "from_path", staticmethod(from_path))
+    cfg = DeviceConfig.from_mapping({
+        "device": {"server_url": "http://s"},
+        "models": {"device_llm": "qwen2.5-1.5b-instruct-q4_k_m", "embedding": "e5", "device_llm_path": "models/llm"},
+    }, base_dir=tmp_path)
+    cancel, end = (lambda: False), (lambda: None)
+    assert DefaultDeviceCore().engine(cfg, cancel_requested=cancel, on_generation_end=end) == "engine"
+    # model_id는 파일 이름이 아니라 models.device_llm(config.yaml 주석)
+    assert captured == {"model_path": tmp_path / "models" / "llm", "model_id": "qwen2.5-1.5b-instruct-q4_k_m",
+                        "cancel_requested": cancel, "on_generation_end": end}
+
+
+def test_default_core_engine_missing_library_or_path(tmp_path, monkeypatch):
+    from ondevice_rag.ragcore.adapters import llama_cpp_engine
+
+    def no_library(*args, **kwargs):
+        raise ImportError("No module named 'llama_cpp'")
+
+    monkeypatch.setattr(llama_cpp_engine.LlamaCppEngine, "from_path", staticmethod(no_library))
+    with_path = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                           "models": {"device_llm": "q", "embedding": "e", "device_llm_path": "m"}},
+                                          base_dir=tmp_path)
+    with pytest.raises(MissingComponent, match="llama-cpp-python"):
+        DefaultDeviceCore().engine(with_path, cancel_requested=lambda: False, on_generation_end=lambda: None)
+    with pytest.raises(MissingComponent, match="device_llm_path"):
+        DefaultDeviceCore().engine(config_for(tmp_path), cancel_requested=lambda: False,
+                                   on_generation_end=lambda: None)
+
+
+def test_default_core_embedder(tmp_path, monkeypatch):
+    class Embedder:
+        def __init__(self, model_path, model_id):
+            self.model_path, self.model_id = model_path, model_id
+
+    class Module:
+        SentenceTransformerEmbedder = Embedder
+
+    monkeypatch.setattr(m.importlib, "import_module", lambda name: Module)
+    with pytest.raises(MissingComponent, match="embedding_path"):
+        DefaultDeviceCore().embedder(config_for(tmp_path))
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                     "models": {"device_llm": "q", "embedding": "e5", "embedding_path": "models/emb"}},
+                                    base_dir=tmp_path)
+    made = DefaultDeviceCore().embedder(cfg)
+    assert (made.model_path, made.model_id) == (tmp_path / "models" / "emb", "e5")
+
+
+def test_default_core_recheck_needs_extension(tmp_path, monkeypatch):
+    class Module:
+        OfflineAnswerRechecker = object
+        PassThroughAnswerChecker = object
+
+    monkeypatch.setattr(m.importlib, "import_module", lambda name: Module)
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"}, "models": {"device_llm": "q", "embedding": "e"},
+                                     "answer_check": {"device": "RECHECK"}}, base_dir=tmp_path)
+    with pytest.raises(MissingComponent, match="검증 확장"):
+        DefaultDeviceCore().answer_checker(cfg, engine=None)
+    assert DefaultDeviceCore().answer_checker(config_for(tmp_path), engine=None) is not None   # NONE → PassThrough
+
+
+def test_cancel_link_before_and_after_target():
+    link = CancelLink()
+    assert link() is False
+
+    class Coordinator:
+        flag = False
+
+        def cancel_requested(self):
+            return self.flag
+
+    target = Coordinator()
+    link.target = target
+    assert link() is False
+    target.flag = True
+    assert link() is True
+
+
+# ---------------------------------------------------------------- 실행(R-05)
+
+def test_run_requires_ui_port(tmp_path):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(
+        "device:\n  server_url: http://server.test\nmodels:\n  device_llm: q\n  embedding: e\n", encoding="utf-8")
+    with pytest.raises(DeviceConfigError, match="device.ui_port"):
+        m.run(["--config-dir", str(config_dir)])
+
+
+def test_web_app_needs_started_app_and_mounts_ui(app_factory):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    app = app_factory()
+    with pytest.raises(RuntimeError):
+        m.create_web_app(app)
+    app.start()
+    with TestClient(m.create_web_app(app)) as client:
+        assert client.get("/ui/status").status_code == 200
+        assert 'id="chat-app"' in client.get("/").text
+        assert client.get("/static/chat.js").status_code == 200
+
+
+def test_quiet_http_logs():
+    logging.getLogger("httpx").setLevel(logging.DEBUG)
+    m.quiet_http_logs()
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+
+
+def test_no_threads_left_after_stop(app_factory):
+    # 이 앱이 띄운 스레드 객체로 본다(이름으로 보면 앞 시험이 남긴 같은 이름의 스레드에 가려진다)
+    app = app_factory()
+    app.start()
+    threads = [app.resource_monitor._thread, app.connection_monitor._thread, app.sync_agent._thread]
+    assert all(t is not None and t.is_alive() for t in threads)
+    app.stop()
+    assert all(not t.is_alive() for t in threads)
+
+
+# ---------------------------------------------------------------- 검토 반영(11-13)
+
+class RecordingApiClient:
+    """ServerApiClient를 감싸 생성 인자를 기록한다."""
+
+    made: list[dict] = []
+
+    def __new__(cls, base_url, token_provider=None, *, verify=True, transport=None):
+        from ondevice_rag.device.remote.server_api_client import ServerApiClient
+
+        cls.made.append({"base_url": base_url, "verify": verify, "token_provider": token_provider})
+        return ServerApiClient(base_url, token_provider, verify=verify, transport=transport)
+
+
+def tls_config(tmp_path, url: str, pinned: str | None) -> DeviceConfig:
+    cfg = {"device": {"server_url": url}, "models": {"device_llm": "q", "embedding": "e"},
+           "paths": {"data_root": "var"}}
+    if pinned is not None:
+        cfg["tls"] = {"pinned_cert_path": pinned}
+    return DeviceConfig.from_mapping(cfg, base_dir=tmp_path)
+
+
+@pytest.fixture
+def recording_api(monkeypatch):
+    RecordingApiClient.made = []
+    monkeypatch.setattr(m, "ServerApiClient", RecordingApiClient)
+    return RecordingApiClient.made
+
+
+def start_with(config: DeviceConfig, **kwargs) -> DeviceApp:
+    app = DeviceApp(config, core=FakeCore(), sensor=FakeSensor(), transport=httpx.MockTransport(unreachable), **kwargs)
+    try:
+        app.start()
+    finally:
+        app.stop()
+    return app
+
+
+def make_cert(folder: Path, name: str):
+    """127.0.0.1용 자체 서명 인증서(PEM)와 키. 고정 인증서 시험에 쓴다."""
+    pytest.importorskip("cryptography")
+    import datetime
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5)).not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+                           critical=False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    folder.mkdir(parents=True, exist_ok=True)
+    cert_path, key_path = folder / f"{name}.pem", folder / f"{name}.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                           serialization.NoEncryption()))
+    return cert_path, key_path, cert
+
+
+def test_https_trusts_only_the_pinned_certificate(tmp_path, recording_api, caplog):
+    import ssl
+
+    folder = tmp_path / "certs" / "pinned"
+    cert_path, _, _ = make_cert(folder, "server")
+    (folder / "README.txt").write_text("설명", encoding="utf-8")
+    caplog.set_level(logging.INFO, logger="ondevice_rag.device.main")
+    for pinned in ("certs/pinned/", "certs/pinned/server.pem"):      # 예시 설정처럼 폴더, 또는 파일
+        start_with(tls_config(tmp_path, "https://server.test", pinned))
+        context = recording_api[-1]["verify"]
+        assert isinstance(context, ssl.SSLContext)
+        trusted = context.get_ca_certs()
+        assert len(trusted) == 1 and dict(x[0] for x in trusted[0]["subject"])["commonName"] == "server"
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+    assert any(str(cert_path) in r.getMessage() and "이 파일만 신뢰" in r.getMessage() for r in caplog.records)
+
+
+def test_pinned_certificate_is_used_in_a_real_tls_handshake(tmp_path):
+    # 127.0.0.1에 HTTPS 서버를 띄우고, 고정한 인증서면 연결되고 다른 인증서면 끊기는지 실제로 본다
+    import http.server
+    import ssl
+
+    server_cert, server_key, _ = make_cert(tmp_path / "server", "server")
+    other_cert, _, _ = make_cert(tmp_path / "other", "other")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(server_cert, server_key)
+    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        def verify_for(pinned: Path):
+            app = DeviceApp(tls_config(tmp_path, f"https://127.0.0.1:{port}", str(pinned)), core=FakeCore())
+            return app._tls_verify()
+
+        assert httpx.get(f"https://127.0.0.1:{port}/", verify=verify_for(server_cert), timeout=5).text == "ok"
+        with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+            httpx.get(f"https://127.0.0.1:{port}/", verify=verify_for(other_cert), timeout=5)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+@pytest.mark.parametrize("pinned, files, message", [
+    (None, [], "pinned_cert_path"),
+    ("certs/pinned/", [], "0개"),
+    ("certs/pinned/", ["a.pem", "b.crt"], "2개"),
+    ("certs/pinned/", ["server.cer"], "0개"),           # .cer(대개 DER)는 고르지 않는다
+    ("certs/none.pem", [], "없습니다"),
+    ("certs/pinned/bad.pem", ["bad.pem"], "PEM 형식"),   # PEM이 아닌 내용
+])
+def test_https_without_usable_pinned_certificate_stops(tmp_path, recording_api, pinned, files, message):
+    folder = tmp_path / "certs" / "pinned"
+    folder.mkdir(parents=True)
+    for name in files:
+        (folder / name).write_bytes(b"\x30\x82\x01\x0a not a pem")
+    app = DeviceApp(tls_config(tmp_path, "https://server.test", pinned), core=FakeCore(), sensor=FakeSensor(),
+                    transport=httpx.MockTransport(unreachable))
+    with pytest.raises(DeviceStartError) as raised:
+        app.start()
+    assert raised.value.step == 1 and message in str(raised.value)
+    assert recording_api == []                                                     # 클라이언트를 만들기 전에 멈춘다
+
+
+def test_http_needs_explicit_permission(tmp_path, recording_api, caplog):
+    config = tls_config(tmp_path, "http://server.test", "certs/none.pem")
+    app = DeviceApp(config, core=FakeCore(), sensor=FakeSensor(), transport=httpx.MockTransport(unreachable))
+    with pytest.raises(DeviceStartError, match="allow-insecure-http") as raised:
+        app.start()
+    assert raised.value.step == 1 and recording_api == []
+    caplog.set_level(logging.WARNING, logger="ondevice_rag.device.main")
+    start_with(config, allow_insecure_http=True)
+    assert recording_api[-1]["verify"] is True
+    assert any("암호화하지 않습니다" in r.getMessage() for r in caplog.records)
+
+
+def test_token_provider_reads_identity_token_and_identity_uses_short_connection(app_factory):
+    app = app_factory()
+    app.start()
+    assert app.identity._connect is app.monitor_connect                           # 토큰 재저장도 짧은 대기(ISS-075)
+    with pytest.raises(ServerApiError, match="TOKEN_INVALID"):
+        app.api._auth_headers()                                                   # 토큰을 받기 전
+    app.identity._token = "tok-1"
+    assert app.api._auth_headers() == {"Authorization": "Bearer tok-1"}
+
+
+def test_startup_damage_reaches_the_next_plan_request(app_factory):
+    # ACTIVE 문서의 chunk_count(3)와 Vector DB의 chunk 수(0)가 다르다 → 시작 검사가 손상 → 다음 계획 요청에 catalog_damaged
+    app = app_factory()
+    m.open_device_database(app.config.paths)
+    write_settings(app, {"applied_level": 1, "db_version": 5, "active_collection": "chunks_5_x"})
+    conn = sqlite3.connect(app.config.paths.db)
+    conn.execute("INSERT INTO local_documents (doc_id, collection, doc_name, version, access_level, equipment, "
+                 "chunk_count, status, staged_at, activated_at) VALUES (1, 'chunks_5_x', '교범', '1', 1, '공통', 3, "
+                 "'ACTIVE', '2026-11-13T00:00:00+00:00', '2026-11-13T00:00:00+00:00')")
+    conn.commit()
+    conn.close()
+    app.start()
+    assert app.switcher.catalog_damaged is True
+    assert app.sync_agent._plan_request().catalog_damaged is True
+
+
+def test_pipeline_returning_none(app_factory):
+    core = FakeCore()
+    core.pipeline = lambda parts: None
+    app = app_factory(core)
+    with pytest.raises(DeviceStartError, match="None"):
+        app.start()
+
+
+def test_restart_does_not_pile_up_missing_parts(app_factory):
+    app = app_factory(FakeCore(missing={"engine"}), allow_missing_core=True)
+    app.start()
+    app.stop()
+    app.start()
+    assert app.missing == ["engine"]
+
+
+def test_missing_classifier_never_stops_start(app_factory, caplog):
+    caplog.set_level(logging.WARNING, logger="ondevice_rag.device.main")
+    for core in (FakeCore(missing={"risk_classifier"}), FakeCore()):
+        if not core.missing:
+            core.risk_classifier = lambda config: None
+        app = app_factory(core)
+        app.start()
+        assert app.missing == [] and core.pipeline_obj.parts.risk_classifier is None
+        app.stop()
+    assert sum("키워드 규칙만으로" in r.message for r in caplog.records) == 2
+
+
+def test_broken_sensor_stops_at_step_4(app_factory):
+    class BrokenSensor(FakeSensor):
+        def read_cpu_percent(self) -> float:
+            raise OSError("센서 고장")
+
+    app = app_factory(sensor=BrokenSensor())
+    with pytest.raises(DeviceStartError) as raised:
+        app.start()
+    assert raised.value.step == 4
+    assert app.resource_monitor._thread is None and app.connection_monitor._thread is None
+    assert app.api._http.is_closed
+
+
+def test_construct_keeps_real_errors_inside_constructor(tmp_path, monkeypatch):
+    class Buggy:
+        def __init__(self, persist_dir):
+            len(None)                           # 생성자 안의 진짜 결함
+
+    class Missing:
+        def __init__(self, persist_dir):
+            raise FileNotFoundError("chroma.sqlite3")
+
+    for cls, expected in ((Buggy, TypeError), (Missing, MissingComponent)):
+        module = type("Module", (), {"ChromaVectorStore": cls})
+        monkeypatch.setattr(m.importlib, "import_module", lambda name, module=module: module)
+        with pytest.raises(expected):
+            DefaultDeviceCore().vector_store(config_for(tmp_path))
+
+
+def test_default_core_engine_with_empty_model_folder(tmp_path, monkeypatch):
+    from ondevice_rag.ragcore.adapters import llama_cpp_engine
+
+    def empty_folder(*args, **kwargs):
+        raise FileNotFoundError("models/llm에서 GGUF 모델 파일을 하나로 정할 수 없습니다(찾은 수: 0)")
+
+    monkeypatch.setattr(llama_cpp_engine.LlamaCppEngine, "from_path", staticmethod(empty_folder))
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                     "models": {"device_llm": "q", "embedding": "e", "device_llm_path": "models/llm"}},
+                                    base_dir=tmp_path)
+    with pytest.raises(MissingComponent, match="모델 파일이 없습니다"):
+        DefaultDeviceCore().engine(cfg, cancel_requested=lambda: False, on_generation_end=lambda: None)
+
+
+def test_default_core_risk_classifier(tmp_path):
+    joblib = pytest.importorskip("joblib")
+    core = DefaultDeviceCore()
+    assert core.risk_classifier(config_for(tmp_path)) is None                     # 경로를 적지 않음
+    folder = tmp_path / "models" / "risk_classifier"
+    folder.mkdir(parents=True)
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                     "models": {"device_llm": "q", "embedding": "e",
+                                                "risk_classifier_path": "models/risk_classifier/"}},
+                                    base_dir=tmp_path)
+    with pytest.raises(MissingComponent, match="0개"):
+        core.risk_classifier(cfg)                                                  # 빈 폴더
+    joblib.dump({"kind": "가짜 모델"}, folder / "risk.joblib")
+    classifier = core.risk_classifier(cfg)
+    assert classifier.model == {"kind": "가짜 모델"}
+
+
+def test_default_core_risk_classifier_that_could_not_load(tmp_path, monkeypatch):
+    # SklearnRiskClassifier는 파일을 읽지 못하면 조용히 model=None으로 두고 질문할 때에야 오류를 낸다. 시작할 때 드러낸다
+    (tmp_path / "risk.joblib").write_bytes(b"x")
+
+    class Unloaded:
+        def __init__(self, model_path):
+            self.model = None
+
+    monkeypatch.setattr(m.importlib, "import_module",
+                        lambda name: type("Module", (), {"SklearnRiskClassifier": Unloaded}))
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                     "models": {"device_llm": "q", "embedding": "e",
+                                                "risk_classifier_path": str(tmp_path / "risk.joblib")}},
+                                    base_dir=tmp_path)
+    with pytest.raises(MissingComponent, match="모델을 읽지 못했습니다"):
+        DefaultDeviceCore().risk_classifier(cfg)
+
+
+def test_single_file_rules(tmp_path):
+    (tmp_path / "a.PEM").write_text("x", encoding="utf-8")
+    assert m.single_file(tmp_path / "a.PEM", (".pem",), "인증서") == tmp_path / "a.PEM"
+    assert m.single_file(tmp_path, (".pem",), "인증서") == tmp_path / "a.PEM"   # 확장자 대소문자 무시
+    with pytest.raises(FileNotFoundError):
+        m.single_file(tmp_path / "없음", (".pem",), "인증서")
+
+
+# ---------------------------------------------------------------- 실행 진입점
+
+def write_config_dir(tmp_path: Path) -> Path:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(
+        "device:\n  server_url: http://server.test\n  ui_port: 8765\n"
+        "models:\n  device_llm: q\n  embedding: e\n", encoding="utf-8")
+    return config_dir
+
+
+def test_run_checks_web_server_before_starting(tmp_path, monkeypatch):
+    built = []
+
+    def never_build(*args, **kwargs):
+        built.append(args)
+        raise AssertionError("만들면 안 된다")
+
+    def no_web():
+        raise m.WebServerUnavailable("fastapi 없음")
+
+    monkeypatch.setattr(m, "DeviceApp", never_build)
+    monkeypatch.setattr(m, "load_web_server", no_web)
+    with pytest.raises(m.WebServerUnavailable):
+        m.run(["--config-dir", str(write_config_dir(tmp_path)), "--allow-missing-core"])
+    assert built == []                                                             # 모델 적재·스레드 전에 멈춘다
+
+
+def test_run_binds_localhost_and_stops_after_server(tmp_path, monkeypatch):
+    events: list = []
+
+    class FakeUvicorn:
+        @staticmethod
+        def run(web, **kwargs):
+            events.append(("serve", web, kwargs))
+
+    class FakeApp:
+        def __init__(self, config, *, allow_missing_core, allow_insecure_http):
+            events.append(("build", config.paths.data_root, allow_missing_core, allow_insecure_http))
+            self.started = False
+
+        def start(self):
+            events.append("start")
+
+        def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(m, "load_web_server", lambda: FakeUvicorn)
+    monkeypatch.setattr(m, "DeviceApp", FakeApp)
+    monkeypatch.setattr(m, "create_web_app", lambda app: "web-app")
+    monkeypatch.setattr(m, "configure_logging", lambda paths: events.append("logging"))
+    assert m.run(["--config-dir", str(write_config_dir(tmp_path)), "--allow-missing-core",
+                  "--allow-insecure-http"]) == 0
+    # 상대 경로(data_root 기본 var)는 설정 폴더가 아니라 프로그램 폴더 기준
+    assert events == ["logging", ("build", m.PROJECT_ROOT / "var", True, True), "start",
+                      ("serve", "web-app", {"host": "127.0.0.1", "port": 8765, "log_config": None,
+                                            "access_log": False}), "stop"]
+
+
+def test_main_reports_errors(tmp_path, monkeypatch, capsys, caplog):
+    assert m.main(["--config-dir", str(tmp_path / "없는 폴더")]) == 2               # 설정을 읽지 못함
+    assert "설정 파일을 읽지 못했습니다" in capsys.readouterr().err
+
+    def failing_run(argv):
+        try:
+            raise OSError("디스크 가득 참")
+        except OSError as cause:
+            raise DeviceStartError(1, "OSError: 디스크 가득 참") from cause
+
+    monkeypatch.setattr(m, "run", failing_run)
+    caplog.set_level(logging.ERROR, logger="ondevice_rag.device.main")
+    assert m.main([]) == 2
+    (record,) = [r for r in caplog.records if "단말기 시작 1단계 실패" in r.message]
+    assert record.exc_info and record.exc_info[0] is OSError                      # 원인 traceback을 남긴다
+
+
+def test_configure_logging_twice_adds_handlers_once(tmp_path):
+    root = logging.getLogger()
+    before = list(root.handlers)
+    level = root.level
+    paths = m.DevicePaths(tmp_path / "var")
+    try:
+        m.configure_logging(paths)
+        m.configure_logging(paths)
+        added = [h for h in root.handlers if h not in before]
+        assert sorted(h.get_name() for h in added) == sorted(m._LOG_HANDLER_NAMES)
+        assert (paths.logs / "app" / "device.log").exists()
+    finally:
+        for handler in [h for h in root.handlers if h not in before]:
+            root.removeHandler(handler)
+            handler.close()
+        root.setLevel(level)
+
+
+def test_broken_classifier_file_never_stops_start(tmp_path, app_factory, caplog):
+    # 깨진 joblib(또는 학습한 쪽과 다른 scikit-learn)도 '분류기 없음'으로 다룬다(설계 4.5절)
+    pytest.importorskip("joblib")
+    folder = tmp_path / "models" / "risk_classifier"
+    folder.mkdir(parents=True)
+    (folder / "risk.joblib").write_bytes(b"not a pickle")
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                     "models": {"device_llm": "q", "embedding": "e",
+                                                "risk_classifier_path": "models/risk_classifier/"}},
+                                    base_dir=tmp_path)
+    with pytest.raises(MissingComponent, match="모델을 읽지 못했습니다"):
+        DefaultDeviceCore().risk_classifier(cfg)
+
+    core = FakeCore()
+
+    def unexpected(config):
+        raise AttributeError("Can't get attribute '_RemovedInSklearn' on <module 'sklearn'>")
+
+    core.risk_classifier = unexpected
+    app = app_factory(core)
+    caplog.set_level(logging.WARNING, logger="ondevice_rag.device.main")
+    app.start()                                                    # 엄격 모드에서도 멈추지 않는다
+    assert app.risk_classifier is None and core.pipeline_obj.parts.risk_classifier is None
+    assert any("키워드 규칙만으로" in r.getMessage() and r.exc_info for r in caplog.records)
+
+
+def test_construct_builds_classes_without_signature(tmp_path, monkeypatch):
+    class FromDict(dict):                    # 내장형 하위 클래스: inspect.signature가 ValueError를 낸다
+        pass
+
+    monkeypatch.setattr(m.importlib, "import_module", lambda name: type("Module", (), {"ChromaVectorStore": FromDict}))
+    made = DefaultDeviceCore().vector_store(config_for(tmp_path))
+    assert isinstance(made, FromDict) and made["persist_dir"] == config_for(tmp_path).paths.chroma
+
+
+def test_load_web_server_checks_jinja2(monkeypatch):
+    real = m.importlib.import_module
+
+    def without_jinja2(name):
+        if name == "jinja2":
+            raise ImportError("No module named 'jinja2'")
+        return real(name) if name != "fastapi" else object()
+
+    monkeypatch.setattr(m.importlib, "import_module", without_jinja2)
+    with pytest.raises(m.WebServerUnavailable, match="jinja2"):
+        m.load_web_server()
+
+
+def test_main_logs_unexpected_errors(monkeypatch, caplog):
+    def broken_run(argv):
+        raise RuntimeError("uvicorn이 포트를 열지 못함")
+
+    monkeypatch.setattr(m, "run", broken_run)
+    caplog.set_level(logging.ERROR, logger="ondevice_rag.device.main")
+    assert m.main([]) == 1
+    (record,) = [r for r in caplog.records if "예기치 않게 멈췄습니다" in r.getMessage()]
+    assert record.exc_info[0] is RuntimeError
