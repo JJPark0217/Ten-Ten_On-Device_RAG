@@ -535,7 +535,7 @@
   await scenario("server-error", async (ctx) => {
     await started(ctx);
     await askAndFinish(ctx, "질문", [F.job_server_error]);
-    eq(logItems().pop().textContent, "서버가 이 질문을 받지 않았습니다. 같은 문제가 계속되면 관리자에게 알려 주세요.", "서버 거절");
+    eq(logItems().pop().textContent, "서버가 이 질문을 처리할 수 없습니다. 같은 문제가 계속되면 관리자에게 알려 주세요.", "서버 거절");
   });
 
   await scenario("busy-409", async (ctx) => {

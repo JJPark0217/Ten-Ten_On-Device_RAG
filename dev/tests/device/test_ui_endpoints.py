@@ -286,7 +286,7 @@ def test_cancelled_job_payload_has_message():
      "사용이 중지된 단말기입니다. 관리자에게 문의하세요."),
     (JobError.EMPTY_LOCAL_INDEX, None, "EMPTY_LOCAL_INDEX", "단말기에 문서가 없습니다",
      "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결된 상태에서 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
-    (JobError.SERVER_ERROR, None, "SERVER_ERROR", None, "서버가 이 질문을 받지 않았습니다. 같은 문제가 계속되면 관리자에게 알려 주세요."),
+    (JobError.SERVER_ERROR, None, "SERVER_ERROR", None, "서버가 이 질문을 처리할 수 없습니다. 같은 문제가 계속되면 관리자에게 알려 주세요."),
     (JobError.INTERNAL, None, "INTERNAL", None, "질문을 처리하지 못했습니다. 다시 질문해 주세요."),
     (None, None, "INTERNAL", None, "질문을 처리하지 못했습니다. 다시 질문해 주세요."),
 ])
