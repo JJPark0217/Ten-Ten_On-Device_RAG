@@ -228,7 +228,7 @@ def test_record_sync_complete_wiped_clears_state(repo):
     repo.record_sync_complete("d1", 2, 7, wiped=False, now=T0)
     repo.suspend("d1")
     assert repo.get("d1").wipe_required is True
-    assert repo.record_sync_complete("d1", 3, 9, wiped=True, now=T1) is True
+    assert repo.record_sync_complete("d1", 3, 9, wiped=True, now=T1, wipe_seq=1) is True
     rec = repo.get("d1")
     assert rec.wipe_required is False and rec.status == "SUSPENDED"
     assert rec.applied_level is None and rec.synced_db_version is None
@@ -252,7 +252,7 @@ def test_record_sync_complete_validation_and_missing(repo):
         repo.record_sync_complete("d1", 5, 1, wiped=False)
     assert repo.record_sync_complete("d1", None, None, wiped=False, now=T1) is True
     assert repo.record_sync_complete("nope", 1, 1, wiped=False) is False
-    assert repo.record_sync_complete("nope", None, None, wiped=True) is False
+    assert repo.record_sync_complete("nope", None, None, wiped=True, wipe_seq=1) is False
 
 
 def test_repository_does_not_commit(tmp_path, schema_sql):
@@ -273,3 +273,84 @@ def test_get_by_token_hash_never_matches_empty_string_token(conn, repo):
     _active(repo)
     conn.execute("UPDATE devices SET device_token_hash = '' WHERE device_id = 'd1'")
     assert repo.get_by_token_hash("") is None
+
+
+def _suspended_with_token(repo, device_id="d1"):
+    _active(repo, device_id)
+    repo.claim_credential(device_id, "tok-" + device_id)
+    repo.suspend(device_id)
+
+
+def test_suspend_increments_wipe_seq_only_when_token_exists(repo):
+    _active(repo)
+    assert repo.get("d1").wipe_seq == 0
+    repo.suspend("d1")  # 토큰 없음
+    assert repo.get("d1").wipe_seq == 0 and repo.get("d1").wipe_required is False
+    _suspended_with_token(repo, "d2")
+    assert (repo.get("d2").wipe_seq, repo.get("d2").wipe_required) == (1, True)
+
+
+def test_wiped_report_requires_current_wipe_seq(repo):
+    _suspended_with_token(repo)
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=2, now=T1) is False
+    assert repo.get("d1").wipe_required is True
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1, now=T1) is True
+    assert repo.get("d1").wipe_required is False
+
+
+@pytest.mark.parametrize("seq", [None, 0, -1, True, "1"])
+def test_wiped_report_rejects_missing_or_bad_wipe_seq(repo, seq):
+    _suspended_with_token(repo)
+    with pytest.raises(ValueError):
+        repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=seq)
+    assert repo.get("d1").wipe_required is True
+
+
+def test_duplicate_wiped_report_is_ignored(repo):
+    _suspended_with_token(repo)
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1, now=T0) is True
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1, now=T1) is False
+    assert repo.get("d1").synced_at == T0
+
+
+def test_stale_wiped_report_does_not_clear_new_wipe_instruction(repo):
+    """사용 중지 → 삭제 보고 → 재승인 → 재사용 중지 뒤 도착한 첫 삭제의 중복 보고는 새 지시를 지우지 못한다."""
+    _suspended_with_token(repo)
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1) is True
+    repo.approve("d1", "n", 2)
+    repo.suspend("d1")
+    rec = repo.get("d1")
+    assert (rec.wipe_required, rec.wipe_seq) == (True, 2)
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1) is False
+    assert repo.get("d1").wipe_required is True
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=2) is True
+    assert repo.get("d1").wipe_required is False
+
+
+def test_completed_wipe_duplicate_does_not_erase_resynced_state(repo):
+    _suspended_with_token(repo)
+    repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1)
+    repo.approve("d1", "n", 2)
+    repo.record_sync_complete("d1", 2, 9, wiped=False, now=T1)
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1) is False
+    rec = repo.get("d1")
+    assert (rec.applied_level, rec.synced_db_version) == (2, 9)
+
+
+def test_non_wipe_report_ignored_while_wipe_pending_even_if_active(repo):
+    """재승인했지만 삭제 완료 전(ACTIVE이면서 wipe_required=1)에 온 일반 보고는 반영하지 않는다."""
+    _suspended_with_token(repo)
+    repo.approve("d1", "n", 2)
+    rec = repo.get("d1")
+    assert rec.status == "ACTIVE" and rec.wipe_required is True
+    assert repo.record_sync_complete("d1", 2, 9, wiped=False, now=T1) is False
+    assert repo.get("d1").synced_db_version is None
+
+
+def test_schema_rejects_wipe_required_without_seq(conn):
+    repo = DeviceRepository(conn)
+    _active(repo)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE devices SET wipe_required = 1 WHERE device_id = 'd1'")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE devices SET wipe_seq = -1 WHERE device_id = 'd1'")

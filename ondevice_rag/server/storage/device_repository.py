@@ -27,6 +27,7 @@ class DeviceRecord:
     device_token_hash: str | None
     credential_pickup_pending: bool
     wipe_required: bool
+    wipe_seq: int
     synced_db_version: int | None
     synced_at: str | None
     last_seen_at: str | None
@@ -55,6 +56,7 @@ def _to_record(row: sqlite3.Row) -> DeviceRecord:
         device_token_hash=row["device_token_hash"],
         credential_pickup_pending=bool(row["credential_pickup_pending"]),
         wipe_required=bool(row["wipe_required"]),
+        wipe_seq=row["wipe_seq"],
         synced_db_version=row["synced_db_version"],
         synced_at=row["synced_at"],
         last_seen_at=row["last_seen_at"],
@@ -158,13 +160,15 @@ class DeviceRepository:
     def suspend(self, device_id: str) -> bool:
         """ACTIVE만 SUSPENDED로 바꾼다. 토큰은 그대로 둔다.
 
-        토큰이 없는 단말기는 삭제 완료를 보고할 수 없으므로 wipe_required를 올리지 않는다.
+        토큰이 있으면 wipe_required=1로 올리고 wipe_seq(삭제 지시 번호)를 1 올린다. 토큰이 없는 단말기는
+        삭제 완료를 보고할 수 없으므로 wipe_required도 wipe_seq도 올리지 않는다.
         없는 단말기와 이미 중지된 단말기는 모두 False이므로 구분이 필요하면 호출자가 get으로 확인한다.
         """
         cursor = self._connection.execute(
             """UPDATE devices
                SET status = 'SUSPENDED',
-                   wipe_required = CASE WHEN device_token_hash IS NULL THEN 0 ELSE 1 END
+                   wipe_required = CASE WHEN device_token_hash IS NULL THEN 0 ELSE 1 END,
+                   wipe_seq = CASE WHEN device_token_hash IS NULL THEN wipe_seq ELSE wipe_seq + 1 END
                WHERE device_id = ? AND status = 'ACTIVE'""",
             (device_id,),
         )
@@ -184,26 +188,33 @@ class DeviceRepository:
         synced_db_version: int | None,
         wiped: bool,
         now: str | None = None,
+        wipe_seq: int | None = None,
     ) -> bool:
         """동기화 완료 보고를 기록한다.
 
-        wiped=True이면 단말기 DB가 비었으므로 applied_level·synced_db_version을 비우고
-        wipe_required를 0으로 한다(전달된 값은 무시). SUSPENDED 단말기의 wiped=False 보고는 반영하지 않는다.
+        wiped=True는 삭제 완료 보고다. 보고한 wipe_seq가 현재 삭제 지시 번호와 같고 wipe_required=1일 때만
+        적용한다(applied_level·synced_db_version을 비우고 wipe_required=0, 전달된 두 값은 무시).
+        번호가 다르거나 이미 완료된 낡은·중복 보고는 False이며 아무것도 바꾸지 않는다(서비스는 204로 멱등 처리).
+        wiped=True에 wipe_seq가 없거나 1 미만이면 ValueError.
+        wiped=False는 ACTIVE이고 wipe_required=0일 때만 반영한다(삭제 지시 중이거나 사용 중지인 단말기의 보고는 무시).
+        남는 한계: 삭제 완료로 wipe_required가 0이 된 뒤 늦게 도착한 wiped=False 보고는 구분하지 못한다.
         """
         _check_level(applied_level, allow_none=True)
         stamp = now or _now()
         if wiped:
+            if isinstance(wipe_seq, bool) or not isinstance(wipe_seq, int) or wipe_seq < 1:
+                raise ValueError("wiped=True 보고에는 1 이상의 wipe_seq가 필요합니다.")
             cursor = self._connection.execute(
                 """UPDATE devices
                    SET applied_level = NULL, synced_db_version = NULL, synced_at = ?, wipe_required = 0
-                   WHERE device_id = ?""",
-                (stamp, device_id),
+                   WHERE device_id = ? AND wipe_required = 1 AND wipe_seq = ?""",
+                (stamp, device_id, wipe_seq),
             )
         else:
             cursor = self._connection.execute(
                 """UPDATE devices
                    SET applied_level = ?, synced_db_version = ?, synced_at = ?
-                   WHERE device_id = ? AND status = 'ACTIVE'""",
+                   WHERE device_id = ? AND status = 'ACTIVE' AND wipe_required = 0""",
                 (applied_level, synced_db_version, stamp, device_id),
             )
         return cursor.rowcount == 1
