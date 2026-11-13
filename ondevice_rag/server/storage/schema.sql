@@ -5,7 +5,7 @@
 *    예: conn.execute("PRAGMA journal_mode = WAL")
 */
 
-PRAGMA foreign_keys = ON; -- 외래키(FK) 제약 검사
+PRAGMA foreign_keys = ON; -- 참고: initialize_database가 스크립트를 트랜잭션 안에서 실행하므로 이 줄은 효과가 없다. FK 검사는 연결마다 켜야 하며 connect_database가 켠다
 
 CREATE TABLE IF NOT EXISTS access_levels (
     level INTEGER PRIMARY KEY CHECK (level BETWEEN 1 AND 3),
@@ -33,11 +33,9 @@ CREATE TABLE IF NOT EXISTS documents (
     UNIQUE (doc_name, version)
 );
 
--- documents 테이블에 대한 2개 인덱스
+-- documents 테이블의 인덱스. (doc_name, version)은 UNIQUE 제약이 이미 인덱스를 만들므로 따로 만들지 않는다
 CREATE INDEX IF NOT EXISTS idx_documents_status_level
     ON documents(status, access_level);
-CREATE INDEX IF NOT EXISTS idx_documents_name_version
-    ON documents(doc_name, version);
 
 CREATE TABLE IF NOT EXISTS db_versions (
     version INTEGER PRIMARY KEY, -- 현재 DB 버전 = MAX(version)
