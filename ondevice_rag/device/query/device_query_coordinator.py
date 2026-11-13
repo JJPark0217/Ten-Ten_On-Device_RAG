@@ -8,6 +8,9 @@
       ├─ 내부망(INTERNAL): _ask_server ─ 제출 후 1초마다 조회, 30초 제한(초기값, 제출 직전부터 잰다)
       │     ├─ 연결 끊김·시간 초과: "서버 연결이 끊겨 단말기에서 답변합니다" 알림 후 같은 질문을 오프라인 처리
       │     │   (서버가 늦은 것이면, 즉 제한 시간이 지났거나 조회가 시간 초과면 서버 작업을 먼저 취소한다)
+      │     ├─ 서버가 지금 답할 수 없다는 응답(429·5xx, 조회 중 404): "서버가 지금 답할 수 없어 단말기에서
+      │     │   답변합니다" 알림 후 같은 질문을 오프라인 처리. 로그는 WARNING(응답 상태·코드). 조회 중이고 404가
+      │     │   아니면 서버 작업을 먼저 취소한다(ISS-147 ⑥, 11-14 결정)
       │     └─ 403 DEVICE_SUSPENDED: 단말기 상태를 SUSPENDED로 저장하고 DeviceNotActive(저장에 실패해도 알린다)
       └─ 오프라인(OFFLINE·OFFLINE_LOCKED): _answer_offline
             읽기 잠금 안에서 검색 범위 계산 → 문서가 없으면 EmptyLocalIndex → 파이프라인 실행.
@@ -17,7 +20,9 @@
     DeviceNotActive   승인 대기·사용 중지. 화면이 안내 팝업을 띄운다
     EmptyLocalIndex   단말기에 쓸 문서가 없다(첫 동기화 전 포함, ISS-107). '단말기에 문서가 없습니다' 팝업
     QueryCancelled    사용자가 취소했다. 이력은 남기지 않는다
-    ServerApiError    서버가 거절했다(5xx 등). 오프라인으로 넘기지 않는다(device/models.py의 예외 구분)
+    ServerApiError    서버가 거절했는데 단말기에서 답해도 풀리지 않는 경우(401 TOKEN_INVALID, 422 등 4xx,
+                      2xx인데 본문을 해석하지 못함). 오프라인으로 넘기지 않는다(device/models.py의 예외 구분).
+                      429·5xx·조회 중 404는 오프라인으로 넘기므로 여기로 올라오지 않는다
     처리 실패         status=FAILED(최종 모드 ERROR) 결과를 돌려준다. 경우와 결과의 처리 주체·운용 모드:
                       - 단말기 상태·운용 모드를 읽지 못함(sqlite3.Error): DEVICE·OFFLINE(모드를 정하기 전이라)
                       - 권한 등급·검색 범위를 만들지 못함(sqlite3.Error, 깨진 db_version 등의 ValueError·
@@ -64,6 +69,7 @@ from ondevice_rag.device.models import (
     DeviceNotActive,
     DeviceRejected,
     EmptyLocalIndex,
+    ServerApiError,
     ServerTimeout,
     ServerUnreachable,
 )
@@ -89,9 +95,34 @@ from ondevice_rag.ragcore.domain.objects import AbstainNotice, QueryResult, Reso
 logger = logging.getLogger(__name__)
 
 SWITCH_NOTICE = "서버 연결이 끊겨 단말기에서 답변합니다"
+SERVER_UNAVAILABLE_NOTICE = "서버가 지금 답할 수 없어 단말기에서 답변합니다"
 SERVER_TIMEOUT_S = 30.0     # device.server_timeout_s 초기값 (6.3절)
 POLL_INTERVAL_S = 1.0       # 서버 작업 조회 주기 (5.6절)
 _FIRST_STAGE = "analyze"    # 오프라인 처리의 첫 단계 키(파이프라인이 다음 단계를 알린다)
+
+
+def server_cannot_answer(error: ServerApiError, *, polling: bool) -> bool:
+    """서버에는 닿았지만 지금 이 질문에 답할 수 없다는 응답인지(ISS-147 ⑥). 참이면 단말기에서 처리한다.
+
+    429(서버가 받을 수 없음), 500~599(서버 쪽 문제, 503 미조립·종료 중 포함), 결과 조회 중 404(서버 재시작으로
+    작업이 사라짐). 403 DEVICE_SUSPENDED, 401·422 등 그 밖의 4xx, 2xx 본문 해석 실패는 단말기에서 답해도
+    풀리지 않거나 드러나야 할 결함이라 거짓이다.
+    """
+    if isinstance(error, DeviceRejected):
+        return False
+    status = error.status
+    if not isinstance(status, int) or isinstance(status, bool):
+        return False
+    return status == 429 or 500 <= status <= 599 or (polling and status == 404)
+
+
+class ServerCannotAnswer(Exception):
+    """서버가 지금 답할 수 없다는 응답을 보냈다(server_cannot_answer). ask()가 같은 질문을 단말기에서 처리한다."""
+
+    def __init__(self, error: ServerApiError, where: str) -> None:
+        super().__init__(f"{where}: {error}")
+        self.error = error
+        self.where = where
 
 
 class QueryCancelled(Exception):
@@ -240,6 +271,11 @@ class DeviceQueryCoordinator:
                     logger.info("서버 질의를 단말기 처리로 전환합니다: %s", e)
                     self.progress.notify(SWITCH_NOTICE)
                     return self._answer_offline(question, asked_at, True, OperatingMode.OFFLINE)
+                except ServerCannotAnswer as e:            # 서버는 닿지만 지금 답할 수 없음(429·5xx·조회 중 404)
+                    self._raise_if_cancelled()
+                    logger.warning("서버가 질문에 답할 수 없어 단말기 처리로 전환합니다: %s", e)
+                    self.progress.notify(SERVER_UNAVAILABLE_NOTICE)
+                    return self._answer_offline(question, asked_at, True, OperatingMode.OFFLINE)
                 except DeviceRejected:                     # 403 DEVICE_SUSPENDED: 질문 사이에 사용 중지됨
                     self._save_suspended()
                     raise DeviceNotActive(DeviceStatus.SUSPENDED) from None
@@ -262,11 +298,18 @@ class DeviceQueryCoordinator:
 
         제한 시간은 제출 직전부터 잰다(제출 응답이 늦은 시간도 사용자가 기다린 시간이다). 조회가 시간 초과
         (ServerTimeout)면 서버는 닿지만 느린 것이므로(5.6절 GPU 과부하) 작업을 취소한 뒤 그대로 올린다.
+        서버가 지금 답할 수 없다는 응답이면 ServerCannotAnswer로 바꿔 올린다. 조회 중이고 404가 아니면 작업이
+        서버에 남아 있을 수 있으므로 먼저 취소한다.
         """
         self._raise_if_cancelled()
         self.progress.set_stage(STAGE_SUBMIT)
         deadline = self._clock() + self.server_timeout_s
-        job_id = self.server.submit_query(question, uuid.uuid4().hex).job_id
+        try:
+            job_id = self.server.submit_query(question, uuid.uuid4().hex).job_id
+        except ServerApiError as e:
+            if server_cannot_answer(e, polling=False):
+                raise ServerCannotAnswer(e, "제출") from e
+            raise
         while True:
             if self._cancel.is_set():
                 self._cancel_server_job(job_id)
@@ -276,6 +319,12 @@ class DeviceQueryCoordinator:
             except ServerTimeout:
                 self._cancel_server_job(job_id)
                 raise
+            except ServerApiError as e:
+                if not server_cannot_answer(e, polling=True):
+                    raise
+                if e.status != 404:                           # 404면 작업이 이미 없다
+                    self._cancel_server_job(job_id)
+                raise ServerCannotAnswer(e, "조회") from e
             self.progress.set_stage(reply.stage)
             if reply.status is not QueryJobStatus.RUNNING:
                 self._raise_if_cancelled()                    # 조회하는 동안 취소했으면 결과를 버린다

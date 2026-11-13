@@ -18,10 +18,12 @@ from ondevice_rag.device.models import (
     ServerUnreachable,
 )
 from ondevice_rag.device.query.device_query_coordinator import (
+    SERVER_UNAVAILABLE_NOTICE,
     SWITCH_NOTICE,
     DeviceQueryCoordinator,
     QueryCancelled,
     result_from_body,
+    server_cannot_answer,
 )
 from ondevice_rag.device.query.query_progress import QueryProgress
 from ondevice_rag.device.storage.offline_history_repository import OfflineHistoryRepository
@@ -35,6 +37,7 @@ from ondevice_rag.ragcore.domain.api_schemas import (
 from ondevice_rag.ragcore.domain.enums import (
     AbstainReason,
     DeviceStatus,
+    ErrorCode,
     FinalProcessingMode,
     OperatingMode,
     ProcessedBy,
@@ -418,12 +421,105 @@ def test_403이면_SUSPENDED로_저장하고_DeviceNotActive(connect, where):
     assert pipeline.calls == [] and history_rows(connect) == []
 
 
-def test_서버가_거절한_오류는_단말기로_넘기지_않는다(connect):
-    server = FakeServer(polls=[ServerApiError(500, None, "내부 오류")])
-    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
-    with pytest.raises(ServerApiError):
+@pytest.mark.parametrize("where, error", [
+    ("submit", ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")),
+    ("poll", ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")),
+    ("submit", ServerApiError(422, ErrorCode.INVALID_INPUT, "본문")),
+    ("submit", ServerApiError(404, None, "Not Found")),        # 제출 때 404(질의 API 없음)는 넘기지 않는다
+    ("poll", ServerApiError(400, None, "잘못된 요청")),
+    ("poll", ServerApiError(200, None, "응답 본문을 해석할 수 없습니다")),   # 계약이 어긋난 결함은 드러낸다
+])
+def test_단말기에서_답해도_풀리지_않는_거절은_넘기지_않는다(connect, where, error):
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None)
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    with pytest.raises(ServerApiError) as e:
         c.ask("질문")
-    assert pipeline.calls == []
+    assert e.value is error
+    assert pipeline.calls == [] and history_rows(connect) == []
+    assert progress.snapshot().notice is None and server.cancelled == []
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+@pytest.mark.parametrize("where", ["submit", "poll"])
+def test_서버가_지금_답할_수_없으면_같은_질문을_단말기에서_처리한다(connect, caplog, where, status):
+    error = ServerApiError(status, None, "서버 오류")
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None)
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
+        result = c.ask("질문")
+    assert pipeline.calls[0][0] == "질문"
+    assert result.status is QueryStatus.ANSWERED
+    assert result.processed_by is ProcessedBy.DEVICE and result.operating_mode is OperatingMode.OFFLINE
+    assert progress.snapshot().notice == SERVER_UNAVAILABLE_NOTICE != SWITCH_NOTICE
+    assert history_rows(connect)[0]["switched_to_offline"] == 1
+    # 조회 중이면 작업이 서버에 남아 있을 수 있어 취소한다. 제출이 거절됐으면 작업이 없다
+    assert server.cancelled == (["job-1"] if where == "poll" else [])
+    [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
+    assert record.levelno == logging.WARNING and str(status) in record.getMessage()
+
+
+def test_조회_중_404면_작업이_사라진_것이라_취소하지_않고_단말기에서_처리한다(connect):
+    server = FakeServer(polls=[RUNNING, ServerApiError(404, ErrorCode.NOT_FOUND, "질의 작업이 없습니다")])
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    result = c.ask("질문")
+    assert server.poll_count == 2 and server.cancelled == []
+    assert result.processed_by is ProcessedBy.DEVICE and pipeline.calls
+    assert progress.snapshot().notice == SERVER_UNAVAILABLE_NOTICE
+
+
+def test_서버_오류_뒤_작업_취소가_실패해도_단말기에서_처리한다(connect, caplog):
+    server = FakeServer(polls=[ServerApiError(503, None, "종료 중")], cancel_error=ServerUnreachable("끊김"))
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    with caplog.at_level(logging.WARNING):
+        result = c.ask("질문")
+    assert result.processed_by is ProcessedBy.DEVICE and pipeline.calls
+    assert "취소하지 못했습니다" in caplog.text
+
+
+@pytest.mark.parametrize("where", ["submit", "poll"])
+def test_서버_오류로_넘기기_전에_취소를_확인한다(connect, where):
+    holder = {}
+    progress = QueryProgress()
+    error = ServerApiError(503, None, "미조립")
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None,
+                        on_submit=(lambda: holder["c"].cancel()) if where == "submit" else None,
+                        on_poll=(lambda n: holder["c"].cancel()) if where == "poll" else None)
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    holder["c"] = c
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert progress.snapshot().notice is None           # 전환 알림을 띄우지 않는다
+    assert pipeline.calls == [] and history_rows(connect) == []
+    # 조회 중이었으면 사용자가 취소했어도 서버 작업을 남겨 두지 않는다(서버 풀·단말기별 상한을 비운다)
+    assert server.cancelled == (["job-1"] if where == "poll" else [])
+
+
+@pytest.mark.parametrize("status, polling, expected", [
+    (429, False, True), (429, True, True),
+    (500, False, True), (503, True, True), (599, False, True),
+    (404, True, True), (404, False, False),
+    (400, True, False), (401, True, False), (409, False, False), (422, False, False),
+    (499, True, False), (600, True, False), (200, True, False), (302, False, False),
+])
+def test_서버가_답할_수_없는_응답의_판정(status, polling, expected):
+    assert server_cannot_answer(ServerApiError(status, None, "x"), polling=polling) is expected
+
+
+@pytest.mark.parametrize("status", [None, True, "503"])
+def test_상태가_정수가_아니면_답할_수_없는_응답으로_보지_않는다(status):
+    error = ServerApiError(500, None, "x")
+    error.status = status
+    assert server_cannot_answer(error, polling=True) is False
+
+
+def test_403_사용_중지는_답할_수_없는_응답으로_보지_않는다():
+    assert server_cannot_answer(DeviceRejected("중지"), polling=True) is False
+    rejected = DeviceRejected("중지")
+    rejected.status = 503                                # 상태가 무엇이든 사용 중지가 먼저다
+    assert server_cannot_answer(rejected, polling=False) is False
 
 
 def test_서버_작업이_실패로_끝나면_그_결과를_돌려준다(connect):
