@@ -197,7 +197,8 @@ class DeviceRepository:
         번호가 다르거나 이미 완료된 낡은·중복 보고는 False이며 아무것도 바꾸지 않는다(서비스는 204로 멱등 처리).
         wiped=True에 wipe_seq가 없거나 1 미만이면 ValueError.
         wiped=False는 ACTIVE이고 wipe_required=0일 때만 반영한다(삭제 지시 중이거나 사용 중지인 단말기의 보고는 무시).
-        남는 한계: 삭제 완료로 wipe_required가 0이 된 뒤 늦게 도착한 wiped=False 보고는 구분하지 못한다.
+        남는 한계: 사용 중지 전에 보낸 wiped=False 요청 하나가 지연된 채 삭제 완료와 재승인까지 모두 끝난 뒤에야
+        도착하면 구분하지 못한다(보고에 번호가 없다). 재승인 직후 단말기가 바로 동기화를 보고하므로 값이 곧 덮인다.
         """
         _check_level(applied_level, allow_none=True)
         stamp = now or _now()
