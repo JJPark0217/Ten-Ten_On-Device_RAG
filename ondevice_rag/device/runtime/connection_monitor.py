@@ -230,6 +230,7 @@ class ConnectionMonitor:
                     server_db_version=reply.server_db_version,
                     sync_required=reply.sync_required,
                     wipe_required=reply.wipe_required,
+                    wipe_seq=reply.wipe_seq,
                     results_ready=reply.results_ready,
                 )
             changed = self._swap(new)
@@ -297,6 +298,7 @@ class ConnectionMonitor:
             reachable=False,
             sync_required=False,
             wipe_required=False,
+            wipe_seq=0,
             results_ready=False,
         )
 
