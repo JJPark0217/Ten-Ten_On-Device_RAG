@@ -144,7 +144,7 @@ def test_running_job_shows_progress_and_blocks_next_question(threads):
     (DeviceNotActive(DeviceStatus.PENDING), JobError.DEVICE_NOT_ACTIVE, DeviceStatus.PENDING),
     (DeviceNotActive(DeviceStatus.SUSPENDED), JobError.DEVICE_NOT_ACTIVE, DeviceStatus.SUSPENDED),
     (EmptyLocalIndex(), JobError.EMPTY_LOCAL_INDEX, None),
-    (ServerApiError(500, None, "서버 오류"), JobError.SERVER_ERROR, None),
+    (ServerApiError(401, None, "토큰이 맞지 않습니다"), JobError.SERVER_ERROR, None),   # 429·5xx는 coordinator가 넘긴다
     (RuntimeError("예상 못 한 오류"), JobError.INTERNAL, None),
 ])
 def test_errors_become_job_errors(threads, error, code, status):

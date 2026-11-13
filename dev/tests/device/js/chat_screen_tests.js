@@ -514,7 +514,7 @@
     await askAndFinish(ctx, "비상 정지 절차는?", [F.job_empty]);
     check(visible($("#dialog")), "안내 창");
     eq([$("#dialog-title").textContent, $("#dialog-text").textContent],
-       ["단말기에 문서가 없습니다", "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결되면 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."], "안내 문구");
+       ["단말기에 문서가 없습니다", "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결된 상태에서 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."], "안내 문구");
     check(!$('[data-role="loading"]') && $$(".u").length === 1, "로딩 말풍선만 사라지고 질문은 남는다");
     const ok = $("#dialog-acts button");
     eq([ok.textContent, ok.className], ["확인", "btn pri"], "확인 버튼");
@@ -535,7 +535,7 @@
   await scenario("server-error", async (ctx) => {
     await started(ctx);
     await askAndFinish(ctx, "질문", [F.job_server_error]);
-    eq(logItems().pop().textContent, "서버가 질문을 처리하지 못했습니다. 잠시 뒤 다시 질문해 주세요.", "서버 거절");
+    eq(logItems().pop().textContent, "서버가 이 질문을 받지 않았습니다. 같은 문제가 계속되면 관리자에게 알려 주세요.", "서버 거절");
   });
 
   await scenario("busy-409", async (ctx) => {

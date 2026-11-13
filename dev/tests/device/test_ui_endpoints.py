@@ -285,8 +285,8 @@ def test_cancelled_job_payload_has_message():
     (JobError.DEVICE_NOT_ACTIVE, DeviceStatus.SUSPENDED, "DEVICE_NOT_ACTIVE", "사용이 중지된 단말기입니다",
      "사용이 중지된 단말기입니다. 관리자에게 문의하세요."),
     (JobError.EMPTY_LOCAL_INDEX, None, "EMPTY_LOCAL_INDEX", "단말기에 문서가 없습니다",
-     "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결되면 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
-    (JobError.SERVER_ERROR, None, "SERVER_ERROR", None, "서버가 질문을 처리하지 못했습니다. 잠시 뒤 다시 질문해 주세요."),
+     "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결된 상태에서 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
+    (JobError.SERVER_ERROR, None, "SERVER_ERROR", None, "서버가 이 질문을 받지 않았습니다. 같은 문제가 계속되면 관리자에게 알려 주세요."),
     (JobError.INTERNAL, None, "INTERNAL", None, "질문을 처리하지 못했습니다. 다시 질문해 주세요."),
     (None, None, "INTERNAL", None, "질문을 처리하지 못했습니다. 다시 질문해 주세요."),
 ])
@@ -299,9 +299,9 @@ def test_error_job_payload(error, status, code, title, message):
 
 
 @pytest.mark.parametrize("at, message", [
-    (None, "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결되면 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
+    (None, "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결된 상태에서 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
     (view(db_version=None, synced_at=None, access_level=None),
-     "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결되면 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
+     "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결된 상태에서 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
     (view(db_version=None, synced_at=None, access_level=None, offline_locked=True,
           operating_mode=OperatingMode.OFFLINE_LOCKED),
      "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 오프라인 모드 고정을 풀고 서버에 연결되면 위쪽의 "
@@ -309,7 +309,7 @@ def test_error_job_payload(error, status, code, title, message):
     (view(), "이 단말기의 권한 등급으로 볼 수 있는 문서가 단말기에 없습니다. 관리자에게 문의하세요."),
     (view(offline_locked=True), "이 단말기의 권한 등급으로 볼 수 있는 문서가 단말기에 없습니다. 관리자에게 문의하세요."),
     (view(settings_ok=False, db_version=None),
-     "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결되면 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
+     "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결된 상태에서 위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요."),
 ])
 def test_empty_index_message_depends_on_device_state(at, message):
     # '문서 없음'은 첫 동기화 전에도, 동기화했지만 권한 등급에 맞는 문서가 0건일 때도 난다. 고정 중이면 고정부터 풀어야 한다
