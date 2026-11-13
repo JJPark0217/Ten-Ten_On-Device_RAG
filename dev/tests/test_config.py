@@ -97,6 +97,33 @@ def test_new_local_only_null_key_is_retained(tmp_path):
     assert config["device"]["server_url"] is None
 
 
+def test_null_local_key_absent_from_base_in_existing_section_is_retained(tmp_path):
+    # 양쪽에 있는 섹션 안에서, base에 없는 키를 local이 null로 둔 경우 _merge의 null 분기를 거친다
+    _write(tmp_path / "config.yaml", "server:\n  query_workers: 2\n")
+    _write(tmp_path / "config.local.yaml", "server:\n  https_port:\n")
+
+    config = load_config(tmp_path)
+
+    assert config["server"] == {"query_workers": 2, "https_port": None}
+
+
+def test_comment_only_local_config_keeps_base(tmp_path):
+    _write(tmp_path / "config.yaml", "server:\n  query_workers: 2\n")
+    _write(tmp_path / "config.local.yaml", "# 예시 파일을 복사해 전부 주석 처리함\n")
+
+    config = load_config(tmp_path)
+
+    assert config == {"server": {"query_workers": 2}}
+
+
+def test_missing_local_config_returns_base(tmp_path):
+    _write(tmp_path / "config.yaml", "server:\n  query_workers: 2\n")
+
+    config = load_config(tmp_path)
+
+    assert config == {"server": {"query_workers": 2}}
+
+
 def test_missing_base_config_raises_file_not_found(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_config(tmp_path)
