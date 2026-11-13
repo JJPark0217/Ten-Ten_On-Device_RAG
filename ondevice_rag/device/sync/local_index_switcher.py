@@ -199,7 +199,8 @@ class LocalIndexSwitcher:
 
         호출 쪽(D-22): plan.full_resync일 때만 한 번 부르고, 같은 이름을 모든 stage_document(..., collection=name)와
         commit_switch(plan, new_collection=name)에 넘긴다. now는 보통 넘기지 않는다. 스테이징이 실패하면 discard 뒤 다음
-        시도에서 다시 부른다(이름을 저장·재사용하지 않는다). 이 메서드의 예외는 계획을 받은 뒤의 실패라 sync_fail_count +1.
+        시도에서 다시 부른다(이름을 저장·재사용하지 않는다). 이 메서드의 예외는 계획을 받은 뒤의 실패라
+        sync_fail_count +1(단 SQLite busy 같은 일시적 실패는 세지 않는다. 분류는 device_sync_agent.is_counted_failure).
         vector_store 없이 만든 인스턴스면 DB를 건드리기 전에 RuntimeError.
         """
         if self._vector_store is None:
@@ -524,7 +525,9 @@ class LocalIndexSwitcher:
 
         호출 쪽(D-22): 규칙 파일 저장(6단계)이 끝난 뒤에만 부른다(rules_version이 파일보다 앞서면 안 된다). 성공하면
         sync_fail_count가 0이 된다. 실패하면 건드리지 않으므로 호출 쪽이 정리 뒤 +1한다(+1은 계획을 받은 뒤의 스테이징·
-        전환 실패만 센다). 전체 재동기화가 성공하면 check_integrity()를 다시 부른다(writing() 밖에서). 커밋 뒤 호출 쪽이 예외로
+        전환 실패 중 단말기 상태·계약 문제만 센다. 연결·인증·서버 5xx·SQLite busy는 세지 않는다.
+        device_sync_agent.is_counted_failure). 전체 재동기화가 성공하면 check_integrity()를 다시 부른다(writing() 밖에서).
+        커밋 뒤 호출 쪽이 예외로
         실패로 보더라도(KeyboardInterrupt 등) 다음 discard는 STAGED가 없어 무동작이고, 새 활성 컬렉션은 지워지지 않으며,
         다음 계획은 빈 계획이라 안전하다.
         """
@@ -910,7 +913,10 @@ class LocalIndexSwitcher:
               traceback을 남기고, 판정이 이미 정해졌으므로 남은 문서는 세지 않는다(같은 원인의 시간 초과를 문서 수만큼
               기다리지 않게). 일시적 오류였다면 비용은 불필요한 전체 재동기화 한 번이다(설계서 10.7절 기준 chunk 2만
               개에서 전송 30.6MB, 반영 24.9초). Chroma 자체가 죽었다면 전체 재동기화도 같은 곳에 쓰다 실패하므로
-              동기화를 시도할 때마다 실패만 되풀이될 수 있다(재시도 후 판정은 팀 확인 사항).
+              동기화를 시도할 때마다 실패만 되풀이될 수 있다(D-22에서 재시도 없이 유지하기로 함. 실제 Chroma 측정 뒤
+              다시 판단). 쓰기는 되고 세기만 실패하면 전체 재동기화가 성공해도 다시 한 검사가 손상이므로, D-22는 이를
+              SyncSummary.integrity_damaged_after=True로 알리고 D-21은 고쳐지지 않은 손상으로 보고 백오프한다(곧바로 다시
+              돌면 전체 재동기화가 끝없이 반복된다).
         손상으로 보지 않는 것:
             - ACTIVE 문서가 0개(처음 실행, 활성 컬렉션만 있고 문서 없음 포함).
             - STAGED·REMOVING 행. 미완료 정리(D-27)와 정리(D-26)가 맡는다.
