@@ -1,19 +1,22 @@
-"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v3 5.5절). 지금은 S-21 request_registration만 있다.
+"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v3 5.5절). 지금은 S-21 request_registration, S-23 issue_credential이 있다.
 
 규칙
 - 인스턴스는 요청 하나가 쓰는 연결 하나에 묶인다(요청마다 새로 만든다). 연결은
   ragcore.database.connect_database로 만든 것이어야 한다(row_factory=sqlite3.Row 필요).
 - 공개 메서드 하나가 트랜잭션 하나다. 성공하면 commit, 예외면 rollback한 상태로 돌아온다.
-  같은 연결에 다른 쓰기를 이어 붙이려면 이 점을 전제로 해야 한다.
+  같은 연결에 다른 쓰기를 이어 붙이려면 이 점을 전제로 해야 한다. 열린 트랜잭션이 있는 연결로 부르면
+  호출자의 미커밋 쓰기까지 지우게 되므로 RuntimeError로 거부한다.
 - 비밀값 원문과 해시는 로그·예외 메시지에 넣지 않는다.
 """
 from __future__ import annotations
 
 import hmac
 import re
+import secrets
 import sqlite3
 import uuid
 
+from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse
 from ondevice_rag.ragcore.domain.enums import DeviceStatus
 from ondevice_rag.server.devices.credential_hash import hash_credential
 from ondevice_rag.server.storage.device_repository import DeviceRepository
@@ -26,6 +29,10 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 class RegistrationSecretMismatch(Exception):
     """이미 등록된 device_id에 다른 reg_secret으로 등록을 요청했다. 라우트가 401 TOKEN_INVALID로 바꾼다."""
+
+
+class DeviceNotRegistered(Exception):
+    """등록되지 않은 device_id. 라우트가 404 NOT_FOUND로 바꾼다."""
 
 
 def _check_device_id(device_id: object) -> str:
@@ -81,6 +88,7 @@ class DeviceRegistryService:
         device_id = _check_device_id(device_id)
         name = _check_device_name(device_name)
         secret_hash = hash_credential(_check_reg_secret(reg_secret))
+        self._require_clean_connection()
         try:
             record, created = self._devices.register(device_id, name, secret_hash)
             if not created and not hmac.compare_digest(record.reg_secret_hash, secret_hash):
@@ -92,3 +100,51 @@ class DeviceRegistryService:
             self._connection.rollback()
             raise
         return DeviceStatus(record.status)
+
+    def issue_credential(self, device_id: str, reg_secret: str) -> CredentialResponse:
+        """토큰을 수령한다(POST /devices/{device_id}/credential). 승인 뒤 첫 수령에서만 토큰 원문을 준다.
+
+        - 승인 전(PENDING)·사용 중지(SUSPENDED)·이미 수령한 ACTIVE: 상태만 돌려주고 토큰은 없다.
+          (이미 수령했는데 단말기가 토큰을 잃었다면 이 요청으로는 복구할 수 없다. reset_credential로
+          수령 대기를 되돌리는 관리 경로는 아직 설계에 없다.)
+        - 승인 뒤 첫 수령: 토큰 생성 → claim_credential(해시만 저장) → commit 성공 → 원문 반환 순서다.
+          commit이 실패하면 rollback하고 예외를 올리며 원문은 어디에도 나가지 않는다. 반대로 commit은
+          됐는데 응답이 단말기에 닿지 못하면 토큰을 잃는다.
+        - 동시에 불러도 claim_credential의 조건부 UPDATE 덕에 한 요청만 토큰을 받는다. 진 요청은 다시 읽은
+          실제 상태를 토큰 없이 돌려준다. 조회는 잠금 없이 하고 UPDATE가 트랜잭션의 첫 문장이라 쓰기 잠금은
+          busy 대기(연결의 timeout)로 잡힌다. 대기가 끝나면 OperationalError가 그대로 올라온다.
+        등록되지 않은 device_id는 DeviceNotRegistered, 비밀값이 다르면 RegistrationSecretMismatch,
+        형식 오류는 ValueError.
+        """
+        device_id = _check_device_id(device_id)
+        secret_hash = hash_credential(_check_reg_secret(reg_secret))
+        self._require_clean_connection()
+        try:
+            record = self._devices.get(device_id)
+            if record is None:
+                raise DeviceNotRegistered(f"device_id {device_id}는 등록되어 있지 않습니다.")
+            if not hmac.compare_digest(record.reg_secret_hash, secret_hash):
+                raise RegistrationSecretMismatch(
+                    f"device_id {device_id}의 등록 비밀값이 일치하지 않습니다."
+                )
+            status = DeviceStatus(record.status)
+            if status is DeviceStatus.ACTIVE and record.credential_pickup_pending:
+                token = secrets.token_urlsafe(32)
+                if self._devices.claim_credential(device_id, hash_credential(token)):
+                    self._connection.commit()
+                    return CredentialResponse(status=DeviceStatus.ACTIVE, device_token=token)
+                # 조회와 UPDATE 사이에 다른 요청이 먼저 수령했거나 상태가 바뀌었다. 실제 상태를 다시 읽는다.
+                self._connection.rollback()
+                latest = self._devices.get(device_id)
+                if latest is None:
+                    raise DeviceNotRegistered(f"device_id {device_id}는 등록되어 있지 않습니다.")
+                status = DeviceStatus(latest.status)
+            self._connection.rollback()  # 읽기만 했다. 열린 트랜잭션이 남지 않게 한다
+            return CredentialResponse(status=status)
+        except BaseException:
+            self._connection.rollback()
+            raise
+
+    def _require_clean_connection(self) -> None:
+        if self._connection.in_transaction:
+            raise RuntimeError("열린 트랜잭션이 있는 연결로는 호출할 수 없습니다.")
