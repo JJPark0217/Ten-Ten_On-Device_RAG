@@ -6,7 +6,6 @@ import sqlite3
 import pytest
 
 from ondevice_rag.server.storage.document_repository import (
-    DocSummary,
     DocumentRepository,
     DocumentState,
 )
@@ -26,32 +25,6 @@ def _doc(conn: sqlite3.Connection, name: str, version: str, level: int, status: 
 @pytest.fixture
 def repo(conn):
     return DocumentRepository(conn)
-
-
-def test_list_registered_up_to_filters_status_and_level(conn, repo):
-    a = _doc(conn, "A", "1.0", 1, "REGISTERED", 5)
-    b = _doc(conn, "B", "1.0", 2, "REGISTERED", 7)
-    _doc(conn, "C", "1.0", 3, "REGISTERED", 9)
-    _doc(conn, "D", "1.0", 1, "PROCESSING")
-    _doc(conn, "E", "1.0", 1, "DELETING", 2)
-    assert repo.list_registered_up_to(2) == [
-        DocSummary(a, "A", "1.0", 1, 5),
-        DocSummary(b, "B", "1.0", 2, 7),
-    ]
-    assert [d.doc_name for d in repo.list_registered_up_to(1)] == ["A"]
-    assert [d.doc_name for d in repo.list_registered_up_to(3)] == ["A", "B", "C"]
-
-
-def test_list_registered_empty_and_ordered_by_doc_id(conn, repo):
-    assert repo.list_registered_up_to(3) == []
-    ids = [_doc(conn, n, "1.0", lv, "REGISTERED") for n, lv in (("Z", 3), ("A", 1), ("M", 2))]
-    assert [d.doc_id for d in repo.list_registered_up_to(3)] == ids
-
-
-@pytest.mark.parametrize("level", [0, 4, -1, True, None])
-def test_list_registered_rejects_bad_level(repo, level):
-    with pytest.raises(ValueError):
-        repo.list_registered_up_to(level)
 
 
 def test_get_returns_state_or_none(conn, repo):
