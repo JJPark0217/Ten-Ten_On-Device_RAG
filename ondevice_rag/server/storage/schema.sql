@@ -109,4 +109,8 @@ CREATE TABLE IF NOT EXISTS server_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
--- admin_password_hash, admin_password_salt, embedding_model_id, rules_version, stale_warning_days
+/* [server_settings에 들어가는 key 목록]
+* admin_password_hash, admin_password_salt,
+* embedding_model_id, rules_version,
+* stale_warning_days
+*/
