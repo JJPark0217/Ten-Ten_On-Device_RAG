@@ -165,7 +165,9 @@ class JobError(str, Enum):
 
     DEVICE_NOT_ACTIVE = "DEVICE_NOT_ACTIVE"   # 승인 대기·사용 중지(DeviceNotActive)
     EMPTY_LOCAL_INDEX = "EMPTY_LOCAL_INDEX"   # 단말기에 문서가 없다(EmptyLocalIndex). 화면은 안내 창을 띄운다
-    SERVER_ERROR = "SERVER_ERROR"             # 서버가 질문을 거절했다(ServerApiError, 오프라인으로 넘기지 않음)
+    SERVER_ERROR = "SERVER_ERROR"             # 서버가 질문을 받지 않았다(ServerApiError). 단말기에서 답해도 풀리지
+                                              # 않는 경우만 온다: 401 토큰, 그 밖의 4xx·3xx, 제출 때 404, 본문 해석 실패.
+                                              # 429·5xx·조회 중 404는 coordinator가 단말기 처리로 넘긴다(ISS-147 ⑥)
     INTERNAL = "INTERNAL"                     # 그 밖의 예외
 
     def __str__(self) -> str:
@@ -174,9 +176,9 @@ class JobError(str, Enum):
 
 JOB_ERROR_MESSAGES = {
     JobError.EMPTY_LOCAL_INDEX: ("단말기에 문서가 없습니다",
-                                 "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결되면 위쪽의 "
+                                 "아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 서버에 연결된 상태에서 위쪽의 "
                                  "'지금 동기화'를 눌러 문서를 받아 주세요."),
-    JobError.SERVER_ERROR: (None, "서버가 질문을 처리하지 못했습니다. 잠시 뒤 다시 질문해 주세요."),
+    JobError.SERVER_ERROR: (None, "서버가 이 질문을 받지 않았습니다. 같은 문제가 계속되면 관리자에게 알려 주세요."),
     JobError.INTERNAL: (None, "질문을 처리하지 못했습니다. 다시 질문해 주세요."),
 }
 # '문서 없음'(EmptyLocalIndex)은 첫 동기화 전에도, 동기화했지만 이 단말기 권한 등급으로 볼 문서가 0건일 때도 난다.
