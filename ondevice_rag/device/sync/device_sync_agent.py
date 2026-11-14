@@ -38,7 +38,7 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     SyncPlan,
     SyncPlanRequest,
 )
-from ondevice_rag.ragcore.domain.enums import DeviceStatus
+from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 if TYPE_CHECKING:
     from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor
@@ -221,13 +221,20 @@ class CycleResult:
     summary         sync_database가 성공했으면 그 요약
     error           sync_database가 SyncFailed로 끝났으면 그 예외
     skipped_reason  주기를 건너뛰거나 도중에 멈춘 까닭. "pending"·"offline_locked"·"unreachable"·"suspended"·
-                    "rejected"(DeviceRejected)·"wipe_failed", 백오프로 4~9단계만 건너뛰었으면 "backoff". 끝까지 돌았으면 None
+                    "token_rejected"(연결 모니터가 서버의 토큰 거절을 알림)·"token_invalid"(이 주기의 요청이 401 TOKEN_INVALID,
+                    백오프를 세지 않음)·"rejected"(DeviceRejected)·"wipe_failed", 백오프로 4~9단계만 건너뛰었으면 "backoff".
+                    끝까지 돌았으면 None
     """
 
     ran: tuple[str, ...] = ()
     summary: SyncSummary | None = None
     error: SyncFailed | None = None
     skipped_reason: str | None = None
+
+
+def _is_token_invalid(error: ServerApiError) -> bool:
+    """서버가 단말기 토큰을 받지 않는 응답(401 TOKEN_INVALID)인가. 본문에 code가 없는 401은 해당하지 않는다."""
+    return error.status == 401 and error.code is ErrorCode.TOKEN_INVALID
 
 
 def _is_number(value: object) -> bool:
@@ -506,6 +513,8 @@ class DeviceSyncAgent:
             return self._skip("offline_locked")
         if not link.reachable:
             return self._skip("unreachable")
+        if link.token_rejected:   # 서버가 토큰을 거절 중이다. 요청이 모두 401이므로 연결 모니터가 새 토큰을 받을 때까지 쉰다
+            return self._skip("token_rejected")
         # --- 2 전체 삭제. 하면 주기 끝
         if link.wipe_required:
             return self._wipe(link.wipe_seq)
@@ -637,7 +646,8 @@ class DeviceSyncAgent:
     def _outer_stage(self, name: str, step: Callable[[], int]) -> str | None:
         """3·10단계 하나를 돈다. 주기를 멈춰야 하면 그 까닭, 아니면 None.
 
-        ServerUnreachable·DeviceRejected → 멈춤. ServerTimeout은 연결이 남아 있으면 이 단계만 실패(다른 단계가 굶지 않게),
+        ServerUnreachable·DeviceRejected → 멈춤. 401 TOKEN_INVALID도 멈춤("token_invalid", 복구는 연결 모니터가 하고
+        나머지 단계도 같은 토큰이라 401이다). ServerTimeout은 연결이 남아 있으면 이 단계만 실패(다른 단계가 굶지 않게),
         끊겼으면 멈춤. 그 밖의 예외는 이 단계만 ERROR."""
         assert self._monitor is not None
         try:
@@ -645,6 +655,12 @@ class DeviceSyncAgent:
         except DeviceRejected as e:
             logger.warning("%s: 서버가 단말기를 거절했습니다: %s", name, e)
             return "rejected"
+        except ServerApiError as e:
+            if _is_token_invalid(e):
+                logger.warning("%s: 서버가 단말기 토큰을 받지 않아 주기를 멈춥니다: %s", name, e)
+                return "token_invalid"
+            logger.error("%s에 실패했습니다. 다음 단계로 갑니다: %s", name, e, exc_info=True)
+            return None
         except ServerUnreachable as e:
             logger.info("%s: 서버에 닿지 못했습니다: %s", name, e)
             return "unreachable"
@@ -690,13 +706,17 @@ class DeviceSyncAgent:
     def _after_failure(self, error: SyncFailed) -> str | None:
         """SyncFailed를 원인으로 나눈다. 주기를 멈춰야 하면 그 까닭(백오프는 그대로), 아니면 백오프 +1하고 None.
 
-        DeviceRejected → 멈춤(다음 heartbeat가 SUSPENDED와 삭제 지시를 준다). ServerUnreachable·ServerTimeout은 실패 직후
+        DeviceRejected → 멈춤(다음 heartbeat가 SUSPENDED와 삭제 지시를 준다). 401 TOKEN_INVALID → 세지 않고 멈춤
+        ("token_invalid": 토큰 복구는 연결 모니터가 하고, 센다면 3번 연속 뒤 최대 1시간 백오프가 복구 뒤에도 남는다).
+        ServerUnreachable·ServerTimeout은 실패 직후
         연결이 실제로 끊겼을 때만 멈춘다. 아직 연결돼 있으면(heartbeat는 되는데 계획·chunk 요청만 시간 초과) 세지 않으면
         주기 확인마다 큰 내려받기가 반복되므로 센다."""
         assert self._monitor is not None
         cause = error.__cause__
         if isinstance(cause, DeviceRejected):
             return "rejected"
+        if isinstance(cause, ServerApiError) and _is_token_invalid(cause):
+            return "token_invalid"
         if isinstance(cause, (ServerUnreachable, ServerTimeout)) and not self._monitor.current().reachable:
             return "unreachable"
         self._count_failure()

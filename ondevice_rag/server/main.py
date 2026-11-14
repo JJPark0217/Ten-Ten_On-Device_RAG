@@ -15,6 +15,7 @@ from ondevice_rag.server.api.device_routes import router as device_router
 from ondevice_rag.server.api.document_routes import router as document_router
 from ondevice_rag.server.auth.admin_auth_service import AdminAuthService
 from ondevice_rag.server.auth.admin_session_store import AdminSessionStore
+from ondevice_rag.server.devices.device_token_verifier import DeviceTokenVerifier
 from ondevice_rag.server.documents.document_deletion_service import DocumentDeletionService
 from ondevice_rag.server.documents.document_recovery_service import DocumentRecoveryService
 from ondevice_rag.server.documents.document_registration_service import DocumentRegistrationService, UploadBatchStore
@@ -23,6 +24,14 @@ from ondevice_rag.server.documents.original_file_store import OriginalFileStore
 from ondevice_rag.server.query.query_job_board import DEFAULT_WORKERS, QueryJobBoard
 from ondevice_rag.server.query.server_query_service import ServerQueryService
 from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
+
+
+def _session_idle_seconds(config: dict) -> int:
+    """config.yaml의 admin.session_idle_min(분, T-17)을 초로 바꾼다. 없으면 10분, 양의 정수가 아니면 ValueError."""
+    minutes = (config.get("admin") or {}).get("session_idle_min", 10)
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0:
+        raise ValueError(f"admin.session_idle_min은 양의 정수(분)여야 합니다: {minutes!r}")
+    return minutes * 60
 
 
 def create_app(
@@ -41,7 +50,13 @@ def create_app(
     """Build the app; adapters are injected so missing team adapters fail explicitly.
 
     query_pipeline(공통 코어 C-20)과 device_token_verifier(S-28)가 없으면 단말기 질의 API는 503으로 답한다.
+    device_token_verifier는 여러 요청 스레드에서 동시에 불리므로 스레드에 안전해야 하고 다른 쓰기와 연결을 공유하면 안 된다.
+    연결 하나에 묶인 DeviceTokenVerifier는 그대로 받지 않는다. app.state.db_connection으로 만든
+    PerRequestDeviceTokenVerifier(호출마다 새 연결)를 쓴다.
     """
+    if isinstance(device_token_verifier, DeviceTokenVerifier):
+        raise ValueError("DeviceTokenVerifier는 연결 하나에 묶여 여러 스레드에서 쓰면 결과가 어긋납니다. "
+                         "PerRequestDeviceTokenVerifier(db_connect)를 넣으세요.")
     config = load_config(config_dir)
     repository_root = Path(__file__).resolve().parents[2]
     configured_root = Path(data_root or config.get("paths", {}).get("data_root") or "var")
@@ -55,7 +70,7 @@ def create_app(
 
     settings_connection = db_connect()
     admin_auth = AdminAuthService(ServerSettingsRepository(settings_connection))
-    admin_sessions = AdminSessionStore(idle_timeout_seconds=600)
+    admin_sessions = AdminSessionStore(idle_timeout_seconds=_session_idle_seconds(config))
     original_store = OriginalFileStore(resolved_data_root)
     batch_store = UploadBatchStore()
     worker = IngestionWorker(
@@ -89,8 +104,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        worker.start()
+        # R-03 시작 순서: 문서 복구(③) 다음에 워커 시작(④). 복구가 다시 큐에 넣은 작업을 워커가 시작하기 전에 확정해 둔다.
         app.state.recovery_report = recovery.recover_unfinished_documents()
+        worker.start()
         try:
             yield
         finally:

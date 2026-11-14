@@ -40,8 +40,8 @@ class FakeResources:
 
 
 class FakeLink:
-    def __init__(self, reachable=True, status=DeviceStatus.ACTIVE):
-        self.status = LinkStatus(reachable=reachable, device_status=status)
+    def __init__(self, reachable=True, status=DeviceStatus.ACTIVE, token_rejected=False):
+        self.status = LinkStatus(reachable=reachable, device_status=status, token_rejected=token_rejected)
 
     def current(self):
         return self.status
@@ -71,6 +71,13 @@ def test_상태_묶음을_모두_채운다(connect):
     assert view.synced_at == SYNCED and view.synced_at.utcoffset() == timedelta(0)   # UTC로 돌려준다
     assert view.db_stale is False and view.stale_warning_days == 7
     assert view.offline_locked is False and view.device_status is DeviceStatus.ACTIVE and view.reachable
+
+
+def test_토큰_거절_상태를_그대로_전한다(connect):
+    """토큰이 거절돼도 device_status는 ACTIVE로 남으므로, 화면이 알 수 있게 따로 전한다."""
+    assert make(connect).snapshot().token_rejected is False
+    view = make(connect, link=FakeLink(True, DeviceStatus.ACTIVE, token_rejected=True)).snapshot()
+    assert view.token_rejected is True and view.device_status is DeviceStatus.ACTIVE
 
 
 @pytest.mark.parametrize("mode, locked", [(OperatingMode.OFFLINE_LOCKED, True), (OperatingMode.OFFLINE, False)])

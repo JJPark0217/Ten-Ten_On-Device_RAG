@@ -9,9 +9,13 @@
 
 인증(S-28 DeviceTokenVerifier):
     `Authorization: Bearer <단말기 토큰>`을 app.state.device_token_verifier.authenticate(token, endpoint)로 확인한다.
-    endpoint에는 api_paths의 경로 문자열(QUERIES, QUERY_JOB)을 넘긴다. 돌려받은 단말기 정보는 device_id와
-    access_level을 가져야 한다(QueryJobBoard.QueryDevice). 인증 실패는 ErrorCode를 담은 code 속성이 있는 예외로
-    알린다고 가정한다: TOKEN_INVALID → 401, DEVICE_SUSPENDED → 403 (ISS-145). 다른 예외는 그대로 500이 된다.
+    endpoint에는 `DeviceEndpoint.QUERY`를 넘긴다(세 API 모두). 돌려받은 단말기 정보(DeviceIdentity)는 device_id와
+    access_level을 가져야 한다(QueryJobBoard.QueryDevice). 인증 실패는 DeviceTokenInvalid → 401 TOKEN_INVALID,
+    DeviceSuspended → 403 DEVICE_SUSPENDED로 바꾼다(문구는 이 모듈의 고정 문구). 인증기가 ErrorCode를 담은 `code`
+    속성이 있는 다른 예외로 알려도 같은 응답이 된다. 그 밖의 예외는 그대로 500이 된다(ISS-145).
+    인증기는 여러 요청 스레드에서 동시에 불린다. 그래서 스레드에 안전해야 하고, 다른 쓰기와 연결을 공유하면 안 된다.
+    DeviceTokenVerifier는 연결 하나에 묶이므로 그대로 넣지 말고 PerRequestDeviceTokenVerifier로 감싼다
+    (create_app이 그대로 넣으면 거절한다).
 
 작업은 낸 단말기만 조회·취소할 수 있다. 다른 단말기의 job_id는 없는 작업과 같게 404 NOT_FOUND로 답한다.
 조회할 때 단말기의 현재 등급이 검색 등급보다 낮으면 FAILED로 답한다(QueryJobBoard 문서).
@@ -41,6 +45,11 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     QuerySubmitResponse,
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
+from ondevice_rag.server.devices.device_token_verifier import (
+    DeviceEndpoint,
+    DeviceSuspended,
+    DeviceTokenInvalid,
+)
 from ondevice_rag.server.query.query_job_board import InvalidQuery, TooManyQueries
 
 logger = logging.getLogger(__name__)
@@ -74,7 +83,7 @@ def _bearer_token(request: Request) -> str | None:
     return token
 
 
-def _authenticate(request: Request, endpoint: str) -> Any:
+def _authenticate(request: Request, endpoint: DeviceEndpoint) -> Any:
     """단말기를 확인한다. 성공하면 단말기 정보, 실패하면 오류 응답(JSONResponse)을 돌려준다."""
     verifier = getattr(request.app.state, "device_token_verifier", None)
     if verifier is None:
@@ -84,6 +93,10 @@ def _authenticate(request: Request, endpoint: str) -> Any:
         return _auth_error(ErrorCode.TOKEN_INVALID, "단말기 토큰이 없습니다.")
     try:
         device = verifier.authenticate(token, endpoint)
+    except DeviceTokenInvalid:
+        return _auth_error(ErrorCode.TOKEN_INVALID)
+    except DeviceSuspended:
+        return _auth_error(ErrorCode.DEVICE_SUSPENDED)
     except Exception as exc:
         code = getattr(exc, "code", None)
         if code in _AUTH_ERROR_CODES:
@@ -113,7 +126,7 @@ def submit_query(request: Request, body: Any = Body(None)) -> Any:
 
     본문(QuerySubmitRequest)은 인증한 뒤에 검사한다. FastAPI가 먼저 검사하면 토큰 없는 요청에도 검증 상세를 준다.
     """
-    device = _authenticate(request, api_paths.QUERIES)
+    device = _authenticate(request, DeviceEndpoint.QUERY)
     if isinstance(device, JSONResponse):
         return device
     board = _job_board(request)
@@ -136,7 +149,7 @@ def submit_query(request: Request, body: Any = Body(None)) -> Any:
 @router.get(api_paths.QUERY_JOB, response_model=QueryJobResponse)
 def get_query_job(job_id: str, request: Request) -> Any:
     """진행 단계와 결과(I-06). 결과는 8.2절 형식(QueryResultBody)이다."""
-    device = _authenticate(request, api_paths.QUERY_JOB)
+    device = _authenticate(request, DeviceEndpoint.QUERY)
     if isinstance(device, JSONResponse):
         return device
     view = _job_board(request).status(job_id, device)
@@ -149,7 +162,7 @@ def get_query_job(job_id: str, request: Request) -> Any:
 @router.delete(api_paths.QUERY_JOB, status_code=204)
 def cancel_query_job(job_id: str, request: Request) -> Response:
     """작업 취소(I-07)."""
-    device = _authenticate(request, api_paths.QUERY_JOB)
+    device = _authenticate(request, DeviceEndpoint.QUERY)
     if isinstance(device, JSONResponse):
         return device
     if not _job_board(request).cancel(job_id, device):

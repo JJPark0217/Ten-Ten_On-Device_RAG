@@ -46,6 +46,7 @@ class _Response(BaseModel):
 ERROR_HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.TOKEN_INVALID: 401,
     ErrorCode.SESSION_EXPIRED: 401,
+    ErrorCode.LOGIN_FAILED: 401,   # POST /admin/api/login의 암호 불일치. 세션 만료(SESSION_EXPIRED)와 구분한다
     ErrorCode.DEVICE_SUSPENDED: 403,
     ErrorCode.ADMIN_PASSWORD_MISMATCH: 403,
     ErrorCode.NOT_FOUND: 404,

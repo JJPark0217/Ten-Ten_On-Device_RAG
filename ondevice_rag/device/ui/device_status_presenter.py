@@ -5,7 +5,7 @@
 
     첫째 줄  운용 모드 · Resource Level · 오프라인 모드 고정(자물쇠 아이콘)
     둘째 줄  권한 등급 · DB 버전 · 마지막 동기화 시각
-    알림     오래된 DB 경고(D-34), 승인 대기·사용 중지 안내, 연결 상태 변화
+    알림     오래된 DB 경고(D-34), 승인 대기·사용 중지 안내, 토큰 거절(token_rejected, 관리자 토큰 재설정 필요), 연결 상태 변화
     이 묶음에 없는 것: 사후 검증 알림 배지(안 읽은 판정 수)와 동기화 진행 막대. 둘 다 SCR-D01에 있지만
     다른 항목(사후 검증 확장 P-10 unread_count, 동기화 D-23 progress)의 값이라, /ui/status에 함께 실을지는 ui_routes(I-27)에서 정한다.
 
@@ -185,6 +185,7 @@ class DeviceStatusPresenter:
             device_status=link.device_status,
             reachable=link.reachable,
             settings_ok=stored.ok,
+            token_rejected=link.token_rejected,
         )
 
     def is_db_stale(self, now: datetime) -> bool:

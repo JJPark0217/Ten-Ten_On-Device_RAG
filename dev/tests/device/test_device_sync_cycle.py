@@ -27,7 +27,7 @@ from ondevice_rag.device.sync.device_sync_agent import (
     SyncTrigger,
 )
 from ondevice_rag.ragcore.domain.api_schemas import SyncCompleteRequest
-from ondevice_rag.ragcore.domain.enums import DeviceStatus
+from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 from .test_device_sync_agent import (
     MODEL_ID,
@@ -715,6 +715,64 @@ def test_업로드_연결_거절_예외는_주기를_멈춘다(agent, api, uploa
     result = agent.run_connected_cycle({T.MANUAL, T.RESULTS_READY})
     assert result == CycleResult(ran=("upload",), skipped_reason=reason)
     assert api.requests == [] and inbox.calls == 0
+
+
+TOKEN_INVALID = ServerApiError(401, ErrorCode.TOKEN_INVALID, "invalid token")
+
+
+def test_업로드가_401_TOKEN_INVALID면_주기를_멈춘다(agent, api, uploader, inbox):
+    uploader.error = TOKEN_INVALID
+    result = agent.run_connected_cycle({T.MANUAL, T.RESULTS_READY})
+    assert result == CycleResult(ran=("upload",), skipped_reason="token_invalid")
+    assert api.requests == [] and inbox.calls == 0
+
+
+def test_수신이_401_TOKEN_INVALID면_멈춘다(agent, inbox):
+    inbox.error = TOKEN_INVALID
+    result = agent.run_connected_cycle(T.MANUAL)
+    assert result.ran == ("upload", "sync", "pull") and result.skipped_reason == "token_invalid"
+
+
+@pytest.mark.parametrize("error", [
+    ServerApiError(401, None, "본문 없는 401"), ServerApiError(403, None, "x"), ServerApiError(500, None, "x"),
+    ServerApiError(403, ErrorCode.TOKEN_INVALID, "상태가 401이 아님"),
+])
+def test_TOKEN_INVALID가_아닌_서버_오류는_업로드에서_다음_단계로(agent, uploader, error):
+    uploader.error = error
+    result = agent.run_connected_cycle({T.MANUAL})
+    assert result.ran == ("upload", "sync", "pull") and result.skipped_reason is None
+
+
+def test_계획_요청이_401이면_백오프를_세지_않고_멈추며_복구_뒤_바로_동기화한다(agent, api, inbox):
+    api.plan_error = TOKEN_INVALID
+    for _ in range(5):   # 센다면 3번째부터 백오프에 걸린다
+        result = agent.run_connected_cycle(T.RESULTS_READY)
+        assert isinstance(result.error, SyncFailed) and result.error.__cause__ is TOKEN_INVALID
+        assert result.skipped_reason == "token_invalid"
+        assert agent._consecutive_failures == 0 and agent._next_auto_at is None
+    assert inbox.calls == 0
+    api.plan_error = None                                    # 토큰이 복구됐다
+    result = agent.run_connected_cycle(T.RESULTS_READY)
+    assert result.summary is not None and result.skipped_reason is None
+
+
+@pytest.mark.parametrize("error", [
+    ServerApiError(401, None, "본문 없는 401"), ServerApiError(500, None, "x"),
+])
+def test_TOKEN_INVALID가_아닌_계획_오류는_지금처럼_센다(agent, api, error):
+    api.plan_error = error
+    result = agent.run_connected_cycle(T.RESULTS_READY)
+    assert result.skipped_reason is None
+    assert agent._consecutive_failures == 1
+
+
+def test_연결_모니터가_토큰_거절을_알리면_주기를_건너뛴다(agent, api, monitor, uploader, inbox, events):
+    monitor.put(token_rejected=True, wipe_required=True, wipe_seq=1)
+    result = agent.run_connected_cycle({T.MANUAL, T.WIPE_REQUIRED})
+    assert result == CycleResult(skipped_reason="token_rejected")
+    assert events == [] and api.requests == [] and uploader.calls == 0 and inbox.calls == 0
+    monitor.put(token_rejected=False)                        # 복구되면 삭제 지시를 바로 처리한다
+    assert agent.run_connected_cycle(T.MANUAL).ran == ("wipe",)
 
 
 def test_업로드_일반_예외는_다음_단계로(agent, api, uploader, inbox):

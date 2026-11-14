@@ -20,9 +20,10 @@
     DeviceNotActive   승인 대기·사용 중지. 화면이 안내 팝업을 띄운다
     EmptyLocalIndex   단말기에 쓸 문서가 없다(첫 동기화 전 포함, ISS-107). '단말기에 문서가 없습니다' 팝업
     QueryCancelled    사용자가 취소했다. 이력은 남기지 않는다
-    ServerApiError    서버가 거절했는데 단말기에서 답해도 풀리지 않는 경우(401 TOKEN_INVALID, 422 등 4xx,
-                      2xx인데 본문을 해석하지 못함). 오프라인으로 넘기지 않는다(device/models.py의 예외 구분).
-                      429·5xx·조회 중 404는 오프라인으로 넘기므로 여기로 올라오지 않는다
+    ServerApiError    서버가 거절했는데 단말기에서 답해도 풀리지 않는 경우(422 등 4xx, 2xx인데 본문을 해석하지
+                      못함). 오프라인으로 넘기지 않는다(device/models.py의 예외 구분).
+                      429·5xx·조회 중 404, 401 TOKEN_INVALID는 오프라인으로 넘기므로 여기로 올라오지 않는다
+                      (토큰이 거절돼도 단말기 문서로 답할 수 있다. 인증 복구는 ConnectionMonitor가 한다)
     처리 실패         status=FAILED(최종 모드 ERROR) 결과를 돌려준다. 경우와 결과의 처리 주체·운용 모드:
                       - 단말기 상태·운용 모드를 읽지 못함(sqlite3.Error): DEVICE·OFFLINE(모드를 정하기 전이라)
                       - 권한 등급·검색 범위를 만들지 못함(sqlite3.Error, 깨진 db_version 등의 ValueError·
@@ -84,6 +85,7 @@ from ondevice_rag.ragcore.domain.api_schemas import (
 )
 from ondevice_rag.ragcore.domain.enums import (
     DeviceStatus,
+    ErrorCode,
     FinalProcessingMode,
     OperatingMode,
     ProcessedBy,
@@ -97,6 +99,7 @@ logger = logging.getLogger(__name__)
 
 SWITCH_NOTICE = "서버 연결이 끊겨 단말기에서 답변합니다"
 SERVER_UNAVAILABLE_NOTICE = "서버가 지금 답할 수 없어 단말기에서 답변합니다"
+TOKEN_REJECTED_NOTICE = "서버 인증이 풀려 단말기에서 답변합니다"
 SERVER_TIMEOUT_S = 30.0     # device.server_timeout_s 초기값 (6.3절)
 POLL_INTERVAL_S = 1.0       # 서버 작업 조회 주기 (5.6절)
 _FIRST_STAGE = "analyze"    # 오프라인 처리의 첫 단계 키(파이프라인이 다음 단계를 알린다)
@@ -106,15 +109,23 @@ def server_cannot_answer(error: ServerApiError, *, polling: bool) -> bool:
     """서버에는 닿았지만 지금 이 질문에 답할 수 없다는 응답인지(ISS-147 ⑥). 참이면 단말기에서 처리한다.
 
     429(서버가 받을 수 없음), 500~599(서버 쪽 문제, 503 미조립·종료 중 포함), 결과 조회 중 404(서버 재시작으로
-    작업이 사라짐). 403 DEVICE_SUSPENDED, 401·422 등 그 밖의 4xx, 2xx 본문 해석 실패는 단말기에서 답해도
-    풀리지 않거나 드러나야 할 결함이라 거짓이다.
+    작업이 사라짐), 401 TOKEN_INVALID(관리자 토큰 재설정으로 서버가 토큰을 거절함. ConnectionMonitor가 heartbeat로
+    곧 알아채지만 그 전에 들어온 질문·처리 중이던 질문도 단말기 문서로 답한다. is_token_rejected로 구분해 안내한다).
+    403 DEVICE_SUSPENDED, code가 없는 401(프록시 등 원인을 모름)·422 등 그 밖의 4xx, 2xx 본문 해석 실패는 단말기에서
+    답해도 풀리지 않거나 드러나야 할 결함이라 거짓이다.
     """
     if isinstance(error, DeviceRejected):
         return False
     status = error.status
     if not isinstance(status, int) or isinstance(status, bool):
         return False
-    return status == 429 or 500 <= status <= 599 or (polling and status == 404)
+    return status == 429 or 500 <= status <= 599 or (polling and status == 404) or is_token_rejected(error)
+
+
+def is_token_rejected(error: ServerApiError) -> bool:
+    """서버가 단말기 토큰을 거절했는지(401 TOKEN_INVALID). 토큰이 없어 서버에 보내지 않은 경우도 같은 값이다.
+    code가 없는 401은 원인을 알 수 없어 거짓이다(device_sync_agent의 _is_token_invalid와 같은 기준)."""
+    return not isinstance(error, DeviceRejected) and error.status == 401 and error.code is ErrorCode.TOKEN_INVALID
 
 
 class ServerCannotAnswer(Exception):
@@ -276,8 +287,12 @@ class DeviceQueryCoordinator:
                     return self._answer_offline(question, asked_at, True, OperatingMode.OFFLINE)
                 except ServerCannotAnswer as e:            # 서버는 닿지만 지금 답할 수 없음(429·5xx·조회 중 404)
                     self._raise_if_cancelled()
-                    logger.warning("서버가 질문에 답할 수 없어 단말기 처리로 전환합니다: %s", e)
-                    self.progress.notify(SERVER_UNAVAILABLE_NOTICE)
+                    if is_token_rejected(e.error):
+                        logger.warning("서버가 단말기 토큰을 거절해(401 TOKEN_INVALID) 단말기 처리로 전환합니다: %s", e)
+                        self.progress.notify(TOKEN_REJECTED_NOTICE)
+                    else:
+                        logger.warning("서버가 질문에 답할 수 없어 단말기 처리로 전환합니다: %s", e)
+                        self.progress.notify(SERVER_UNAVAILABLE_NOTICE)
                     return self._answer_offline(question, asked_at, True, OperatingMode.OFFLINE)
                 except DeviceRejected:                     # 403 DEVICE_SUSPENDED: 질문 사이에 사용 중지됨
                     self._save_suspended()

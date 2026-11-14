@@ -20,8 +20,10 @@ from ondevice_rag.device.models import (
 from ondevice_rag.device.query.device_query_coordinator import (
     SERVER_UNAVAILABLE_NOTICE,
     SWITCH_NOTICE,
+    TOKEN_REJECTED_NOTICE,
     DeviceQueryCoordinator,
     QueryCancelled,
+    is_token_rejected,
     result_from_body,
     server_cannot_answer,
 )
@@ -422,8 +424,9 @@ def test_403이면_SUSPENDED로_저장하고_DeviceNotActive(connect, where):
 
 
 @pytest.mark.parametrize("where, error", [
-    ("submit", ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")),
-    ("poll", ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")),
+    ("submit", ServerApiError(401, None, "Unauthorized")),     # code가 없는 401(프록시 등)은 인증 문제라고 단정하지 않는다
+    ("poll", ServerApiError(401, None, "Unauthorized")),
+    ("poll", ServerApiError(401, ErrorCode.INVALID_INPUT, "다른 코드")),
     ("submit", ServerApiError(422, ErrorCode.INVALID_INPUT, "본문")),
     ("submit", ServerApiError(404, None, "Not Found")),        # 제출 때 404(질의 API 없음)는 넘기지 않는다
     ("poll", ServerApiError(400, None, "잘못된 요청")),
@@ -458,6 +461,84 @@ def test_서버가_지금_답할_수_없으면_같은_질문을_단말기에서_
     assert server.cancelled == (["job-1"] if where == "poll" else [])
     [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
     assert record.levelno == logging.WARNING and str(status) in record.getMessage()
+
+
+@pytest.mark.parametrize("where", ["submit", "poll"])
+def test_서버가_토큰을_거절하면_같은_질문을_단말기에서_처리한다(connect, caplog, where):
+    # 관리자가 토큰을 재설정하면 서버 요청이 401 TOKEN_INVALID가 된다. ConnectionMonitor가 알아채기 전에 들어온 질문,
+    # 서버에서 처리 중이던 질문도 단말기 문서로 답한다(ISS-147 ⑥). 인증 복구는 ConnectionMonitor가 한다
+    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None)
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
+        result = c.ask("질문")
+    assert pipeline.calls[0][0] == "질문"
+    assert result.status is QueryStatus.ANSWERED
+    assert result.processed_by is ProcessedBy.DEVICE and result.operating_mode is OperatingMode.OFFLINE
+    assert progress.snapshot().notice == TOKEN_REJECTED_NOTICE
+    assert TOKEN_REJECTED_NOTICE not in (SWITCH_NOTICE, SERVER_UNAVAILABLE_NOTICE)
+    assert "토큰" not in TOKEN_REJECTED_NOTICE and "인증" in TOKEN_REJECTED_NOTICE      # 화면 문구는 '인증'
+    assert history_rows(connect)[0]["switched_to_offline"] == 1
+    assert server.cancelled == (["job-1"] if where == "poll" else [])                  # 서버에 남은 작업은 취소를 시도한다
+    [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
+    # getMessage()에는 예외 문자열(str(e))이 들어 있어 401 TOKEN_INVALID가 늘 보이므로, 형식 문자열(record.msg)을 본다
+    assert record.levelno == logging.WARNING and "401 TOKEN_INVALID" in record.msg
+
+
+def test_토큰_거절_뒤_작업_취소가_실패해도_단말기에서_처리한다(connect):
+    # 같은 토큰으로 보내는 취소 요청도 401이라 실패할 수 있다. 실패는 기록만 하고 전환한다
+    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")
+    server = FakeServer(polls=[RUNNING, error], cancel_error=error)
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    result = c.ask("질문")
+    assert result.processed_by is ProcessedBy.DEVICE and pipeline.calls
+    assert progress.snapshot().notice == TOKEN_REJECTED_NOTICE
+
+
+@pytest.mark.parametrize("where", ["submit", "poll"])
+def test_토큰_거절로_넘기기_전에_취소를_확인한다(connect, where):
+    holder = {}
+    progress = QueryProgress()
+    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None,
+                        on_submit=(lambda: holder["c"].cancel()) if where == "submit" else None,
+                        on_poll=(lambda n: holder["c"].cancel()) if where == "poll" else None)
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    holder["c"] = c
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert progress.snapshot().notice is None
+    assert pipeline.calls == [] and history_rows(connect) == []
+
+
+def test_토큰_거절_전환_로그는_형식_문자열에_401_TOKEN_INVALID를_적는다(connect, caplog):
+    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=FakeServer(submit_error=error))
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
+        c.ask("질문")
+    [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
+    assert "401 TOKEN_INVALID" in record.msg      # getMessage()는 str(e)에 이미 401 TOKEN_INVALID가 있어 구분하지 못한다
+
+
+def test_토큰_거절_뒤_취소를_시도하고_실패를_기록한다(connect, caplog):
+    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")
+    server = FakeServer(polls=[RUNNING, error], cancel_error=error)
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
+        c.ask("질문")
+    assert server.cancelled == ["job-1"]
+    assert any("취소하지 못했습니다" in r.getMessage() for r in caplog.records)
+
+
+def test_403_사용_중지는_토큰_거절과_다르게_DeviceNotActive다(connect):
+    # 401과 헷갈려 오프라인으로 넘기면 안 된다(사용 중지는 질문을 거부한다)
+    server = FakeServer(polls=[DeviceRejected("중지")])
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    with pytest.raises(DeviceNotActive):
+        c.ask("질문")
+    assert pipeline.calls == []
 
 
 def test_조회_중_404면_작업이_사라진_것이라_취소하지_않고_단말기에서_처리한다(connect):
@@ -501,11 +582,26 @@ def test_서버_오류로_넘기기_전에_취소를_확인한다(connect, where
     (429, False, True), (429, True, True),
     (500, False, True), (503, True, True), (599, False, True),
     (404, True, True), (404, False, False),
-    (400, True, False), (401, True, False), (409, False, False), (422, False, False),
+    (400, True, False), (401, True, False), (409, False, False), (422, False, False),   # code가 없는 401은 아니다
     (499, True, False), (600, True, False), (200, True, False), (302, False, False),
 ])
 def test_서버가_답할_수_없는_응답의_판정(status, polling, expected):
     assert server_cannot_answer(ServerApiError(status, None, "x"), polling=polling) is expected
+
+
+@pytest.mark.parametrize("polling", [False, True])
+def test_401_TOKEN_INVALID는_답할_수_없는_응답이다(polling):
+    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")
+    assert server_cannot_answer(error, polling=polling) is True and is_token_rejected(error) is True
+
+
+@pytest.mark.parametrize("error", [
+    ServerApiError(401, None, "x"), ServerApiError(401, ErrorCode.INVALID_INPUT, "x"),
+    ServerApiError(403, ErrorCode.TOKEN_INVALID, "x"), ServerApiError(400, ErrorCode.TOKEN_INVALID, "x"),
+    ServerApiError(500, None, "x"), DeviceRejected("중지"),
+])
+def test_토큰_거절은_401과_TOKEN_INVALID가_모두_맞을_때만이다(error):
+    assert is_token_rejected(error) is False
 
 
 @pytest.mark.parametrize("status", [None, True, "503"])

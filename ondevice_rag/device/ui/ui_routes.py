@@ -166,8 +166,8 @@ class JobError(str, Enum):
     DEVICE_NOT_ACTIVE = "DEVICE_NOT_ACTIVE"   # 승인 대기·사용 중지(DeviceNotActive)
     EMPTY_LOCAL_INDEX = "EMPTY_LOCAL_INDEX"   # 단말기에 문서가 없다(EmptyLocalIndex). 화면은 안내 창을 띄운다
     SERVER_ERROR = "SERVER_ERROR"             # 서버가 처리할 수 없다고 답했다(ServerApiError). 단말기에서 답해도 풀리지
-                                              # 않는 경우만 온다: 401 토큰, 그 밖의 4xx·3xx, 제출 때 404, 본문 해석 실패.
-                                              # 429·5xx·조회 중 404는 coordinator가 단말기 처리로 넘긴다(ISS-147 ⑥)
+                                              # 않는 경우만 온다: code가 없는 401, 그 밖의 4xx·3xx, 제출 때 404, 본문 해석 실패.
+                                              # 429·5xx·조회 중 404·401 TOKEN_INVALID는 coordinator가 단말기 처리로 넘긴다(ISS-147 ⑥)
     INTERNAL = "INTERNAL"                     # 그 밖의 예외
 
     def __str__(self) -> str:
@@ -185,6 +185,10 @@ JOB_ERROR_MESSAGES = {
 # 오프라인 모드 고정 중에는 '지금 동기화'가 거절되므로 고정을 먼저 풀라고 안내한다
 EMPTY_INDEX_LOCKED = ("아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 오프라인 모드 고정을 풀고 서버에 연결되면 "
                       "위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요.")
+# 서버가 단말기 토큰을 거절 중이다(관리자 토큰 재설정 필요). 화면에는 '토큰' 대신 '인증'이라고 쓴다
+LINK_BANNER_TOKEN_REJECTED = ("서버 인증이 풀렸습니다. 관리자에게 인증 재설정을 요청하세요. "
+                              "그동안은 단말기에 저장된 문서로 답합니다.")
+SYNC_TOKEN_REJECTED = "서버 인증이 풀려 동기화할 수 없습니다. 관리자에게 인증 재설정을 요청하세요."
 EMPTY_INDEX_SYNCED = "이 단말기의 권한 등급으로 볼 수 있는 문서가 단말기에 없습니다. 관리자에게 문의하세요."
 
 
@@ -802,6 +806,10 @@ class UiEndpoints:
             stale_banner = (f"마지막 동기화 후 {days}일이 지났습니다. 최신 문서가 아닐 수 있습니다" if days is not None
                             else "마지막 동기화 시각을 확인할 수 없습니다. 최신 문서가 아닐 수 있습니다")
         notice = DEVICE_NOTICES.get(view.device_status)
+        # 승인 대기·사용 중지 안내가 우선이고, 오프라인 모드 고정 중에는 heartbeat가 멈춰 있어 알릴 것이 없다
+        link_banner = (LINK_BANNER_TOKEN_REJECTED
+                       if view.token_rejected and view.device_status is DeviceStatus.ACTIVE
+                       and view.offline_locked is not True else None)
         return {
             "operating_mode": view.operating_mode.value if view.operating_mode is not None else None,
             "mode_label": MODE_LABELS.get(view.operating_mode) if view.operating_mode is not None else None,
@@ -818,6 +826,8 @@ class UiEndpoints:
             "device_status": view.device_status.value,
             "device_notice": dict(notice) if notice is not None else None,
             "reachable": view.reachable,
+            "token_rejected": view.token_rejected,
+            "link_banner": link_banner,
             "settings_ok": view.settings_ok,
             "query_busy": self._worker.busy,
             "sync": self._sync_payload(),
@@ -949,6 +959,8 @@ class UiEndpoints:
             return _error(409, "DEVICE_NOT_ACTIVE",
                           "승인 후 동기화할 수 있습니다." if view.device_status is DeviceStatus.PENDING
                           else "사용이 중지된 단말기입니다.")
+        if view.token_rejected:     # 연결 끊김 판정 뒤에는 reachable이 거짓이라, 이 검사가 먼저여야 원인이 가려지지 않는다
+            return _error(409, "TOKEN_REJECTED", SYNC_TOKEN_REJECTED)
         if not view.reachable:
             return _error(409, "SERVER_UNREACHABLE", "서버에 연결되지 않아 동기화할 수 없습니다.")
         progress = self._sync_progress()
