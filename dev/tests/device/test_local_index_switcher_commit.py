@@ -323,6 +323,19 @@ def test_now_타입_검사는_DB를_열기_전에_한다(connect, bad):
     assert opened == []
 
 
+def test_now에_시간대가_없으면_DB를_열기_전에_ValueError(connect):
+    """synced_at에 그대로 저장되는 값이다. 시간대가 없으면 상태 표시가 깨진 값으로 읽어 경고가 계속 켜진다."""
+    opened = []
+
+    def spy_connect():
+        opened.append(1)
+        return connect()
+
+    with pytest.raises(ValueError, match="시간대"):
+        LocalIndexSwitcher(spy_connect).commit_switch(make_plan(), now=datetime(2026, 11, 11, 9, 30))
+    assert opened == []
+
+
 # ------------------------------------------------------------ DB 상태가 계획과 다름(SwitchError, 아무것도 안 바뀜)
 
 def _setup_스테이징_모자람(c):

@@ -496,7 +496,8 @@ class LocalIndexSwitcher:
         new_collection  전체 재동기화가 chunk를 넣은 새 컬렉션 이름(D-32. new_collection_name으로 만든 이름). 전체 재동기화면 필수이고 COLLECTION_PREFIX로
                      시작해야 하며(접두어가 없으면 정리가 지우지 못한다), 일반 동기화면 None이어야 한다. 일반 동기화는 활성
                      컬렉션에 스테이징했으므로 거기서 전환한다.
-        now          전환·동기화 시각. None이면 현재 시각(시간대 포함). datetime이 아니면 TypeError.
+        now          전환·동기화 시각. None이면 현재 시각(시간대 포함). datetime이 아니면 TypeError, 시간대가 없으면 ValueError
+                     (synced_at에 그대로 저장되고, 시간대가 없으면 DeviceStatusPresenter가 깨진 값으로 읽는다).
 
         계획이나 인자가 잘못되면 DB를 열기 전에 ValueError(TypeError). DB 상태가 계획과 맞지 않으면 쓰기 전에 SwitchError:
             - 대상 컬렉션에 수신이 끝나지 않은 STAGED 행(staged_at이 NULL. 스테이징이 죽은 잔여)이 있음.
@@ -540,6 +541,8 @@ class LocalIndexSwitcher:
             now = datetime.now().astimezone()
         elif not isinstance(now, datetime):
             raise TypeError(f"now는 datetime이어야 합니다: {now!r} ({type(now).__name__})")
+        elif now.utcoffset() is None:   # synced_at은 시간대가 있어야 읽힌다(DeviceStatusPresenter). 없으면 오래된 DB 경고가 계속 켜진다
+            raise ValueError(f"now에 시간대가 없습니다(시간대가 있는 datetime이어야 합니다): {now!r}")
         full = plan.full_resync
         if full:
             if not isinstance(new_collection, str) or len(new_collection) <= len(COLLECTION_PREFIX) \
