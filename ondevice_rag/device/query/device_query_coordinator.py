@@ -54,6 +54,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import sqlite3
@@ -126,6 +127,31 @@ def is_token_rejected(error: ServerApiError) -> bool:
     """서버가 단말기 토큰을 거절했는지(401 TOKEN_INVALID). 토큰이 없어 서버에 보내지 않은 경우도 같은 값이다.
     code가 없는 401은 원인을 알 수 없어 거짓이다(device_sync_agent의 _is_token_invalid와 같은 기준)."""
     return not isinstance(error, DeviceRejected) and error.status == 401 and error.code is ErrorCode.TOKEN_INVALID
+
+
+# QueryPipeline.run이 받으면 넘기는 선택 키워드 인자(ISS-011, ISS-125). 받지 않으면 넘기지 않는다.
+#   operating_mode·switched_to_offline·asked_at  처리 로그(C-24, 4.10절)에 남길 운용 모드·전환 여부·질문 시각.
+#       처리 중 오프라인으로 전환한 질문은 이 값으로 단말기 로그에 전체 형식·switched_to_offline=true로 남는다(D-39)
+#   on_stage          단계 키를 받을 때마다 진행 표시를 바꾼다(D-38)
+#   cancel_requested  단계 사이에서 취소를 확인한다(D-20). 생성 중 중단은 엔진의 중단 콜백(C-31)이 맡는다
+OPTIONAL_RUN_ARGS = ("operating_mode", "switched_to_offline", "asked_at", "on_stage", "cancel_requested")
+
+
+def supported_run_args(run: Callable[..., object]) -> frozenset[str]:
+    """run이 받는 선택 키워드 인자. **kwargs면 모두(이름 자리에 이미 있는 것 제외), 서명을 읽지 못하면 하나도 넘기지
+    않는다. 앞의 위치 인자 세 자리(question, scope, resource)에 놓인 이름은 위치로 이미 채워지므로 넘기지 않는다."""
+    try:
+        params = inspect.signature(run).parameters
+    except (TypeError, ValueError):
+        return frozenset()
+    positional = [p.name for p in params.values()
+                  if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    taken = set(positional[:3])
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return frozenset(name for name in OPTIONAL_RUN_ARGS if name not in taken)
+    keyword_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return frozenset(name for name in OPTIONAL_RUN_ARGS
+                     if name in params and params[name].kind in keyword_kinds and name not in taken)
 
 
 class ServerCannotAnswer(Exception):
@@ -256,6 +282,10 @@ class DeviceQueryCoordinator:
         self.summary_log = summary_log           # 내부망 질의 요약 로그(D-39). None이면 남기지 않는다
         self._cancel = threading.Event()
         self._busy = threading.Lock()
+        self._run_args = supported_run_args(pipeline.run)
+        missing = [name for name in OPTIONAL_RUN_ARGS if name not in self._run_args]
+        if missing:
+            logger.info("질의 파이프라인의 run이 %s를 받지 않아 넘기지 않습니다(ISS-125)", ", ".join(missing))
 
     # ------------------------------------------------------------ 공개 API
 
@@ -403,7 +433,8 @@ class DeviceQueryCoordinator:
                 raise EmptyLocalIndex()
             self._raise_if_cancelled()
             try:
-                result = self.pipeline.run(question, scope, resource)
+                result = self.pipeline.run(question, scope, resource,
+                                           **self._run_kwargs(mode, switched_to_offline, asked_at))
             except GenerationCancelled:
                 raise QueryCancelled() from None
             except Exception:
@@ -415,6 +446,21 @@ class DeviceQueryCoordinator:
         if result.status in (QueryStatus.ANSWERED, QueryStatus.ABSTAINED):
             self._record(result, switched_to_offline, question, asked_at, scope.access_level)
         return result
+
+    def _run_kwargs(self, mode: OperatingMode, switched_to_offline: bool, asked_at: datetime) -> dict[str, object]:
+        """run이 받는 선택 인자만 고른다. 전환한 질문은 결과와 같게 OFFLINE·switched_to_offline=True다."""
+        values: dict[str, object] = {
+            "operating_mode": mode, "switched_to_offline": switched_to_offline, "asked_at": asked_at,
+            "on_stage": self._on_stage, "cancel_requested": self.cancel_requested,
+        }
+        return {name: value for name, value in values.items() if name in self._run_args}
+
+    def _on_stage(self, stage: object) -> None:
+        """파이프라인이 알린 단계 키로 진행 표시를 바꾼다. 진행 표시가 실패해도 질문 처리는 막지 않는다."""
+        try:
+            self.progress.set_stage(stage)  # type: ignore[arg-type]
+        except Exception:
+            logger.debug("진행 단계를 바꾸지 못했습니다: %r", stage, exc_info=True)
 
     def _resource(self) -> ResourceSnapshot | None:
         """질문 처리를 시작할 때의 자원 스냅샷(6.2절). 읽기 잠금 밖에서 부른다(최대 2초 기다릴 수 있어서,
