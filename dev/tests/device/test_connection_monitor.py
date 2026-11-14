@@ -735,3 +735,129 @@ def test_operating_mode_follows_connection():
     assert arc.decide_operating_mode() is OperatingMode.INTERNAL  # 1회 실패로는 바꾸지 않는다
     monitor._check_once()
     assert arc.decide_operating_mode() is OperatingMode.OFFLINE
+
+
+# ---------------------------------------------------------------- TLS 실패 로그 (ISS-142)
+
+import ssl  # noqa: E402
+
+from ondevice_rag.device.runtime.connection_monitor import TLS_OTHER_NOTE, TLS_VERIFY_NOTE, tls_problem  # noqa: E402
+
+
+def _wrapped(cause: BaseException, message="GET /api/v1/devices/me/heartbeat: 서버에 연결하지 못했습니다"):
+    """ServerApiClient처럼 원인을 감싼 ServerUnreachable."""
+    error = ServerUnreachable(message)
+    error.__cause__ = cause
+    return error
+
+
+def _verify_error():
+    return ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: IP address mismatch")
+
+
+@pytest.mark.parametrize("error, expected", [
+    (_wrapped(_verify_error()), TLS_VERIFY_NOTE),
+    (_wrapped(RuntimeError("x"), "connect failed ([SSL: CERTIFICATE_VERIFY_FAILED] self-signed)"), TLS_VERIFY_NOTE),
+    (_wrapped(ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")), TLS_OTHER_NOTE),
+    (_wrapped(ConnectionRefusedError(10061, "refused")), None),
+    (ServerTimeout("heartbeat: 2초 안에 응답이 없습니다"), None),
+])
+def test_tls_problem_reads_the_cause_chain(error, expected):
+    assert tls_problem(error) == expected
+
+
+def test_tls_problem_follows_context_and_stops_on_cycles():
+    inner = _verify_error()
+    middle = RuntimeError("httpcore ConnectError")
+    middle.__context__ = inner
+    outer = _wrapped(middle)
+    assert tls_problem(outer) == TLS_VERIFY_NOTE
+    a, b = RuntimeError("a"), RuntimeError("b")
+    a.__cause__, b.__cause__ = b, a                # 순환해도 끝난다
+    assert tls_problem(a) is None
+
+
+def test_tls_verify_failure_is_warned_once_per_streak(caplog):
+    monitor = _monitor(api=_Api(_wrapped(_verify_error())))
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+        monitor._check_once()
+        monitor._check_once()
+    tls = [r for r in caplog.records if TLS_VERIFY_NOTE in r.getMessage()]
+    assert [r.levelno for r in tls] == [logging.WARNING, logging.DEBUG, logging.DEBUG]
+    assert monitor.current().reachable is False
+
+
+def test_plain_unreachable_stays_debug(caplog):
+    monitor = _monitor(api=_Api(_wrapped(ConnectionRefusedError(10061, "refused"))))
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+    failures = [r for r in caplog.records if "연결 확인 실패" in r.getMessage()]
+    assert [r.levelno for r in failures] == [logging.DEBUG]
+
+
+def test_tls_warning_comes_back_after_a_success(caplog):
+    monitor = _monitor(api=_Api(_wrapped(_verify_error()), _reply(), _wrapped(_verify_error())))
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()      # 실패(WARNING)
+        monitor._check_once()      # 성공: 연속 실패가 끝난다
+        monitor._check_once()      # 다시 실패: 새 연속 실패의 첫 회라 다시 WARNING
+    assert len([r for r in caplog.records if TLS_VERIFY_NOTE in r.getMessage()]) == 2
+
+
+def test_pickup_tls_failure_is_also_warned(caplog):
+    identity = _Identity(_wrapped(_verify_error()), token=None)
+    monitor = _monitor(identity=identity)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+    assert any(TLS_VERIFY_NOTE in r.getMessage() for r in caplog.records)
+
+
+def test_real_https_with_other_pinned_cert_is_detected(tmp_path):
+    """실제 httpx·ServerApiClient로 다른 인증서를 고정했을 때 사슬에서 검증 실패를 찾는다."""
+    pytest.importorskip("cryptography")
+    import datetime
+    import http.server
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from ondevice_rag.device.remote.server_api_client import ServerApiClient
+
+    def make_cert(name):
+        key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        import ipaddress
+        cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=1))
+                .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False)
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+                .sign(key, hashes.SHA256()))
+        cert_path, key_path = tmp_path / f"{name}.pem", tmp_path / f"{name}.key"
+        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()))
+        return cert_path, key_path
+
+    server_cert, server_key = make_cert("server")
+    other_cert, _ = make_cert("other")
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(server_cert, server_key)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.handle_request, daemon=True)
+    thread.start()
+    pinned = ssl.create_default_context(cafile=str(other_cert))
+    client = ServerApiClient(f"https://127.0.0.1:{httpd.server_address[1]}", lambda: "token", verify=pinned)
+    try:
+        with pytest.raises(ServerUnreachable) as caught:
+            client.heartbeat(db_version=0, applied_level=None)
+        assert tls_problem(caught.value) == TLS_VERIFY_NOTE
+    finally:
+        client.close()
+        thread.join(timeout=5)
+        httpd.server_close()
