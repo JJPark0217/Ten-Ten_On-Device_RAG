@@ -1,0 +1,878 @@
+"""DeviceQueryCoordinator 시험 (체크리스트 D-17~D-20). 오프라인 이력은 실제 SQLite(schema.sql)에 쓴다."""
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from ondevice_rag.device.models import (
+    DeviceNotActive,
+    DeviceRejected,
+    EmptyLocalIndex,
+    ServerApiError,
+    ServerTimeout,
+    ServerUnreachable,
+)
+from ondevice_rag.device.query.device_query_coordinator import (
+    SERVER_UNAVAILABLE_NOTICE,
+    SWITCH_NOTICE,
+    DeviceQueryCoordinator,
+    QueryCancelled,
+    result_from_body,
+    server_cannot_answer,
+)
+from ondevice_rag.device.query.query_progress import QueryProgress
+from ondevice_rag.device.storage.offline_history_repository import OfflineHistoryRepository
+from ondevice_rag.device.sync.index_lock import IndexLock
+from ondevice_rag.ragcore.domain.api_schemas import (
+    AbstainBody,
+    QueryJobResponse,
+    QueryResultBody,
+    QuerySubmitResponse,
+)
+from ondevice_rag.ragcore.domain.enums import (
+    AbstainReason,
+    DeviceStatus,
+    ErrorCode,
+    FinalProcessingMode,
+    OperatingMode,
+    ProcessedBy,
+    QueryJobStatus,
+    QueryStatus,
+    ResourceLevel,
+)
+from ondevice_rag.ragcore.domain.exceptions import GenerationCancelled
+from ondevice_rag.ragcore.domain.objects import (
+    AbstainNotice,
+    QueryResult,
+    ResourceSnapshot,
+    RetrievedChunk,
+    SearchScope,
+    SourceRef,
+)
+
+KST = timezone(timedelta(hours=9))
+ASKED = datetime(2026, 11, 12, 9, 30, tzinfo=KST)
+SOURCE = SourceRef(no=1, doc_name="MEP-803A 운용교범", version="2", page=34, section="비상 정지", chunk_id="12-00034")
+RESOURCE = ResourceSnapshot(cpu_percent=20.0, ram_percent=40.0, cpu_temp_c=50.0, level=ResourceLevel.GOOD,
+                            measured_at=ASKED)
+
+
+def scope(doc_ids=(1, 2), access_level=2) -> SearchScope:
+    return SearchScope(access_level=access_level, doc_ids=frozenset(doc_ids), latest_doc_ids=frozenset(doc_ids),
+                       collection="chunks_57_x", db_version=57, doc_versions={d: "1" for d in doc_ids})
+
+
+def device_result(status=QueryStatus.ANSWERED, **kw) -> QueryResult:
+    values = dict(query_id="dev-1", status=status, processing_mode=FinalProcessingMode.NORMAL,
+                  processed_by=ProcessedBy.DEVICE, operating_mode=OperatingMode.INTERNAL,   # 파이프라인 기본값
+                  db_version=57)
+    if status is QueryStatus.ANSWERED:
+        values.update(answer="1. 주 차단기를 내린다 [1]", sources=(SOURCE,))
+    elif status is QueryStatus.ABSTAINED:
+        values.update(processing_mode=FinalProcessingMode.ABSTAIN,
+                      abstain=AbstainNotice(reason=AbstainReason.LOW_CONFIDENCE, message="신뢰도가 낮습니다",
+                                            next_action="다시 질문"))
+    else:
+        values.update(processing_mode=FinalProcessingMode.ERROR)
+    values.update(kw)
+    return QueryResult(**values)
+
+
+def server_body(**kw) -> QueryResultBody:
+    values = dict(query_id="srv-1", status=QueryStatus.ANSWERED, processed_by=ProcessedBy.SERVER,
+                  operating_mode=OperatingMode.INTERNAL, db_version=58, processing_mode=FinalProcessingMode.SAFE,
+                  answer="서버 답", sources=[SOURCE])
+    values.update(kw)
+    return QueryResultBody(**values)
+
+
+RUNNING = QueryJobResponse(status=QueryJobStatus.RUNNING, stage="retrieve_1")
+
+
+def done(body=None) -> QueryJobResponse:
+    return QueryJobResponse(status=QueryJobStatus.DONE, stage="answer_check", result=body or server_body())
+
+
+# ---------------------------------------------------------------- 가짜 객체
+
+class FakeSettings:
+    def __init__(self, status=DeviceStatus.ACTIVE, applied_level=2, db_version=57):
+        self.device_status = status
+        self.applied_level = applied_level
+        self.db_version = db_version
+
+
+class FakeRuntime:
+    """index를 붙이면 current_resource를 부를 때의 읽기 잠금 수를 적는다."""
+
+    def __init__(self, mode=OperatingMode.OFFLINE, mode_error=None, resource_error=None, on_decide=None):
+        self.mode = mode
+        self.mode_error = mode_error
+        self.resource_error = resource_error
+        self.on_decide = on_decide
+        self.index = None
+        self.resource_calls = 0
+        self.readers_at_resource = []
+
+    def decide_operating_mode(self):
+        if self.on_decide:
+            self.on_decide()
+        if self.mode_error:
+            raise self.mode_error
+        return self.mode
+
+    def current_resource(self):
+        self.resource_calls += 1
+        if self.index is not None:
+            self.readers_at_resource.append(self.index.index_lock.readers)
+        if self.resource_error:
+            raise self.resource_error
+        return RESOURCE
+
+
+class FakeServer:
+    """polls: poll_query가 차례로 돌려줄 값(예외면 던짐, 마지막 값은 계속 반복).
+
+    조회가 MAX_POLLS를 넘으면 AssertionError로 끝낸다(제한 시간 처리가 망가졌을 때 시험이 멈추지 않게)."""
+
+    MAX_POLLS = 1000
+
+    def __init__(self, polls=(RUNNING,), submit_error=None, cancel_error=None, on_poll=None, on_submit=None):
+        self.polls = list(polls)
+        self.submit_error = submit_error
+        self.cancel_error = cancel_error
+        self.on_poll = on_poll
+        self.on_submit = on_submit
+        self.submitted = []
+        self.poll_count = 0
+        self.cancelled = []
+
+    def submit_query(self, question, client_query_id):
+        self.submitted.append((question, client_query_id))
+        if self.on_submit:
+            self.on_submit()
+        if self.submit_error:
+            raise self.submit_error
+        return QuerySubmitResponse(job_id="job-1")
+
+    def poll_query(self, job_id):
+        assert job_id == "job-1"
+        self.poll_count += 1
+        if self.poll_count > self.MAX_POLLS:
+            raise AssertionError("조회가 끝나지 않습니다(제한 시간 처리 확인)")
+        if self.on_poll:
+            self.on_poll(self.poll_count)
+        item = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def cancel_query(self, job_id):
+        self.cancelled.append(job_id)
+        if self.cancel_error:
+            raise self.cancel_error
+
+
+class FakeIndex:
+    def __init__(self, result_scope=None, error=None):
+        self.index_lock = IndexLock()
+        self.result_scope = result_scope if result_scope is not None else scope()
+        self.error = error
+        self.calls = []
+
+    def current_scope(self, access_level):
+        self.calls.append((access_level, self.index_lock.readers))
+        if self.error:
+            raise self.error
+        return self.result_scope
+
+
+class FakePipeline:
+    def __init__(self, index, result=None, error=None, on_run=None):
+        self.index = index
+        self.result = result if result is not None else device_result()
+        self.error = error
+        self.on_run = on_run
+        self.calls = []
+
+    def run(self, question, scope_, resource):
+        self.calls.append((question, scope_, resource, self.index.index_lock.readers))
+        if self.on_run:
+            self.on_run()
+        if self.error:
+            raise self.error
+        return self.result
+
+
+class FakeClock:
+    """부를 때마다 step초씩 간다."""
+
+    def __init__(self, step=0.0):
+        self.t = 0.0
+        self.step = step
+
+    def __call__(self):
+        value = self.t
+        self.t += self.step
+        return value
+
+
+def make(connect, *, mode=OperatingMode.OFFLINE, settings=None, server=None, index=None, pipeline=None,
+         clock=None, poll=0.001, timeout=30.0, progress=None, runtime=None):
+    index = index or FakeIndex()
+    pipeline = pipeline or FakePipeline(index)
+    runtime = runtime or FakeRuntime(mode)
+    runtime.index = index
+    c = DeviceQueryCoordinator(
+        settings=settings or FakeSettings(), runtime=runtime, server=server or FakeServer(),
+        index=index, pipeline=pipeline, history=OfflineHistoryRepository(), connect=connect,
+        progress=progress, server_timeout_s=timeout, poll_interval_s=poll, clock=clock or FakeClock(),
+        now=lambda: ASKED,
+    )
+    return c, index, pipeline
+
+
+def history_rows(connect):
+    with connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM offline_history ORDER BY asked_at")]
+
+
+# ---------------------------------------------------------------- 단말기 상태 (D-17)
+
+@pytest.mark.parametrize("status, expected", [
+    (DeviceStatus.PENDING, DeviceStatus.PENDING),
+    (DeviceStatus.SUSPENDED, DeviceStatus.SUSPENDED),
+    (None, DeviceStatus.PENDING),                         # 아직 확인하지 못한 상태(ISS-006 ②)
+])
+def test_ACTIVE가_아니면_질문을_받지_않는다(connect, status, expected):
+    server = FakeServer()
+    c, index, pipeline = make(connect, mode=OperatingMode.INTERNAL, settings=FakeSettings(status), server=server)
+    with pytest.raises(DeviceNotActive) as e:
+        c.ask("질문")
+    assert e.value.status is expected
+    assert server.submitted == [] and index.calls == [] and pipeline.calls == []
+
+
+@pytest.mark.parametrize("question", ["", "   ", None])
+def test_빈_질문은_ValueError(connect, question):
+    c, _, _ = make(connect)
+    with pytest.raises(ValueError):
+        c.ask(question)
+
+
+def test_처리_중에_다시_부르면_RuntimeError(connect):
+    started, release = threading.Event(), threading.Event()
+    index = FakeIndex()
+    pipeline = FakePipeline(index, on_run=lambda: (started.set(), release.wait(5)))
+    c, _, _ = make(connect, index=index, pipeline=pipeline)
+    worker = threading.Thread(target=c.ask, args=("질문",))
+    worker.start()
+    assert started.wait(5)
+    with pytest.raises(RuntimeError, match="이미 처리 중"):
+        c.ask("또 질문")
+    release.set()
+    worker.join(5)
+    assert c.ask("다음 질문").status is QueryStatus.ANSWERED   # 끝나면 다시 받는다
+
+
+# ---------------------------------------------------------------- 내부망 (D-18)
+
+def test_내부망_답변은_서버_결과로_돌려주고_이력을_남기지_않는다(connect):
+    server = FakeServer(polls=[RUNNING, RUNNING, done()])
+    c, index, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    result = c.ask("발전기 비상 정지 절차는?")
+    assert server.submitted[0][0] == "발전기 비상 정지 절차는?"
+    assert server.poll_count == 3
+    assert result.processed_by is ProcessedBy.SERVER and result.answer == "서버 답"
+    assert result.sources == (SOURCE,) and result.db_version == 58
+    assert index.calls == [] and pipeline.calls == [] and server.cancelled == []
+    assert history_rows(connect) == []
+
+
+def test_내부망_진행_단계는_서버_stage를_보인다(connect):
+    seen = []
+    progress = QueryProgress()
+    polls = [QueryJobResponse(status=QueryJobStatus.RUNNING, stage="generate"),
+             QueryJobResponse(status=QueryJobStatus.RUNNING, stage=None), done()]
+    server = FakeServer(polls=polls, on_poll=lambda n: seen.append(progress.snapshot().label))
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    c.ask("질문")
+    # 첫 조회 직전에는 제출 단계, 그다음은 서버 stage. stage가 None이면 앞 단계를 유지한다
+    assert seen == ["서버에 질문을 보내는 중", "답변 생성 중", "답변 생성 중"]
+    assert progress.snapshot().label == "다시 확인 중"
+
+
+def test_30초가_지나면_서버_작업을_취소하고_단말기에서_처리한다(connect):
+    server = FakeServer(polls=[RUNNING])
+    progress = QueryProgress()
+    c, index, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, clock=FakeClock(step=10.0),
+                              progress=progress)
+    result = c.ask("질문")
+    assert server.cancelled == ["job-1"]
+    assert server.poll_count == 3                       # 0초 제출 → 10·20·30초 조회 후 제한
+    assert pipeline.calls and result.processed_by is ProcessedBy.DEVICE
+    assert result.operating_mode is OperatingMode.OFFLINE
+    assert progress.snapshot().notice == SWITCH_NOTICE
+    [row] = history_rows(connect)
+    assert row["switched_to_offline"] == 1
+
+
+@pytest.mark.parametrize("where", ["submit", "poll"])
+@pytest.mark.parametrize("error", [ServerUnreachable("끊김"), ServerTimeout("느림")])
+def test_서버에_닿지_못하면_같은_질문을_단말기에서_처리한다(connect, where, error):
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None)
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    result = c.ask("질문")
+    assert pipeline.calls[0][0] == "질문"
+    assert result.status is QueryStatus.ANSWERED and result.operating_mode is OperatingMode.OFFLINE
+    # 닿지 않는 서버나 제출하지 못한 작업에는 취소를 보내지 않는다. 조회가 시간 초과면 서버는 닿지만 느린
+    # 것이므로(5.6절) 작업을 남겨 두지 않게 취소한다
+    slow_poll = where == "poll" and isinstance(error, ServerTimeout)
+    assert server.cancelled == (["job-1"] if slow_poll else [])
+    assert progress.snapshot().notice == SWITCH_NOTICE
+    assert history_rows(connect)[0]["switched_to_offline"] == 1
+
+
+def test_제한_시간은_제출_직전부터_잰다(connect):
+    clock = FakeClock(step=5.0)
+    server = FakeServer(polls=[RUNNING], on_submit=lambda: setattr(clock, "t", clock.t + 25.0))
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, clock=clock)
+    result = c.ask("질문")
+    # 0초에 마감(30초)을 정하고, 제출이 25초 걸려 첫 조회 뒤 남은 시간이 0이 된다
+    assert server.poll_count == 1 and server.cancelled == ["job-1"]
+    assert result.processed_by is ProcessedBy.DEVICE and pipeline.calls
+
+
+def test_대기는_남은_시간까지만_한다(connect):
+    server = FakeServer(polls=[RUNNING])
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, poll=5.0, timeout=0.2,
+                   clock=time.monotonic)
+    started = time.monotonic()
+    result = c.ask("질문")
+    assert time.monotonic() - started < 2.0             # 조회 주기(5초)를 다 기다리지 않는다
+    assert server.cancelled == ["job-1"] and result.processed_by is ProcessedBy.DEVICE
+
+
+def test_SUSPENDED_저장이_실패해도_DeviceNotActive(connect, caplog):
+    class LockedSettings(FakeSettings):
+        def __setattr__(self, name, value):
+            if name == "device_status" and getattr(self, "_ready", False):
+                raise sqlite3.OperationalError("database is locked")
+            super().__setattr__(name, value)
+
+    settings = LockedSettings()
+    settings._ready = True
+    server = FakeServer(submit_error=DeviceRejected("중지"))
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, settings=settings, server=server)
+    with caplog.at_level(logging.ERROR), pytest.raises(DeviceNotActive) as e:
+        c.ask("질문")
+    assert e.value.status is DeviceStatus.SUSPENDED
+    assert "SUSPENDED로 저장하지 못했습니다" in caplog.text and pipeline.calls == []
+
+
+def test_전환_전에_취소를_확인한다(connect):
+    holder = {}
+    progress = QueryProgress()
+    server = FakeServer(submit_error=ServerUnreachable("끊김"), on_submit=lambda: holder["c"].cancel())
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    holder["c"] = c
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert progress.snapshot().notice is None           # 전환 알림을 띄우지 않는다
+    assert pipeline.calls == [] and history_rows(connect) == []
+
+
+def test_조회하는_동안_취소하면_끝난_서버_결과도_버린다(connect):
+    holder = {}
+    server = FakeServer(polls=[done()], on_poll=lambda n: holder["c"].cancel())
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    holder["c"] = c
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert server.cancelled == []                       # 이미 끝난 작업은 취소하지 않는다
+
+
+def test_제출_전에_취소를_확인한다(connect):
+    holder = {}
+    runtime = FakeRuntime(OperatingMode.INTERNAL, on_decide=lambda: holder["c"].cancel())
+    server = FakeServer()
+    c, _, _ = make(connect, server=server, runtime=runtime)
+    holder["c"] = c
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert server.submitted == []
+
+
+@pytest.mark.parametrize("where", ["submit", "poll"])
+def test_403이면_SUSPENDED로_저장하고_DeviceNotActive(connect, where):
+    settings = FakeSettings()
+    server = FakeServer(polls=[DeviceRejected("중지")], submit_error=DeviceRejected("중지") if where == "submit" else None)
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, settings=settings, server=server)
+    with pytest.raises(DeviceNotActive) as e:
+        c.ask("질문")
+    assert e.value.status is DeviceStatus.SUSPENDED
+    assert settings.device_status is DeviceStatus.SUSPENDED
+    assert pipeline.calls == [] and history_rows(connect) == []
+
+
+@pytest.mark.parametrize("where, error", [
+    ("submit", ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")),
+    ("poll", ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")),
+    ("submit", ServerApiError(422, ErrorCode.INVALID_INPUT, "본문")),
+    ("submit", ServerApiError(404, None, "Not Found")),        # 제출 때 404(질의 API 없음)는 넘기지 않는다
+    ("poll", ServerApiError(400, None, "잘못된 요청")),
+    ("poll", ServerApiError(200, None, "응답 본문을 해석할 수 없습니다")),   # 계약이 어긋난 결함은 드러낸다
+])
+def test_단말기에서_답해도_풀리지_않는_거절은_넘기지_않는다(connect, where, error):
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None)
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    with pytest.raises(ServerApiError) as e:
+        c.ask("질문")
+    assert e.value is error
+    assert pipeline.calls == [] and history_rows(connect) == []
+    assert progress.snapshot().notice is None and server.cancelled == []
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+@pytest.mark.parametrize("where", ["submit", "poll"])
+def test_서버가_지금_답할_수_없으면_같은_질문을_단말기에서_처리한다(connect, caplog, where, status):
+    error = ServerApiError(status, None, "서버 오류")
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None)
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
+        result = c.ask("질문")
+    assert pipeline.calls[0][0] == "질문"
+    assert result.status is QueryStatus.ANSWERED
+    assert result.processed_by is ProcessedBy.DEVICE and result.operating_mode is OperatingMode.OFFLINE
+    assert progress.snapshot().notice == SERVER_UNAVAILABLE_NOTICE != SWITCH_NOTICE
+    assert history_rows(connect)[0]["switched_to_offline"] == 1
+    # 조회 중이면 작업이 서버에 남아 있을 수 있어 취소한다. 제출이 거절됐으면 작업이 없다
+    assert server.cancelled == (["job-1"] if where == "poll" else [])
+    [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
+    assert record.levelno == logging.WARNING and str(status) in record.getMessage()
+
+
+def test_조회_중_404면_작업이_사라진_것이라_취소하지_않고_단말기에서_처리한다(connect):
+    server = FakeServer(polls=[RUNNING, ServerApiError(404, ErrorCode.NOT_FOUND, "질의 작업이 없습니다")])
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    result = c.ask("질문")
+    assert server.poll_count == 2 and server.cancelled == []
+    assert result.processed_by is ProcessedBy.DEVICE and pipeline.calls
+    assert progress.snapshot().notice == SERVER_UNAVAILABLE_NOTICE
+
+
+def test_서버_오류_뒤_작업_취소가_실패해도_단말기에서_처리한다(connect, caplog):
+    server = FakeServer(polls=[ServerApiError(503, None, "종료 중")], cancel_error=ServerUnreachable("끊김"))
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    with caplog.at_level(logging.WARNING):
+        result = c.ask("질문")
+    assert result.processed_by is ProcessedBy.DEVICE and pipeline.calls
+    assert "취소하지 못했습니다" in caplog.text
+
+
+@pytest.mark.parametrize("where", ["submit", "poll"])
+def test_서버_오류로_넘기기_전에_취소를_확인한다(connect, where):
+    holder = {}
+    progress = QueryProgress()
+    error = ServerApiError(503, None, "미조립")
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None,
+                        on_submit=(lambda: holder["c"].cancel()) if where == "submit" else None,
+                        on_poll=(lambda n: holder["c"].cancel()) if where == "poll" else None)
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    holder["c"] = c
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert progress.snapshot().notice is None           # 전환 알림을 띄우지 않는다
+    assert pipeline.calls == [] and history_rows(connect) == []
+    # 조회 중이었으면 사용자가 취소했어도 서버 작업을 남겨 두지 않는다(서버 풀·단말기별 상한을 비운다)
+    assert server.cancelled == (["job-1"] if where == "poll" else [])
+
+
+@pytest.mark.parametrize("status, polling, expected", [
+    (429, False, True), (429, True, True),
+    (500, False, True), (503, True, True), (599, False, True),
+    (404, True, True), (404, False, False),
+    (400, True, False), (401, True, False), (409, False, False), (422, False, False),
+    (499, True, False), (600, True, False), (200, True, False), (302, False, False),
+])
+def test_서버가_답할_수_없는_응답의_판정(status, polling, expected):
+    assert server_cannot_answer(ServerApiError(status, None, "x"), polling=polling) is expected
+
+
+@pytest.mark.parametrize("status", [None, True, "503"])
+def test_상태가_정수가_아니면_답할_수_없는_응답으로_보지_않는다(status):
+    error = ServerApiError(500, None, "x")
+    error.status = status
+    assert server_cannot_answer(error, polling=True) is False
+
+
+def test_403_사용_중지는_답할_수_없는_응답으로_보지_않는다():
+    assert server_cannot_answer(DeviceRejected("중지"), polling=True) is False
+    rejected = DeviceRejected("중지")
+    rejected.status = 503                                # 상태가 무엇이든 사용 중지가 먼저다
+    assert server_cannot_answer(rejected, polling=False) is False
+
+
+def test_서버_작업이_실패로_끝나면_그_결과를_돌려준다(connect):
+    failed = server_body(status=QueryStatus.FAILED, processing_mode=FinalProcessingMode.ERROR, answer=None, sources=[])
+    server = FakeServer(polls=[QueryJobResponse(status=QueryJobStatus.FAILED, result=failed)])
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and result.processed_by is ProcessedBy.SERVER
+    assert pipeline.calls == []
+
+
+@pytest.mark.parametrize("status", [QueryJobStatus.DONE, QueryJobStatus.FAILED])
+def test_끝났는데_결과가_없으면_처리_실패(connect, status, caplog):
+    server = FakeServer(polls=[QueryJobResponse(status=status, result=None)])
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    with caplog.at_level(logging.ERROR):
+        result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and result.processing_mode is FinalProcessingMode.ERROR
+    assert result.processed_by is ProcessedBy.SERVER and result.operating_mode is OperatingMode.INTERNAL
+    assert result.db_version == 57 and "결과가 없습니다" in caplog.text
+    assert pipeline.calls == []
+
+
+def test_서버_작업_취소가_실패해도_단말기_처리는_한다(connect, caplog):
+    server = FakeServer(polls=[RUNNING], cancel_error=ServerUnreachable("끊김"))
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, clock=FakeClock(step=40.0))
+    with caplog.at_level(logging.WARNING):
+        result = c.ask("질문")
+    assert result.processed_by is ProcessedBy.DEVICE and "취소하지 못했습니다" in caplog.text
+
+
+# ---------------------------------------------------------------- 서버 결과 변환
+
+def test_서버_보류는_출처를_sources로_옮긴다():
+    body = server_body(status=QueryStatus.ABSTAINED, processing_mode=FinalProcessingMode.ABSTAIN, answer=None,
+                       sources=[], abstain=AbstainBody(reason=AbstainReason.VALUE_CONFLICT, message="다름",
+                                                       next_action="확인", equipment_candidates=["MEP-803A"],
+                                                       evidence=[SOURCE]))
+    result = result_from_body(body)
+    assert result.abstain.reason is AbstainReason.VALUE_CONFLICT
+    assert result.abstain.equipment_candidates == ("MEP-803A",) and result.abstain.evidence == ()
+    assert result.sources == (SOURCE,)
+
+
+def test_서버_보류에_sources가_있으면_그대로_둔다():
+    other = SourceRef(no=1, doc_name="점검 매뉴얼", version="3", page=9, section="절 9", chunk_id="7-00009")
+    body = server_body(status=QueryStatus.ABSTAINED, processing_mode=FinalProcessingMode.ABSTAIN, answer=None,
+                       sources=[SOURCE], abstain=AbstainBody(reason=AbstainReason.VALUE_CONFLICT, message="다름",
+                                                             next_action="확인", evidence=[other]))
+    assert result_from_body(body).sources == (SOURCE,)
+
+
+def test_서버_결과_변환은_from_domain의_반대다():
+    original = QueryResult(query_id="srv-9", status=QueryStatus.ANSWERED, processing_mode=FinalProcessingMode.ECO,
+                           processed_by=ProcessedBy.SERVER, operating_mode=OperatingMode.INTERNAL, db_version=3,
+                           answer="답", sources=(SOURCE,))
+    assert result_from_body(QueryResultBody.from_domain(original)) == original
+
+
+# ---------------------------------------------------------------- 오프라인 (D-19)
+
+def test_오프라인은_읽기_잠금_안에서_범위를_계산하고_실행한_뒤_이력을_남긴다(connect):
+    c, index, pipeline = make(connect)
+    result = c.ask("발전기 비상 정지 절차는?")
+    assert index.calls == [(2, 1)]                        # applied_level로, 읽기 잠금 안에서
+    question, used_scope, resource, readers = pipeline.calls[0]
+    assert question == "발전기 비상 정지 절차는?" and used_scope == index.result_scope
+    assert resource is RESOURCE and readers == 1
+    assert index.index_lock.readers == 0                  # 끝나면 잠금을 푼다
+    assert result.processed_by is ProcessedBy.DEVICE and result.operating_mode is OperatingMode.OFFLINE
+    [row] = history_rows(connect)
+    assert row["question"] == "발전기 비상 정지 절차는?" and row["switched_to_offline"] == 0
+    assert row["access_level_at_query"] == 2 and row["upload_status"] == "PENDING"
+    assert row["asked_at"] == "2026-11-12T00:30:00.000000+00:00"
+
+
+def test_이력은_잠금을_푼_뒤에_남긴다(connect):
+    index = FakeIndex()
+    readers_at_record = []
+
+    class SpyRepo(OfflineHistoryRepository):
+        def record_offline(self, conn, *a, **kw):
+            readers_at_record.append(index.index_lock.readers)
+            return super().record_offline(conn, *a, **kw)
+
+    c, _, _ = make(connect, index=index)
+    c.history = SpyRepo()
+    c.ask("질문")
+    assert readers_at_record == [0]
+
+
+def test_오프라인_고정이면_운용_모드를_그대로_적는다(connect):
+    c, _, _ = make(connect, mode=OperatingMode.OFFLINE_LOCKED)
+    assert c.ask("질문").operating_mode is OperatingMode.OFFLINE_LOCKED
+
+
+def test_보류도_이력으로_남긴다(connect):
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, device_result(QueryStatus.ABSTAINED)))
+    result = c.ask("질문")
+    assert result.status is QueryStatus.ABSTAINED
+    [row] = history_rows(connect)
+    assert row["abstain_reason"] == "LOW_CONFIDENCE" and row["answer_text"] is None
+
+
+def test_파이프라인이_처리_실패를_돌려주면_이력을_남기지_않는다(connect, caplog):
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, device_result(QueryStatus.FAILED)))
+    with caplog.at_level(logging.ERROR):
+        assert c.ask("질문").status is QueryStatus.FAILED
+    assert history_rows(connect) == []
+    assert "이력을 남기지 못했습니다" not in caplog.text   # 기록을 시도하지도 않는다
+
+
+def test_자원_스냅샷은_잠금_밖에서_얻는다(connect):
+    c, _, pipeline = make(connect)
+    c.ask("질문")
+    assert c.runtime.readers_at_resource == [0] and pipeline.calls[0][3] == 1
+
+
+def test_자원_스냅샷이_없으면_None으로_처리한다(connect, caplog):
+    runtime = FakeRuntime(resource_error=RuntimeError("ResourceMonitor.start() 전에는 스냅샷이 없습니다"))
+    c, _, pipeline = make(connect, runtime=runtime)
+    with caplog.at_level(logging.WARNING):
+        result = c.ask("질문")
+    assert result.status is QueryStatus.ANSWERED and pipeline.calls[0][2] is None
+    assert "자원 스냅샷" in caplog.text
+
+
+def test_단말기_상태를_읽지_못하면_처리_실패(connect, caplog):
+    class BrokenSettings(FakeSettings):
+        @property
+        def device_status(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        @device_status.setter
+        def device_status(self, value):
+            pass
+
+    server = FakeServer()
+    c, index, pipeline = make(connect, mode=OperatingMode.INTERNAL, settings=BrokenSettings(), server=server)
+    with caplog.at_level(logging.ERROR):
+        result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and result.processed_by is ProcessedBy.DEVICE
+    assert server.submitted == [] and index.calls == [] and pipeline.calls == []
+    assert "단말기 상태" in caplog.text
+
+
+def test_운용_모드를_정하지_못하면_처리_실패(connect):
+    runtime = FakeRuntime(mode_error=sqlite3.OperationalError("database is locked"))
+    c, index, pipeline = make(connect, runtime=runtime)
+    result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and result.operating_mode is OperatingMode.OFFLINE
+    assert index.calls == [] and pipeline.calls == []
+
+
+def test_권한_등급을_읽지_못하면_처리_실패하고_잠금을_푼다(connect):
+    class BrokenLevel(FakeSettings):
+        @property
+        def applied_level(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        @applied_level.setter
+        def applied_level(self, value):
+            pass
+
+    c, index, pipeline = make(connect, settings=BrokenLevel())
+    result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and pipeline.calls == [] and index.index_lock.readers == 0
+
+
+def test_첫_동기화_전이면_EmptyLocalIndex(connect):
+    c, index, pipeline = make(connect, settings=FakeSettings(applied_level=None))
+    with pytest.raises(EmptyLocalIndex):
+        c.ask("질문")
+    assert index.calls == [] and pipeline.calls == [] and index.index_lock.readers == 0
+
+
+def test_문서가_없으면_EmptyLocalIndex(connect):
+    index = FakeIndex(result_scope=scope(doc_ids=()))
+    c, _, pipeline = make(connect, index=index)
+    with pytest.raises(EmptyLocalIndex):
+        c.ask("질문")
+    assert pipeline.calls == [] and index.index_lock.readers == 0
+
+
+@pytest.mark.parametrize("error", [ValueError("db_version 깨짐"), TypeError("등급"), sqlite3.OperationalError("잠김")])
+def test_검색_범위를_못_만들면_처리_실패를_돌려준다(connect, error, caplog):
+    index = FakeIndex(error=error)
+    c, _, pipeline = make(connect, index=index)
+    with caplog.at_level(logging.ERROR):
+        result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and result.processing_mode is FinalProcessingMode.ERROR
+    assert result.processed_by is ProcessedBy.DEVICE and result.operating_mode is OperatingMode.OFFLINE
+    assert result.db_version == 57
+    assert pipeline.calls == [] and history_rows(connect) == [] and index.index_lock.readers == 0
+    assert "검색 범위" in caplog.text
+
+
+def test_파이프라인_예외는_처리_실패로_바꾼다(connect, caplog):
+    index = FakeIndex()
+    settings = FakeSettings(db_version=60)                # 검색 범위(57)와 다르게 둔다
+    c, _, _ = make(connect, index=index, settings=settings,
+                   pipeline=FakePipeline(index, error=RuntimeError("Chroma 오류")))
+    with caplog.at_level(logging.ERROR):
+        result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and result.db_version == 57   # 검색한 범위의 버전
+    assert history_rows(connect) == [] and index.index_lock.readers == 0
+
+
+@pytest.mark.parametrize("db_version, expected", [(60, 60), (None, 0)])
+def test_처리_실패의_db_version은_설정값이고_없으면_0(connect, db_version, expected):
+    server = FakeServer(polls=[QueryJobResponse(status=QueryJobStatus.DONE, result=None)])
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, settings=FakeSettings(db_version=db_version))
+    assert c.ask("질문").db_version == expected
+
+
+def test_처리_실패는_설정을_읽지_못해도_돌려준다(connect):
+    class BrokenVersion(FakeSettings):
+        @property
+        def db_version(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        @db_version.setter
+        def db_version(self, value):
+            pass
+
+    server = FakeServer(polls=[QueryJobResponse(status=QueryJobStatus.DONE, result=None)])
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, settings=BrokenVersion())
+    result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and result.db_version == 0
+
+
+def test_단말기_결과는_processed_by를_DEVICE로_고친다(connect):
+    index = FakeIndex()
+    odd = device_result(processed_by=ProcessedBy.SERVER)
+    c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, odd))
+    assert c.ask("질문").processed_by is ProcessedBy.DEVICE
+
+
+def test_오프라인_처리_전에_취소를_확인한다(connect):
+    holder = {}
+    runtime = FakeRuntime(OperatingMode.OFFLINE, on_decide=lambda: holder["c"].cancel())
+    c, index, pipeline = make(connect, runtime=runtime)
+    holder["c"] = c
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert runtime.resource_calls == 0 and index.calls == [] and pipeline.calls == []
+
+
+def test_이력_기록이_실패해도_답은_돌려준다(connect, caplog):
+    c, _, _ = make(connect)
+
+    def broken_connect():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    c._connect = broken_connect
+    with caplog.at_level(logging.ERROR):
+        result = c.ask("질문")
+    assert result.status is QueryStatus.ANSWERED and "이력을 남기지 못했습니다" in caplog.text
+
+
+def test_진행_단계는_오프라인에서_검색_중부터_시작하고_다음_질문에서_지운다(connect):
+    progress = QueryProgress()
+    server = FakeServer(submit_error=ServerUnreachable("끊김"))
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    c.ask("질문")
+    snap = progress.snapshot()
+    assert snap.label == "검색 중" and snap.notice == SWITCH_NOTICE
+    c.runtime.mode = OperatingMode.OFFLINE
+    c.ask("다음 질문")
+    assert progress.snapshot().notice is None
+
+
+# ---------------------------------------------------------------- 취소 (D-20)
+
+def test_서버_조회_대기_중에_취소하면_서버_작업을_취소하고_QueryCancelled(connect):
+    server = FakeServer(polls=[RUNNING])
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, poll=5.0, clock=time.monotonic)
+    timer = threading.Timer(0.1, c.cancel)
+    timer.start()
+    started = time.monotonic()
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert time.monotonic() - started < 2.0             # 5초 대기 중이어도 바로 깨어난다
+    assert server.cancelled == ["job-1"] and pipeline.calls == [] and history_rows(connect) == []
+
+
+def test_범위_계산_뒤_파이프라인_전에_취소를_확인한다(connect):
+    index = FakeIndex()
+    c, _, pipeline = make(connect, index=index)
+    original = index.current_scope
+
+    def scope_then_cancel(level):
+        c.cancel()
+        return original(level)
+
+    index.current_scope = scope_then_cancel
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert pipeline.calls == [] and index.index_lock.readers == 0
+
+
+def test_생성_중_취소는_GenerationCancelled를_QueryCancelled로_바꾼다(connect):
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, error=GenerationCancelled("취소")))
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert history_rows(connect) == [] and index.index_lock.readers == 0
+
+
+def test_파이프라인이_취소를_처리_실패로_돌려줘도_QueryCancelled(connect):
+    index = FakeIndex()
+    holder = {}
+    pipeline = FakePipeline(index, device_result(QueryStatus.FAILED), on_run=lambda: holder["c"].cancel())
+    c, _, _ = make(connect, index=index, pipeline=pipeline)
+    holder["c"] = c
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert history_rows(connect) == []
+
+
+def test_취소_플래그는_중단_콜백으로_보이고_다음_질문에서_지운다(connect):
+    c, _, pipeline = make(connect)
+    seen = []
+    pipeline.on_run = lambda: seen.append(c.cancel_requested())
+    c.cancel()
+    assert c.cancel_requested() is True
+    assert c.ask("질문").status is QueryStatus.ANSWERED   # 질문 전에 누른 취소는 새 질문에 영향이 없다
+    assert seen == [False]
+
+
+@pytest.mark.parametrize("kw", [{"timeout": 0}, {"poll": -1}, {"timeout": float("nan")}, {"poll": float("nan")},
+                                {"timeout": float("inf")}, {"poll": float("inf")}])
+def test_설정_값은_0보다_큰_유한한_값이어야_한다(connect, kw):
+    with pytest.raises(ValueError):
+        make(connect, **kw)
+
+
+def test_결과의_원래_필드는_유지한다(connect):
+    index = FakeIndex()
+    original = device_result(query_id="dev-77", db_version=56)
+    c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, original))
+    result = c.ask("질문")
+    assert result.query_id == "dev-77" and result.db_version == 56 and result.answer == original.answer
+
+
+def test_오프라인_처리_결과의_chunk_근거도_이력에_남는다(connect):
+    index = FakeIndex()
+    chunk = RetrievedChunk(chunk_id="7-00003", doc_id=7, doc_name="점검 매뉴얼", version="3", page=3, section="s",
+                           access_level=1, equipment="공통", text="본문", similarity=0.4)
+    abstain = device_result(QueryStatus.ABSTAINED, abstain=AbstainNotice(
+        reason=AbstainReason.VALUE_CONFLICT, message="다름", next_action="확인", evidence=(chunk,)))
+    c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, abstain))
+    c.ask("질문")
+    assert '"chunk_id": "7-00003"' in history_rows(connect)[0]["evidence_json"]
