@@ -1,0 +1,335 @@
+"""Admin API routes (상세설계서 v3 8.3절).
+
+The endpoints reuse shared path and request/response contracts from ragcore/domain.
+Management-list response models remain in server/models.py as agreed by the team.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import APIRouter, Query, Request, Response
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+
+from ondevice_rag.ragcore.domain import api_paths
+from ondevice_rag.ragcore.domain.api_schemas import (
+    ChangePasswordRequest,
+    DashboardResponse,
+    DeleteDocumentsRequest,
+    ErrorResponse,
+    LoginRequest,
+    SetupPasswordRequest,
+)
+from ondevice_rag.ragcore.domain.enums import ErrorCode
+from ondevice_rag.server.documents.document_catalog_service import DocumentCatalogService
+from ondevice_rag.server.models import (
+    DeviceListItem,
+    DeviceListResponse,
+    DocumentListItem,
+    DocumentListResponse,
+)
+
+router = APIRouter()
+templates = Jinja2Templates(directory=str(Path(__file__).resolve().parents[1] / "templates"))
+
+
+def _error(status_code: int, code: ErrorCode, message: str) -> JSONResponse:
+    body = ErrorResponse(code=code, message=message)
+    return JSONResponse(status_code=status_code, content=body.model_dump(mode="json"))
+
+
+def _is_admin(request: Request) -> bool:
+    token = request.cookies.get("admin_session")
+    return bool(token and request.app.state.admin_sessions.touch(token))
+
+
+def _refresh_cookie(request: Request, response: Response, token: str) -> None:
+    response.set_cookie(
+        key="admin_session",
+        value=token,
+        # The 10-minute idle timeout is enforced by AdminSessionStore.touch().
+        # Keep a browser-session cookie so active sessions are not cut off at 10 minutes.
+        httponly=True,
+        secure=request.app.state.cookie_secure,
+        samesite="strict",
+        path="/",
+    )
+
+
+@router.post(api_paths.ADMIN_SETUP_PASSWORD, status_code=204)
+def setup_password(payload: SetupPasswordRequest, request: Request) -> Response:
+    service = request.app.state.admin_auth
+    if service.is_initialized():
+        return _error(409, ErrorCode.INVALID_INPUT, "관리자 암호가 이미 설정되어 있습니다.")
+    connection = request.app.state.settings_connection
+    try:
+        service.initialize_password(payload.new_password)
+        connection.commit()
+    except ValueError as exc:
+        connection.rollback()
+        return _error(422, ErrorCode.INVALID_INPUT, str(exc))
+    except Exception:
+        connection.rollback()
+        return _error(500, ErrorCode.INVALID_INPUT, "관리자 암호 설정에 실패했습니다.")
+    return Response(status_code=204)
+
+
+@router.post(api_paths.ADMIN_LOGIN, status_code=204)
+def login(payload: LoginRequest, request: Request) -> Response:
+    service = request.app.state.admin_auth
+    if not service.is_initialized():
+        return _error(409, ErrorCode.INVALID_INPUT, "먼저 관리자 암호를 설정해야 합니다.")
+    if not service.verify_password(payload.password):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "암호가 올바르지 않습니다.")
+    token = request.app.state.admin_sessions.open_session()
+    response = Response(status_code=204)
+    _refresh_cookie(request, response, token)
+    return response
+
+
+@router.post(api_paths.ADMIN_LOGOUT, status_code=204)
+def logout(request: Request) -> Response:
+    token = request.cookies.get("admin_session")
+    if token:
+        request.app.state.admin_sessions.close(token)
+    response = Response(status_code=204)
+    response.delete_cookie(
+        "admin_session",
+        path="/",
+        secure=request.app.state.cookie_secure,
+        httponly=True,
+        samesite="strict",
+    )
+    return response
+
+
+@router.post(api_paths.ADMIN_PASSWORD, status_code=204)
+def change_password(payload: ChangePasswordRequest, request: Request) -> Response:
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    connection = request.app.state.settings_connection
+    try:
+        result = request.app.state.admin_auth.change_password(
+            payload.current_password,
+            payload.new_password,
+            payload.confirm_password,
+        )
+        if not result.success:
+            connection.rollback()
+            return _error(422, ErrorCode.INVALID_INPUT, result.reason or "암호를 변경하지 못했습니다.")
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        return _error(500, ErrorCode.INVALID_INPUT, "암호를 변경하지 못했습니다.")
+    response = Response(status_code=204)
+    token = request.cookies.get("admin_session")
+    if token:
+        _refresh_cookie(request, response, token)
+    return response
+
+
+@router.get(api_paths.ADMIN_DASHBOARD, response_model=DashboardResponse)
+def dashboard(request: Request):
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    connection = request.app.state.db_connection()
+    try:
+        db_version = connection.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM db_versions"
+        ).fetchone()[0]
+        doc_count = connection.execute(
+            "SELECT COUNT(*) FROM documents WHERE status = 'REGISTERED'"
+        ).fetchone()[0]
+        now = datetime.now(timezone.utc).isoformat()
+        connected = connection.execute(
+            """
+            SELECT COUNT(*) FROM devices
+            WHERE status = 'ACTIVE'
+              AND last_seen_at IS NOT NULL
+              AND julianday(last_seen_at) >= julianday(?) - (15.0 / 86400.0)
+            """,
+            (now,),
+        ).fetchone()[0]
+        result = DashboardResponse(
+            db_version=int(db_version),
+            doc_count=int(doc_count),
+            connected_devices=int(connected),
+        )
+    finally:
+        connection.close()
+    response = JSONResponse(content=result.model_dump(mode="json"))
+    token = request.cookies.get("admin_session")
+    if token:
+        _refresh_cookie(request, response, token)
+    return response
+
+
+@router.get(api_paths.ADMIN_DOCUMENTS, response_model=DocumentListResponse)
+def list_documents(
+    request: Request,
+    keyword: str | None = Query(default=None, max_length=200),
+    access_level: int | None = Query(default=None, ge=1, le=3),
+):
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    connection = request.app.state.db_connection()
+    try:
+        items = DocumentCatalogService(connection).list_documents(
+            keyword=keyword,
+            access_level=access_level,
+        )
+        result = DocumentListResponse(items=items, total=len(items))
+    finally:
+        connection.close()
+    response = JSONResponse(content=result.model_dump(mode="json"))
+    token = request.cookies.get("admin_session")
+    if token:
+        _refresh_cookie(request, response, token)
+    return response
+
+
+@router.get(api_paths.ADMIN_DEVICES, response_model=DeviceListResponse)
+def list_devices(request: Request):
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    connection = request.app.state.db_connection()
+    try:
+        db_version = int(
+            connection.execute("SELECT COALESCE(MAX(version), 0) FROM db_versions").fetchone()[0]
+        )
+        rows = connection.execute(
+            """
+            SELECT d.device_id, d.device_name, d.status, d.access_level,
+                   d.applied_level, d.last_seen_at, d.synced_db_version,
+                   d.wipe_required,
+                   SUM(CASE WHEN o.verify_status IN ('QUEUED', 'RUNNING') THEN 1 ELSE 0 END)
+                       AS pending_verification_count
+            FROM devices AS d
+            LEFT JOIN offline_records AS o ON o.device_id = d.device_id
+            GROUP BY d.device_id
+            ORDER BY d.registered_at DESC
+            """
+        ).fetchall()
+        items = []
+        for row in rows:
+            pending = (
+                row["status"] == "ACTIVE"
+                and (
+                    row["wipe_required"] == 1
+                    or row["applied_level"] != row["access_level"]
+                    or row["synced_db_version"] is None
+                    or int(row["synced_db_version"]) < db_version
+                )
+            )
+            last_seen = row["last_seen_at"]
+            parsed_last_seen = datetime.fromisoformat(last_seen) if last_seen else None
+            items.append(
+                DeviceListItem(
+                    device_id=row["device_id"],
+                    device_name=row["device_name"],
+                    status=row["status"],
+                    access_level=row["access_level"],
+                    sync_pending=bool(pending),
+                    last_seen_at=parsed_last_seen,
+                    synced_db_version=row["synced_db_version"],
+                    pending_verification_count=int(row["pending_verification_count"] or 0),
+                )
+            )
+        result = DeviceListResponse(items=items, total=len(items))
+    finally:
+        connection.close()
+    response = JSONResponse(content=result.model_dump(mode="json"))
+    token = request.cookies.get("admin_session")
+    if token:
+        _refresh_cookie(request, response, token)
+    return response
+
+
+
+# ---------------------------------------------------------------- Browser pages (SCR-A01~A07)
+
+@router.get("/")
+def admin_root():
+    return RedirectResponse(url="/admin", status_code=302)
+
+
+@router.get("/admin/setup")
+def setup_page(request: Request):
+    if request.app.state.admin_auth.is_initialized():
+        return RedirectResponse(url="/admin/login", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={"mode": "setup", "title": "관리자 암호 설정"},
+    )
+
+
+@router.get("/admin/login")
+def login_page(request: Request):
+    if _is_admin(request):
+        return RedirectResponse(url="/admin", status_code=302)
+    if not request.app.state.admin_auth.is_initialized():
+        return RedirectResponse(url="/admin/setup", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={"mode": "login", "title": "관리자 로그인"},
+    )
+
+
+@router.get("/admin")
+def admin_home(request: Request):
+    if not request.app.state.admin_auth.is_initialized():
+        return RedirectResponse(url="/admin/setup", status_code=302)
+    if not _is_admin(request):
+        return RedirectResponse(url="/admin/login", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="main.html",
+        context={"title": "관리 메인"},
+    )
+
+
+@router.get("/admin/documents")
+def documents_page(request: Request):
+    if not _is_admin(request):
+        return RedirectResponse(url="/admin/login", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="documents.html",
+        context={"title": "업무 매뉴얼 목록"},
+    )
+
+
+@router.get("/admin/devices")
+def devices_page(request: Request):
+    if not _is_admin(request):
+        return RedirectResponse(url="/admin/login", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="devices.html",
+        context={"title": "단말기 관리"},
+    )
+
+
+@router.get("/admin/post-verifications")
+def post_verifications_page(request: Request):
+    if not _is_admin(request):
+        return RedirectResponse(url="/admin/login", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="post_verifications.html",
+        context={"title": "사후 검증 결과"},
+    )
+
+
+@router.get("/admin/password")
+def password_page(request: Request):
+    if not _is_admin(request):
+        return RedirectResponse(url="/admin/login", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="password.html",
+        context={"title": "관리자 암호 변경"},
+    )

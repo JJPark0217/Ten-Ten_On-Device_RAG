@@ -82,7 +82,7 @@ class LinkStatus:
 
     reachable은 heartbeat가 2회 연속 실패하기 전까지 참으로 남는다. device_status는 마지막으로
     확인한 단말기 상태라 연결이 끊겨도 그대로 둔다(6.3절). 나머지는 마지막 heartbeat 응답 값이며,
-    연결이 끊기면 서버 DB 버전만 남기고 거짓으로 돌린다.
+    연결이 끊기면 서버 DB 버전만 남기고 거짓(wipe_seq는 0)으로 돌린다.
     """
 
     reachable: bool
@@ -90,6 +90,7 @@ class LinkStatus:
     server_db_version: int | None = None   # 아직 heartbeat 응답을 받지 못했으면 None
     sync_required: bool = False            # 동기화 시작 조건 (6.5절 1단계)
     wipe_required: bool = False
+    wipe_seq: int = 0                      # 전체 삭제 지시 번호(wipe_required일 때 1 이상). 삭제 완료 보고에 되돌려 보낸다
     results_ready: bool = False
 
 

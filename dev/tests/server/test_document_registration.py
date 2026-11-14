@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import numpy as np
+
+from ondevice_rag.ragcore.domain.objects import ChunkRecord
+from ondevice_rag.ragcore.database import connect_database
+from ondevice_rag.server.documents.document_registration_service import (
+    DocumentRegistrationService,
+    UploadBatchStore,
+)
+from ondevice_rag.server.documents.ingestion_worker import IngestionWorker
+from ondevice_rag.server.documents.original_file_store import OriginalFileStore
+from ondevice_rag.server.sync.db_version_ledger import DbVersionLedger
+
+
+class FakePdfExtractor:
+    def extract_pages(self, path):
+        return [{
+            "page": 1,
+            "text": (
+                "This manual describes the equipment startup procedure. "
+                "Check the main power switch and wait until the status indicator is ready. "
+                "Confirm that all safety covers are closed before operating the machine."
+            ),
+        }]
+
+
+class FakeEmbedder:
+    model_id = "test-embedding"
+    dimension = 3
+
+    def embed_texts(self, texts):
+        vectors = np.zeros((len(texts), 3), dtype=np.float32)
+        for index, text in enumerate(texts):
+            vectors[index] = [1.0, float(len(text) % 10 + 1), 1.0]
+            vectors[index] /= np.linalg.norm(vectors[index])
+        return vectors
+
+
+class FakeVectorStore:
+    def __init__(self):
+        self.chunks = {}
+
+    def add_chunks(self, chunks, vectors, collection=None):
+        for record, vector in zip(chunks, vectors, strict=True):
+            self.chunks[record.chunk_id] = (record, vector.copy())
+
+    def delete_chunks_of_document(self, doc_id, collection=None):
+        keys = [key for key, (record, _) in self.chunks.items() if record.doc_id == doc_id]
+        for key in keys:
+            del self.chunks[key]
+        return len(keys)
+
+    def count_chunks_of_document(self, doc_id, collection=None):
+        return sum(record.doc_id == doc_id for record, _ in self.chunks.values())
+
+
+def _connect_to_fixture_db(connection):
+    from pathlib import Path
+    path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+    return lambda: connect_database(path)
+
+
+def test_upload_is_indexed_and_db_version_increases_once(server_database, tmp_path):
+    connect = _connect_to_fixture_db(server_database)
+    vector = FakeVectorStore()
+    store = OriginalFileStore(tmp_path)
+    batches = UploadBatchStore()
+    worker = IngestionWorker(
+        db_connect=connect,
+        original_store=store,
+        vector_store=vector,
+        embedder=FakeEmbedder(),
+        pdf_extractor=FakePdfExtractor(),
+        batch_store=batches,
+    )
+    service = DocumentRegistrationService(
+        db_connect=connect,
+        original_store=store,
+        ingestion_worker=worker,
+        batch_store=batches,
+    )
+
+    batch_id = service.accept_uploads([("Equipment_v1.2.pdf", b"fake-pdf-content")], 2)
+    assert worker.process_next()
+
+    batch = service.get_batch(batch_id)
+    assert batch is not None and batch.completed
+    assert batch.success_count == 1
+    check = connect()
+    try:
+        row = check.execute("SELECT status, chunk_count FROM documents").fetchone()
+        assert row["status"] == "REGISTERED"
+        assert row["chunk_count"] > 0
+        assert DbVersionLedger.current_version(check) == 1
+    finally:
+        check.close()
+    assert len(vector.chunks) > 0
+
+
+def test_upload_with_missing_adapters_fails_explicitly_and_cleans_processing_row(server_database, tmp_path):
+    connect = _connect_to_fixture_db(server_database)
+    store = OriginalFileStore(tmp_path)
+    batches = UploadBatchStore()
+    worker = IngestionWorker(db_connect=connect, original_store=store, batch_store=batches)
+    service = DocumentRegistrationService(
+        db_connect=connect, original_store=store, ingestion_worker=worker, batch_store=batches
+    )
+
+    batch_id = service.accept_uploads([("Manual_v1.pdf", b"pdf-data")], 1)
+    assert worker.process_next()
+    batch = service.get_batch(batch_id)
+    assert batch is not None and batch.failure_count == 1
+    check = connect()
+    try:
+        assert check.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
+    finally:
+        check.close()
+    assert not list((tmp_path / "originals").rglob("*.pdf"))
