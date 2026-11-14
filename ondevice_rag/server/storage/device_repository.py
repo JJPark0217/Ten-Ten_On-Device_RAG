@@ -160,15 +160,22 @@ class DeviceRepository:
     def suspend(self, device_id: str) -> bool:
         """ACTIVE만 SUSPENDED로 바꾼다. 토큰은 그대로 둔다.
 
-        토큰이 있으면 wipe_required=1로 올리고 wipe_seq(삭제 지시 번호)를 1 올린다. 토큰이 없는 단말기는
-        삭제 완료를 보고할 수 없으므로 wipe_required도 wipe_seq도 올리지 않는다.
+        삭제할 로컬 데이터가 있을 수 있으면 wipe_required=1로 올리고 wipe_seq(삭제 지시 번호)를 1 올린다.
+        "있을 수 있다"는 토큰이 있거나(수령한 적이 있음), 동기화 기록(applied_level·synced_db_version)이 남아 있는
+        경우다. 토큰 재설정(reset_credential)으로 토큰만 비워진 단말기도 옛 데이터를 가지고 있으므로 후자가
+        필요하다. 토큰도 기록도 없으면 새 지시를 올리지 않고 wipe_required·wipe_seq를 그대로 둔다(재승인 뒤 삭제가
+        끝나지 않은 단말기의 기존 지시는 지우지 않는다).
+        토큰이 없는 채 지시가 올라간 단말기는 삭제 완료를 보고할 수 없으므로, 재승인 뒤 토큰을 받고 첫
+        heartbeat에서 지시를 받는다.
         없는 단말기와 이미 중지된 단말기는 모두 False이므로 구분이 필요하면 호출자가 get으로 확인한다.
         """
         cursor = self._connection.execute(
             """UPDATE devices
                SET status = 'SUSPENDED',
-                   wipe_required = CASE WHEN device_token_hash IS NULL THEN 0 ELSE 1 END,
-                   wipe_seq = CASE WHEN device_token_hash IS NULL THEN wipe_seq ELSE wipe_seq + 1 END
+                   wipe_required = CASE WHEN device_token_hash IS NOT NULL
+                       OR applied_level IS NOT NULL OR synced_db_version IS NOT NULL THEN 1 ELSE wipe_required END,
+                   wipe_seq = CASE WHEN device_token_hash IS NOT NULL
+                       OR applied_level IS NOT NULL OR synced_db_version IS NOT NULL THEN wipe_seq + 1 ELSE wipe_seq END
                WHERE device_id = ? AND status = 'ACTIVE'""",
             (device_id,),
         )

@@ -1,4 +1,4 @@
-"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v3 5.5절). 지금은 S-21 request_registration, S-23 issue_credential이 있다.
+"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v3 5.5절). 지금은 S-21 request_registration, S-23 issue_credential, 토큰 재설정 reset_credential이 있다.
 
 규칙
 - 인스턴스는 요청 하나가 쓰는 연결 하나에 묶인다(요청마다 새로 만든다). 연결은
@@ -11,15 +11,19 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import re
 import secrets
 import sqlite3
 import uuid
+from typing import Protocol
 
 from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse
 from ondevice_rag.ragcore.domain.enums import DeviceStatus
 from ondevice_rag.server.devices.credential_hash import hash_credential
 from ondevice_rag.server.storage.device_repository import DeviceRepository
+
+logger = logging.getLogger(__name__)
 
 REG_SECRET_MIN_LENGTH = 32     # 단말기는 secrets.token_hex(32) = 64자를 보낸다. 솔트 없는 해시의 전제를 지키는 하한
 REG_SECRET_MAX_LENGTH = 512
@@ -29,6 +33,20 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 class RegistrationSecretMismatch(Exception):
     """이미 등록된 device_id에 다른 reg_secret으로 등록을 요청했다. 라우트가 401 TOKEN_INVALID로 바꾼다."""
+
+
+class AdminPasswordVerifier(Protocol):
+    """관리자 암호 확인기. PR #20의 AdminAuthService.verify_password가 그대로 들어맞는다."""
+
+    def verify_password(self, password: str) -> bool: ...
+
+
+class AdminPasswordMismatch(Exception):
+    """관리자 암호가 틀렸다(설정 전 포함). 라우트가 403 ADMIN_PASSWORD_MISMATCH로 바꾼다."""
+
+
+class DeviceNotActive(Exception):
+    """ACTIVE 단말기만 할 수 있는 작업을 다른 상태(PENDING·SUSPENDED)에 요청했다. 라우트가 422 INVALID_INPUT으로 바꾼다."""
 
 
 class DeviceNotRegistered(Exception):
@@ -71,8 +89,18 @@ def _check_reg_secret(reg_secret: object) -> str:
 
 
 class DeviceRegistryService:
-    def __init__(self, connection: sqlite3.Connection) -> None:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        admin_verifier: AdminPasswordVerifier | None = None,
+    ) -> None:
+        """admin_verifier는 관리자 암호가 필요한 메서드(reset_credential 등)에만 쓴다.
+
+        검증기는 서비스 연결과 별개의 연결·잠금을 쓰는 앱 공유 객체여야 하고(AdminAuthService), 암호 확인은
+        서비스 연결에 트랜잭션이 열리기 전에 한다(느린 PBKDF2 동안 쓰기 잠금을 잡지 않는다)."""
         self._connection = connection
+        self._admin_verifier = admin_verifier
         self._devices = DeviceRepository(connection)
 
     def request_registration(
@@ -105,8 +133,8 @@ class DeviceRegistryService:
         """토큰을 수령한다(POST /devices/{device_id}/credential). 승인 뒤 첫 수령에서만 토큰 원문을 준다.
 
         - 승인 전(PENDING)·사용 중지(SUSPENDED)·이미 수령한 ACTIVE: 상태만 돌려주고 토큰은 없다.
-          (이미 수령했는데 단말기가 토큰을 잃었다면 이 요청으로는 복구할 수 없다. reset_credential로
-          수령 대기를 되돌리는 관리 경로는 아직 설계에 없다.)
+          (이미 수령했는데 단말기가 토큰을 잃었다면 이 요청으로는 복구할 수 없다. 관리자가
+          reset_credential로 수령 대기를 되돌려야 한다.)
         - 승인 뒤 첫 수령: 토큰 생성 → claim_credential(해시만 저장) → commit 성공 → 원문 반환 순서다.
           commit이 실패하면 rollback하고 예외를 올리며 원문은 어디에도 나가지 않는다. 반대로 commit은
           됐는데 응답이 단말기에 닿지 못하면 토큰을 잃는다.
@@ -144,6 +172,37 @@ class DeviceRegistryService:
         except BaseException:
             self._connection.rollback()
             raise
+
+    def reset_credential(self, device_id: str, admin_password: str) -> None:
+        """토큰 응답이 유실된 단말기를 위해 관리자가 토큰을 재설정한다(관리자 암호 확인).
+
+        옛 토큰은 즉시 무효가 되고 수령 대기로 돌아가, 단말기가 /credential로 새 토큰을 한 번 받는다.
+        ACTIVE 단말기만 가능하다(사용 중지 단말기는 그 토큰으로 삭제 지시를 받아야 하므로 막는다. 토큰을 잃은
+        사용 중지 단말기는 재승인 → 재설정 순서로 복구한다). 아직 수령 전인 ACTIVE에 불러도 성공한다(멱등).
+        wipe_required·wipe_seq·동기화 기록은 건드리지 않는다.
+        주의: 토큰을 잃지 않은 단말기를 재설정하면 그 단말기의 현재 토큰도 무효가 된다.
+        순서: 입력 검사 → 관리자 암호 → 존재·상태. 암호가 틀리거나 설정 전이면 AdminPasswordMismatch,
+        없는 단말기는 DeviceNotRegistered, ACTIVE가 아니면 DeviceNotActive, 형식 오류는 ValueError.
+        """
+        device_id = _check_device_id(device_id)
+        if not isinstance(admin_password, str) or not admin_password:
+            raise ValueError("admin_password는 비어 있지 않은 문자열이어야 합니다.")
+        if self._admin_verifier is None:
+            raise RuntimeError("관리자 암호 확인기가 설정되지 않았습니다.")
+        self._require_clean_connection()
+        if not self._admin_verifier.verify_password(admin_password):
+            raise AdminPasswordMismatch("관리자 암호가 일치하지 않습니다.")
+        try:
+            if not self._devices.reset_credential(device_id):
+                record = self._devices.get(device_id)
+                if record is None:
+                    raise DeviceNotRegistered(f"device_id {device_id}는 등록되어 있지 않습니다.")
+                raise DeviceNotActive("사용 중(ACTIVE)인 단말기만 토큰을 재설정할 수 있습니다.")
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        logger.info("토큰 재설정 device_id=%s", device_id)
 
     def _require_clean_connection(self) -> None:
         if self._connection.in_transaction:

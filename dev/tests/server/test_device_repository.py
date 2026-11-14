@@ -193,6 +193,32 @@ def test_suspend_without_token_does_not_require_wipe(repo):
     assert rec.status == "SUSPENDED" and rec.wipe_required is False
 
 
+@pytest.mark.parametrize("record", [(2, None), (None, 5), (2, 5)], ids=["level", "version", "both"])
+def test_suspend_after_reset_credential_still_requires_wipe(repo, record):
+    """토큰만 비워진(재설정) 단말기도 동기화 기록이 있으면 삭제 지시가 걸린다."""
+    _active(repo)
+    repo.claim_credential("d1", "tok")
+    assert repo.record_sync_complete("d1", record[0], record[1], wiped=False)
+    assert repo.reset_credential("d1") is True
+    assert repo.get("d1").device_token_hash is None
+    assert repo.suspend("d1") is True
+    rec = repo.get("d1")
+    assert rec.wipe_required is True and rec.wipe_seq == 1 and rec.device_token_hash is None
+
+
+def test_suspend_reset_after_wipe_report_does_not_require_wipe_again(repo):
+    _active(repo)
+    repo.claim_credential("d1", "tok")
+    repo.record_sync_complete("d1", 2, 5, wiped=False)
+    repo.suspend("d1")
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1) is True
+    repo.approve("d1", "n", 2)
+    repo.reset_credential("d1")
+    assert repo.suspend("d1") is True
+    rec = repo.get("d1")
+    assert rec.wipe_required is False and rec.wipe_seq == 1
+
+
 def test_suspend_only_active(repo):
     repo.register("d1", "n", "h")
     assert repo.suspend("d1") is False
