@@ -173,8 +173,11 @@ class QueryResultBody(_Response):
 
 class QueryJobResponse(_Response):
     status: QueryJobStatus
-    stage: str | None = None                  # 진행 단계 이름. 값 목록은 QueryJobBoard 구현 때 정한다(가정)
-    result: QueryResultBody | None = None     # DONE일 때만. FAILED는 status=FAILED 결과를 담는다(가정)
+    # 진행 단계 키. 처리 로그 timing_ms의 키와 같다(server/query/query_job_board.STAGE_KEYS: analyze, embed, risk,
+    # retrieve_1, confidence, decide, expand_retrieve_2, consistency, generate, answer_check). 풀에서 기다리는 동안 None
+    stage: str | None = None
+    # DONE·FAILED일 때만. FAILED는 status=FAILED 결과(최종 모드 ERROR)를 담는다(실행 중 예외·작업 마감·권한 등급 하락 포함)
+    result: QueryResultBody | None = None
 
 
 # ---------------------------------------------------------------- 동기화 (FR-23, FR-24)
