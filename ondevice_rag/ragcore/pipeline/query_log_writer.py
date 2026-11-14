@@ -1,0 +1,71 @@
+"""Write one JSONL record for each question, even on failed queries."""
+from __future__ import annotations
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from dataclasses import is_dataclass, fields
+import json
+import logging
+
+logger = logging.getLogger(__name__)
+_STAGES = ("analyze", "embed", "risk", "retrieve_1", "confidence", "decide", "expand_retrieve_2",
+           "consistency", "generate", "answer_check", "network", "total")
+
+
+def _jsonable(value):
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if is_dataclass(value):
+        return {field.name: _jsonable(getattr(value, field.name)) for field in fields(value) if field.name != "embedding"}
+    if isinstance(value, (tuple, list)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if hasattr(value, "item"):
+        return value.item()
+    return value
+
+
+class QueryLogWriter:
+    def __init__(self, data_root="var"):
+        self.folder = Path(data_root) / "logs"
+
+    def build_record(self, ctx) -> dict:
+        confidence = _jsonable(ctx.confidence) if ctx.confidence else None
+        if confidence is not None:
+            confidence["second_score"] = getattr(ctx, "second_score", None)
+        risk = _jsonable(ctx.risk)
+        check = _jsonable(ctx.answer_check)
+        if check is not None:
+            check["seeds"] = list(getattr(ctx, "recheck_seeds", ())) if getattr(ctx, "recheck_seeds", None) else None
+        def hits(result):
+            if result is None:
+                return None
+            return [{key: getattr(item, key) for key in ("doc_name", "version", "page", "section", "access_level", "similarity")}
+                    for item in result.hits]
+        retrieval = {"first": hits(ctx.first), "second": hits(ctx.second),
+                     "dropped_by_permission": sum(item.dropped_by_permission for item in (ctx.first, ctx.second) if item)}
+        return {"query_id": ctx.query_id, "asked_at": _jsonable(ctx.asked_at), "question": ctx.question,
+                "meta": _jsonable(ctx.meta), "device_id": ctx.device_id, "access_level": ctx.access_level,
+                "db_version": ctx.db_version, "processed_by": _jsonable(getattr(ctx, "processed_by", None)),
+                "operating_mode": _jsonable(ctx.operating_mode), "switched_to_offline": ctx.switched_to_offline,
+                "risk": risk, "confidence": confidence, "resource": _jsonable(ctx.resource),
+                "mode": {"decided_mode": _jsonable(ctx.decided_mode), "processing_mode": _jsonable(ctx.processing_mode),
+                         "abstain_reason": _jsonable(ctx.abstain.reason if ctx.abstain else None)},
+                "retrieval": retrieval, "evidence": [{key: getattr(hit, key) for key in
+                                                      ("doc_name", "version", "page", "section")} for hit in ctx.evidence],
+                "answer_check": check,
+                "llm_no_answer": "찾을 수 없습니다" in ctx.answer.text if ctx.answer else None,
+                "timing_ms": {key: ctx.timing_ms.get(key) for key in _STAGES},
+                "peak_rss_mb": ctx.peak_rss_mb}
+
+    def write(self, ctx) -> None:
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            target = self.folder / f"query-{ctx.asked_at:%Y%m%d}.jsonl"
+            with target.open("a", encoding="utf-8") as output:
+                output.write(json.dumps(self.build_record(ctx), ensure_ascii=False, allow_nan=False) + "\n")
+        except (OSError, TypeError, ValueError):
+            logger.exception("Could not write query log")
