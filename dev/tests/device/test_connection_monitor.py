@@ -13,7 +13,7 @@ import pytest
 from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout, ServerUnreachable
 from ondevice_rag.device.runtime.adaptive_runtime_controller import AdaptiveRuntimeController
 from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor
-from ondevice_rag.ragcore.domain.api_schemas import HeartbeatReply
+from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse, HeartbeatReply
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode, OperatingMode
 
 ACTIVE, PENDING, SUSPENDED = DeviceStatus.ACTIVE, DeviceStatus.PENDING, DeviceStatus.SUSPENDED
@@ -77,11 +77,20 @@ class _Identity:
     """DeviceIdentityStore 흉내(PR #12와 같은 약속). 토큰이 있으면 서버에 묻지 않고 True를 준다.
     없으면 정해 둔 서버 응답을 차례로 돌려주고, True면 토큰이 생긴다."""
 
-    def __init__(self, *results, token="token") -> None:
+    def __init__(self, *results, token="token", recover=None) -> None:
         self._results = list(results) or [False]
         self.token = token
         self.calls = 0         # try_pickup_credential 호출 수
         self.server_calls = 0  # 그중 서버에 물은 수
+        self._recover = list(recover) if recover else [None]  # recover_credential이 차례로 돌려줄 결과
+        self.recovered: list[str] = []                         # recover_credential에 넘어온 거절 토큰
+
+    def recover_credential(self, rejected: str):
+        self.recovered.append(rejected)
+        result = _next(self._recover)
+        if result is not None and result.device_token is not None:
+            self.token = result.device_token
+        return result
 
     def try_pickup_credential(self) -> bool:
         self.calls += 1
@@ -735,3 +744,193 @@ def test_operating_mode_follows_connection():
     assert arc.decide_operating_mode() is OperatingMode.INTERNAL  # 1회 실패로는 바꾸지 않는다
     monitor._check_once()
     assert arc.decide_operating_mode() is OperatingMode.OFFLINE
+
+
+# ---------------------------------------------------------------- 토큰 거절 뒤 복구(관리자 토큰 재설정)
+
+_TOKEN_INVALID = ServerApiError(401, ErrorCode.TOKEN_INVALID, "invalid token")
+
+
+def _cred(status=ACTIVE, token=None) -> CredentialResponse:
+    return CredentialResponse(status=status, device_token=token)
+
+
+def _connected(monitor, reply=None) -> None:
+    """먼저 heartbeat 한 번으로 연결됨 상태를 만든다."""
+    monitor._api._results.insert(0, reply or _reply(sync=True, wipe=True, wipe_seq=3))
+    monitor._check_once()
+    assert monitor.current().reachable
+
+
+def test_rejected_token_is_sent_to_recovery():
+    identity = _Identity(token="old")
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    monitor._check_once()
+    assert identity.recovered == ["old"]
+
+
+def test_new_token_keeps_link_and_wakes_next_check_at_once():
+    identity = _Identity(recover=[_cred(token="new")])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID, _reply(sync=True, wipe=True, wipe_seq=3)), identity=identity)
+    _connected(monitor)
+    before = monitor.current()
+    seen = []
+    monitor.on_change(lambda old, new: seen.append(new))
+    monitor._check_once()                          # 401 → 새 토큰
+    assert monitor.current() == before             # 동기화·삭제 지시 값이 꺼졌다 켜지지 않는다
+    assert monitor._wake.is_set() and monitor._failures == 0 and seen == []
+    monitor._check_once()                          # 새 토큰으로 heartbeat
+    assert monitor.current() == before and seen == []
+    assert identity.token == "new"
+
+
+@pytest.mark.parametrize("reply_status", [ACTIVE, SUSPENDED])
+def test_no_new_token_counts_as_failure_and_marks_rejected(reply_status):
+    settings = _Settings(device_status="ACTIVE")
+    identity = _Identity(recover=[_cred(status=reply_status)])
+    monitor = _monitor(settings, _Api(_TOKEN_INVALID), identity)
+    _connected(monitor, _reply())
+    monitor._check_once()
+    link = monitor.current()
+    assert link.reachable and link.token_rejected and link.device_status is reply_status
+    assert settings.device_status == reply_status
+    monitor._check_once()                          # 2회 연속이면 지금처럼 끊김
+    link = monitor.current()
+    assert not link.reachable and link.token_rejected and link.device_status is reply_status
+
+
+def test_rejection_is_announced_once_per_check():
+    identity = _Identity(recover=[_cred(status=SUSPENDED)])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    seen = []
+    monitor.on_change(lambda old, new: seen.append(new))
+    monitor._check_once()                          # 1회째: 연결은 유지, 거절·상태만 바뀜
+    assert len(seen) == 1 and seen[0].reachable and seen[0].token_rejected and seen[0].device_status is SUSPENDED
+    monitor._check_once()                          # 2회째: 끊김
+    assert len(seen) == 2 and not seen[1].reachable and seen[1].token_rejected
+
+
+def test_rejection_on_the_disconnecting_check_is_one_notification(caplog):
+    """서버 끊김 1회 뒤 첫 401: 거절·상태 변경과 끊김을 한 번에 알린다(연결됨+거절 중간 상태가 보이지 않는다)."""
+    identity = _Identity(recover=[_cred(status=SUSPENDED)])
+    api = _Api(ServerUnreachable("x"), _TOKEN_INVALID)
+    monitor = _monitor(api=api, identity=identity)
+    _connected(monitor, _reply())
+    monitor._check_once()                          # 끊김 1회
+    seen = []
+    monitor.on_change(lambda old, new: seen.append(new))
+    with caplog.at_level(logging.INFO):
+        monitor._check_once()                      # 401: 2회째
+    assert len(seen) == 1
+    assert not seen[0].reachable and seen[0].token_rejected and seen[0].device_status is SUSPENDED
+    assert "서버 연결이 끊겼습니다" in caplog.text
+
+
+def test_rejection_after_already_disconnected_does_not_log_disconnect_again(caplog):
+    identity = _Identity(recover=[_cred(status=SUSPENDED)])
+    monitor = _monitor(api=_Api(ServerUnreachable("x"), ServerUnreachable("x"), _TOKEN_INVALID), identity=identity)
+    monitor._check_once()
+    monitor._check_once()
+    with caplog.at_level(logging.INFO):
+        monitor._check_once()
+    assert monitor.current().token_rejected and monitor.current().device_status is SUSPENDED
+    assert "서버 연결이 끊겼습니다" not in caplog.text
+
+
+def test_failure_kind_and_log_use_the_heartbeat_error_not_the_recovery_error(caplog):
+    identity = _Identity(recover=[ServerUnreachable("recover-down")])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "401" in errors[0].getMessage() and "recover-down" not in errors[0].getMessage()
+
+
+def test_pause_during_recovery_discards_the_rejection():
+    identity = _Identity(recover=[_cred()])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    original = identity.recover_credential
+
+    def pause_then_recover(token):
+        monitor.pause()
+        return original(token)
+
+    identity.recover_credential = pause_then_recover
+    monitor._check_once()
+    assert not monitor.current().token_rejected and monitor._failures == 0
+
+
+def test_suspended_reply_stops_internal_mode_at_once():
+    identity = _Identity(recover=[_cred(status=SUSPENDED)])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    arc = AdaptiveRuntimeController(
+        settings=SimpleNamespace(offline_locked=False), connection_monitor=monitor, resource_monitor=None,
+    )
+    monitor._check_once()
+    assert arc.decide_operating_mode() is OperatingMode.OFFLINE
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [None, ServerUnreachable("x"), ServerTimeout("x"), ServerApiError(404, ErrorCode.NOT_FOUND, "없음"), RuntimeError("bug")],
+    ids=["already-changed", "unreachable", "timeout", "not-found", "unexpected"],
+)
+def test_recovery_failure_keeps_status_counts_once_and_logs_admin_note(outcome, caplog):
+    settings = _Settings(device_status="ACTIVE")
+    identity = _Identity(recover=[outcome])
+    monitor = _monitor(settings, _Api(_TOKEN_INVALID), identity)
+    _connected(monitor, _reply())
+    writes = list(settings.status_writes)
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    link = monitor.current()
+    assert link.token_rejected and link.device_status is ACTIVE and monitor._failures == 1
+    assert settings.status_writes == writes
+    assert "관리자 확인이 필요합니다" in caplog.text
+
+
+def test_token_rejected_survives_disconnect_and_pause_and_clears_on_success():
+    identity = _Identity(recover=[_cred()])
+    api = _Api(_TOKEN_INVALID, _TOKEN_INVALID, ServerUnreachable("x"), ServerUnreachable("x"), _reply())
+    monitor = _monitor(api=api, identity=identity)
+    for _ in range(4):
+        monitor._check_once()
+    assert not monitor.current().reachable and monitor.current().token_rejected
+    monitor.pause()
+    assert monitor.current().token_rejected
+    monitor._paused = False
+    monitor._check_once()
+    assert monitor.current().reachable and not monitor.current().token_rejected
+
+
+def test_no_recovery_while_paused_or_stopping():
+    for stop in (False, True):
+        identity = _Identity()
+        monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+        if stop:
+            monitor._stop.set()
+        else:
+            monitor._paused = True
+        monitor._check_once()
+        assert identity.recovered == []
+
+
+def test_missing_token_still_fails_without_recovery(caplog):
+    """try_pickup이 True인데 토큰이 없어 클라이언트가 401을 낸 경우(보낸 토큰 없음)는 복구하지 않는다."""
+
+    class _NoToken(_Identity):
+        def try_pickup_credential(self) -> bool:
+            return True
+
+    identity = _NoToken(token=None)
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    assert identity.recovered == [] and monitor._failures == 1
+    assert not monitor.current().token_rejected
+    assert "관리자 확인이 필요합니다" in caplog.text

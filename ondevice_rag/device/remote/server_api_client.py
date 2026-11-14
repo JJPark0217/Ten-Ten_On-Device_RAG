@@ -219,11 +219,17 @@ class ServerApiClient:
             body=RegisterRequest(device_id=device_id, device_name=device_name, reg_secret=reg_secret),
         )
 
-    def pickup_credential(self, device_id: str, reg_secret: str) -> CredentialResponse:
-        """POST /devices/{device_id}/credential. 승인 뒤 첫 수령이면 device_token이 함께 온다(한 번만)."""
+    def pickup_credential(
+        self, device_id: str, reg_secret: str, *, timeout: float | None = None,
+    ) -> CredentialResponse:
+        """POST /devices/{device_id}/credential. 승인 뒤 첫 수령이면 device_token이 함께 온다(한 번만).
+
+        timeout을 주지 않으면 TIMEOUT_DEFAULT. 토큰 복구(DeviceIdentityStore.recover_credential)는 연결 확인
+        스레드에서 부르므로 짧은 값을 넘긴다. httpx에 넘기는 값은 connect·read 등 단계마다의 한도다.
+        """
         return self._call(
             "POST", api_paths.DEVICE_CREDENTIAL.format(device_id=device_id), CredentialResponse, auth=False,
-            body=CredentialRequest(reg_secret=reg_secret),
+            timeout=timeout, body=CredentialRequest(reg_secret=reg_secret),
         )
 
     # D-12 연결 확인

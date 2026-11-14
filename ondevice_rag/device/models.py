@@ -80,6 +80,9 @@ class LinkStatus:
     reachable은 heartbeat가 2회 연속 실패하기 전까지 참으로 남는다. device_status는 마지막으로
     확인한 단말기 상태라 연결이 끊겨도 그대로 둔다(6.3절). 나머지는 마지막 heartbeat 응답 값이며,
     연결이 끊기면 서버 DB 버전만 남기고 거짓(wipe_seq는 0)으로 돌린다.
+    token_rejected는 서버가 단말기 토큰을 거절했고 스스로 다시 받지도 못한 상태(관리자 토큰 재설정 필요).
+    device_status처럼 마지막으로 확인한 사실이라 연결이 끊겨도 그대로 두고, heartbeat가 성공하면 거짓이 된다.
+    저장하지 않으므로 재시작하면 거짓으로 시작한다.
     """
 
     reachable: bool
@@ -89,3 +92,4 @@ class LinkStatus:
     wipe_required: bool = False
     wipe_seq: int = 0                      # 전체 삭제 지시 번호(wipe_required일 때 1 이상). 삭제 완료 보고에 되돌려 보낸다
     results_ready: bool = False
+    token_rejected: bool = False           # 마지막 필드로 둔다(기존 위치 인자 생성과 비교가 그대로 동작하게)

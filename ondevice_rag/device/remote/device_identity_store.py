@@ -25,6 +25,8 @@
     - 서버로 요청을 보내는 일은 직접 하지 않고 ServerApiClient(register_device, pickup_credential)에 맡긴다.
     - ConnectionMonitor가 확인 주기(5초)마다 try_pickup_credential()을 부른다. 토큰이 이미 있으면 서버에 묻지
       않고 True를 준다(저장하지 못한 토큰은 이때 다시 저장한다).
+    - 가진 토큰을 서버가 거절하면(heartbeat 401 TOKEN_INVALID) ConnectionMonitor가 recover_credential()을 부른다.
+      관리자가 토큰을 재설정했다면 서버가 새 토큰을 한 번 내려주고, 아니면 상태만 준다.
     - DB 접근은 DeviceSettingsRepository로 한다. 이 클래스는 요청마다 DB를 읽지 않도록 값을 메모리에 두고,
       바뀔 때만 DB에 쓴다(token은 요청마다 읽히므로).
 
@@ -44,10 +46,15 @@ import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 
-from ondevice_rag.device.remote.server_api_client import ServerApiClient
+from ondevice_rag.device.remote.server_api_client import TIMEOUT_HEARTBEAT, ServerApiClient
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository, parse_bool
+from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse
 
 logger = logging.getLogger(__name__)
+
+# 토큰 복구 요청의 제한 시간(초). 연결 확인 스레드에서 heartbeat 뒤에 보내므로 heartbeat와 같은 값을 쓴다.
+# 단말기가 먼저 끊으면 서버가 이미 commit한 새 토큰을 잃으므로 너무 짧게 하지 않는다.
+RECOVERY_TIMEOUT_S = TIMEOUT_HEARTBEAT
 
 # device_settings의 key
 KEY_DEVICE_ID = "device_id"
@@ -133,8 +140,9 @@ class DeviceIdentityStore:
         """서버에 등록 요청과 토큰 수령 요청을 보내고, 받은 토큰을 보관한다.
         토큰을 보관했거나 이미 갖고 있으면 True, 서버에 닿았지만 토큰을 받지 못했으면 False를 돌려준다.
         False는 두 경우다: 서버가 아직 승인 전이라고 답했을 때, 그리고 이미 토큰을 수령한 뒤 단말기가 토큰을
-        잃었을 때(서버는 토큰을 한 번만 내려주므로 응답 상태가 ACTIVE여도 토큰은 없다). 이 둘은 반환값만으로
-        구분되지 않는다(응답의 상태가 호출 측에 전달되지 않는 설계 공백).
+        잃었을 때(서버는 토큰을 한 번만 내려주므로 응답 상태가 ACTIVE여도 토큰은 없다. 관리자가 토큰을 재설정하면
+        다음 호출에서 받는다). 이 둘은 반환값만으로 구분되지 않는다(응답의 상태가 호출 측에 전달되지 않는 설계 공백).
+        토큰을 가진 채 서버가 거절한 경우는 이 메서드가 아니라 recover_credential()이 다룬다.
 
         서버에 연결하지 못하면(ServerUnreachable, ServerTimeout) 예외를 그대로 올린다. False로 바꾸면
         호출 측(ConnectionMonitor)이 "서버에 닿았고 승인 전"으로 읽어, 서버가 꺼져 있어도 연결됨으로
@@ -184,6 +192,47 @@ class DeviceIdentityStore:
                     "그 전에 프로그램이 꺼지면 토큰을 잃으니 관리자 확인이 필요합니다.", error,
                 )
             return True
+
+    def recover_credential(self, rejected: str) -> CredentialResponse | None:
+        """서버가 거절한 토큰(rejected) 대신 새 토큰을 받아 온다. 연결 확인 스레드에서만 부른다.
+
+        관리자가 토큰을 재설정하면 서버는 옛 토큰을 무효로 하고 새 토큰을 한 번 내려준다(서버 reset_credential).
+        rejected는 거절당한 요청에 실제로 붙인 토큰이다. 지금 토큰이 그것과 다르면(이미 바뀜) 서버에 묻지 않고
+        None을 돌려준다. 토큰이 없을 때도 None이다(그 경우는 try_pickup_credential()이 다룬다).
+
+        그 밖에는 등록 비밀값으로 토큰 수령을 요청하고(제한 시간 RECOVERY_TIMEOUT_S) 서버 응답을 돌려준다.
+        - 새 토큰이 왔으면 메모리 토큰을 바꾸고 저장한다. 저장에 실패해도 예외 없이 응답을 돌려주며,
+          try_pickup_credential()처럼 다음 호출 때 다시 저장한다.
+        - 토큰이 없으면(이미 수령한 ACTIVE, SUSPENDED, PENDING) 옛 토큰을 지우지 않는다. 지우면 승인 대기로
+          잘못 보이고, 서버 쪽 일시 이상으로 온 거절에 토큰을 영구히 잃는다. 응답의 상태는 호출 측이 쓴다.
+        ServerUnreachable·ServerTimeout·ServerApiError(401 비밀값 불일치, 404 미등록 등)는 그대로 올리고
+        옛 토큰은 그대로 둔다.
+        """
+        with self._lock:
+            if self._token is None or self._token != rejected:
+                return None
+            assert self._device_id is not None and self._reg_secret is not None
+            reply = self._api.pickup_credential(
+                self._device_id, self._reg_secret, timeout=RECOVERY_TIMEOUT_S,
+            )
+            if reply.device_token is None:
+                logger.debug("토큰 복구: 새 토큰 없음 (서버 상태: %s)", reply.status)
+                return reply
+
+            # 서버는 원문을 한 번만 보내므로 저장보다 먼저 메모리에 둔다.
+            self._token = reply.device_token
+            try:
+                self._write({KEY_DEVICE_TOKEN: self._token})
+            except sqlite3.Error as error:
+                self._token_unsaved = True
+                logger.error(
+                    "새로 받은 토큰을 DB에 저장하지 못했습니다 (%s). 다음 확인 때 다시 저장합니다. "
+                    "그 전에 프로그램이 꺼지면 거절된 옛 토큰이 남아 관리자 토큰 재설정이 다시 필요합니다.", error,
+                )
+            else:
+                self._token_unsaved = False
+                logger.info("서버가 거절한 토큰을 새 토큰으로 바꿨습니다")
+            return reply
 
     def _retry_save_token(self) -> None:
         """저장하지 못한 토큰을 다시 저장한다. 실패해도 예외를 올리지 않고 다음 호출 때 다시 시도한다.

@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 
 LinkListener = Callable[[LinkStatus, LinkStatus], None]  # (이전 상태, 새 상태)
 
+# 서버가 단말기 토큰을 거절했고 스스로 다시 받지도 못했을 때 남기는 문구(관리자 토큰 재설정 필요)
+_TOKEN_REJECTED_NOTE = "서버가 단말기 토큰을 받지 않습니다. 관리자 확인이 필요합니다"
+
 
 class ConnectionMonitor:
     """서버 연결을 주기적으로 확인하고, 상태가 바뀌면 등록된 쪽에 알린다.
@@ -44,6 +47,9 @@ class ConnectionMonitor:
       없으면 등록·토큰 수령을 요청해 받았으면 True, 승인 전이면 False. 서버에 닿지 못하면
       ServerUnreachable·ServerTimeout을 올려야 연결 실패로 센다. heartbeat에 토큰을 붙이는
       ServerApiClient도 같은 신원 저장소에서 토큰을 읽는다(token_provider)
+    - identity.token, identity.recover_credential(rejected) -> CredentialResponse | None (D-16): heartbeat 직전에
+      token을 읽어 두고, 서버가 그 토큰을 거절하면(401 TOKEN_INVALID) 그 토큰을 넘겨 한 번 복구를 요청한다(관리자가
+      토큰을 재설정했으면 새 토큰이 온다). 토큰을 바꾸는 곳은 이 확인 스레드뿐이다
     - settings(DeviceSettingsView, D-37): db_version·applied_level은 get_many로 같은 시점에 함께 읽고,
       device_status는 속성으로 읽고 쓴다.
       db_version이 없으면(동기화 전) 0으로 보낸다. 저장된 값이 깨졌으면 View가 경고와 함께 None을
@@ -177,6 +183,8 @@ class ConnectionMonitor:
             return
 
         reply: HeartbeatReply | None = None
+        sent: str | None = None  # heartbeat에 붙인 토큰. 거절되면 이 토큰으로 복구를 요청한다
+        rejected: ServerApiError | None = None
         try:
             # 토큰 확인은 신원 저장소에 맡긴다(토큰이 있어도 매번 불러야 저장하지 못한 토큰을 다시 저장한다).
             if not self._identity.try_pickup_credential():
@@ -184,6 +192,7 @@ class ConnectionMonitor:
             else:
                 # 토큰이 있거나 방금 받았다. 토큰 수령은 서버에 묻지 않고 True를 줄 수 있으므로
                 # heartbeat 응답으로 연결과 상태를 판정한다.
+                sent = self._identity.token
                 reply = self._api.heartbeat(
                     db_version=db_version if db_version is not None else 0,  # 동기화 전이면 0
                     applied_level=applied_level,
@@ -195,14 +204,21 @@ class ConnectionMonitor:
             self._failed(error, logging.DEBUG)
             return
         except ServerApiError as error:
-            if error.code is ErrorCode.TOKEN_INVALID:
-                # 토큰은 승인 뒤 한 번만 발급되므로 단말기 혼자서는 다시 받을 수 없다(5.5절)
-                self._failed(error, logging.ERROR, "서버가 단말기 토큰을 받지 않습니다. 관리자 확인이 필요합니다")
+            if error.code is ErrorCode.TOKEN_INVALID and sent is not None:
+                # 서버가 가진 토큰을 거절했다. 복구는 이 except 밖에서 한다(여기서 난 예외는 아래 except로 가지 않는다).
+                rejected = error
+            elif error.code is ErrorCode.TOKEN_INVALID:
+                self._failed(error, logging.ERROR, _TOKEN_REJECTED_NOTE)
+                return
             else:
                 self._failed(error, logging.WARNING)
-            return
+                return
         except Exception as error:
             self._failed(error, logging.WARNING)
+            return
+        if rejected is not None:
+            assert sent is not None
+            self._recover(rejected, sent)
             return
         status = DeviceStatus(status)
         # DB 쓰기는 잠금 밖에서 한다(pause()와 알림이 DB 잠금을 기다리지 않게). 확인하는 사이에
@@ -238,10 +254,13 @@ class ConnectionMonitor:
                 logger.info("서버에 연결되었습니다")
             self._notify(changed)
 
-    def _failed(self, error: Exception, level: int, note: str = "", exc_info: bool = False) -> None:
+    def _failed(
+        self, error: Exception, level: int, note: str = "", exc_info: bool = False, changes: dict | None = None,
+    ) -> None:
         """연결 확인 실패. 연속 실패 중 종류마다 처음 한 번만 level로 남기고, 나머지는 debug로 남긴다.
         서버 끊김이 이어지는 중에 새 종류(설정 읽기 실패·토큰 거절 등)가 나오면 그것도 level로 남긴다.
-        두 종류가 번갈아 나와도 종류마다 한 번이다. exc_info가 참이면 level로 남길 때 traceback을 함께 남긴다."""
+        두 종류가 번갈아 나와도 종류마다 한 번이다. exc_info가 참이면 level로 남길 때 traceback을 함께 남긴다.
+        changes는 실패와 함께 바꿀 LinkStatus 필드(토큰 거절, _rejected)로, 끊김 전환과 합쳐 한 번에 교체·알린다."""
         with self._lock:
             if self._paused:
                 return
@@ -259,10 +278,48 @@ class ConnectionMonitor:
             )
             changed = None
             if self._failures >= self._failures_to_disconnect:
-                changed = self._swap(self._disconnected())
-                if changed:
+                changed = self._swap(replace(self._disconnected(), **(changes or {})))
+                if changed and changed[0].reachable:
                     logger.info("서버 연결이 끊겼습니다")
+            elif changes:
+                changed = self._swap(replace(self._current, **changes))
             self._notify(changed)
+
+    def _recover(self, rejected: ServerApiError, sent: str) -> None:
+        """서버가 heartbeat의 토큰(sent)을 거절했을 때 새 토큰을 한 번 요청한다. 확인 스레드에서 잠금 밖에서 부른다.
+
+        토큰은 승인 뒤 한 번만 발급되므로 관리자가 토큰을 재설정했을 때만 새 토큰이 온다(5.5절).
+        - 새 토큰이 왔으면 상태는 건드리지 않고 다음 확인을 바로 시작한다. 새 토큰으로 보낸 heartbeat가
+          모든 값을 채운다(여기서 연결됨으로 바꾸면 동기화·삭제 지시 값이 한 번 꺼졌다 다시 켜진다).
+        - 그 밖(토큰 없음, 복구 요청 실패)은 지금까지처럼 연속 실패로 센다. 응답에 상태가 있으면 저장하고
+          LinkStatus에도 반영하며(예: 사용 중지), token_rejected를 켠다.
+        멈춤·종료 중이면 요청하지 않는다(stop이 복구 요청을 기다리지 않게).
+        """
+        if self._stop.is_set() or self._paused:
+            return
+        reply = None
+        try:
+            reply = self._identity.recover_credential(sent)
+        except (ServerUnreachable, ServerTimeout, ServerApiError) as error:
+            logger.debug("토큰 복구 요청이 실패했습니다: %s", error)
+        except Exception:
+            logger.warning("토큰 복구 요청 중 예상하지 못한 오류가 났습니다", exc_info=True)
+        if reply is not None and reply.device_token is not None:
+            logger.info("서버에서 새 토큰을 받았습니다. 바로 연결을 다시 확인합니다")
+            self._wake.set()
+            return
+        status = DeviceStatus(reply.status) if reply is not None else None
+        if status is not None:
+            self._save_status(status)  # DB 쓰기는 잠금 밖에서
+        self._rejected(rejected, status)
+
+    def _rejected(self, error: ServerApiError, status: DeviceStatus | None) -> None:
+        """토큰 거절을 반영한다. _failed와 같은 규칙으로 실패를 세면서 token_rejected를 켠다(status가 있으면 그 상태로).
+        상태 교체와 알림은 한 번이다."""
+        changes: dict = {"token_rejected": True}
+        if status is not None:
+            changes["device_status"] = status
+        self._failed(error, logging.ERROR, _TOKEN_REJECTED_NOTE, changes=changes)
 
     def _save_status(self, status: DeviceStatus) -> None:
         """D-08: 확인한 단말기 상태가 저장된 값과 다르면 저장한다. 실패하면 다음 확인 때 다시 저장한다.

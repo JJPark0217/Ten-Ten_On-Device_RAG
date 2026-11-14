@@ -551,3 +551,164 @@ def test_device_id만_있는_불완전한_신원도_계속_오류이고_반쪽�
             store.ensure_identity()
     assert store.device_id is None
     assert server.calls == []
+
+
+# ---------------------------------------------------------------- 토큰 복구 recover_credential (서버의 관리자 토큰 재설정 뒤)
+
+class RecoveryServer:
+    """관리자 토큰 재설정을 흉내 내는 가짜 서버. 승인된 상태로 시작하고, reset()할 때마다 새 토큰을 한 번 준다."""
+
+    def __init__(self):
+        self.picked_up = False
+        self.issued = 0
+        self.suspended = False
+        self.wrong_secret = False   # 등록 비밀값 불일치(401)
+        self.missing = False        # 서버에 단말기 없음(404)
+        self.down = False
+        self.timeout = False
+        self.calls: list[tuple[str, float]] = []   # (경로 끝, 읽기 제한 시간)
+
+    def reset(self):
+        self.picked_up = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("down")
+        if self.timeout:
+            raise httpx.ReadTimeout("slow")
+        self.calls.append((request.url.path.rsplit("/", 1)[-1], request.extensions["timeout"]["read"]))
+        if request.url.path.endswith("/register"):
+            return httpx.Response(200, json={"status": "PENDING"})
+        if self.wrong_secret:
+            return httpx.Response(401, json={"code": "TOKEN_INVALID", "message": "등록 비밀값 불일치"})
+        if self.missing:
+            return httpx.Response(404, json={"code": "NOT_FOUND", "message": "없는 단말기"})
+        if self.suspended:
+            return httpx.Response(200, json={"status": "SUSPENDED"})
+        if self.picked_up:
+            return httpx.Response(200, json={"status": "ACTIVE"})
+        self.picked_up = True
+        self.issued += 1
+        return httpx.Response(200, json={"status": "ACTIVE", "device_token": f"tok-{self.issued}"})
+
+
+@pytest.fixture
+def rserver():
+    return RecoveryServer()
+
+
+def picked_store(connect, rserver):
+    """첫 토큰(tok-1)을 받아 저장한 보관소. 서버 요청 기록은 비운다."""
+    store = make_store(connect, rserver)
+    assert store.try_pickup_credential() is True and store.token == "tok-1"
+    rserver.calls.clear()
+    return store
+
+
+def test_재설정_뒤_복구하면_새_토큰으로_바꾸고_저장한다(connect, rserver):
+    from ondevice_rag.device.remote.device_identity_store import RECOVERY_TIMEOUT_S
+
+    store = picked_store(connect, rserver)
+    rserver.reset()
+    reply = store.recover_credential("tok-1")
+    assert reply is not None and reply.status.value == "ACTIVE" and reply.device_token == "tok-2"
+    assert store.token == "tok-2"
+    assert saved_settings(connect)["device_token"] == "tok-2"
+    assert rserver.calls == [("credential", RECOVERY_TIMEOUT_S)]   # 등록은 다시 보내지 않고, 짧은 제한 시간
+    assert RECOVERY_TIMEOUT_S == 2.0
+
+
+def test_복구한_토큰은_재시작해도_이어_쓰고_서버에_묻지_않는다(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.reset()
+    store.recover_credential("tok-1")
+    rserver.calls.clear()
+    restarted = make_store(connect, rserver)
+    assert restarted.try_pickup_credential() is True
+    assert restarted.token == "tok-2"
+    assert rserver.calls == []
+
+
+@pytest.mark.parametrize("suspended, status", [(False, "ACTIVE"), (True, "SUSPENDED")])
+def test_새_토큰이_없으면_옛_토큰을_지우지_않고_응답_상태를_돌려준다(connect, rserver, suspended, status):
+    store = picked_store(connect, rserver)   # 재설정하지 않았다: 서버는 "이미 수령"
+    rserver.suspended = suspended
+    reply = store.recover_credential("tok-1")
+    assert reply is not None and reply.status.value == status and reply.device_token is None
+    assert store.token == "tok-1"
+    assert saved_settings(connect)["device_token"] == "tok-1"
+
+
+def test_거절된_토큰과_지금_토큰이_다르면_서버에_묻지_않고_None(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.reset()
+    assert store.recover_credential("old-token") is None
+    assert rserver.calls == []
+    assert store.token == "tok-1"
+
+
+def test_복구한_뒤_같은_거절_토큰으로_다시_불러도_서버에_묻지_않는다(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.reset()
+    store.recover_credential("tok-1")
+    rserver.calls.clear()
+    assert store.recover_credential("tok-1") is None
+    assert rserver.calls == [] and store.token == "tok-2"
+
+
+def test_토큰이_없으면_서버에_묻지_않고_None(connect, rserver):
+    store = make_store(connect, rserver)
+    store.ensure_identity()
+    assert store.recover_credential("tok-1") is None
+    assert rserver.calls == []
+
+
+@pytest.mark.parametrize(
+    "flag, error, status",
+    [("down", ServerUnreachable, None), ("timeout", ServerTimeout, None),
+     ("wrong_secret", ServerApiError, 401), ("missing", ServerApiError, 404)],
+)
+def test_서버_오류는_그대로_올리고_옛_토큰을_그대로_둔다(connect, rserver, flag, error, status):
+    store = picked_store(connect, rserver)
+    rserver.reset()
+    setattr(rserver, flag, True)
+    with pytest.raises(error) as e:
+        store.recover_credential("tok-1")
+    if status is not None:
+        assert e.value.status == status
+    assert store.token == "tok-1"
+    assert saved_settings(connect)["device_token"] == "tok-1"
+
+
+def test_새_토큰_저장에_실패하면_메모리에_두고_다음_확인_때_다시_저장한다(connect, rserver, caplog):
+    import logging
+
+    store, flaky = make_flaky_store(connect, rserver)
+    assert store.try_pickup_credential() is True             # tok-1 저장 성공
+    rserver.reset()
+    flaky.fail = True
+    with caplog.at_level(logging.ERROR, logger="ondevice_rag.device.remote.device_identity_store"):
+        reply = store.recover_credential("tok-1")
+    assert reply.device_token == "tok-2" and store.token == "tok-2"
+    assert saved_settings(connect)["device_token"] == "tok-1"   # DB에는 거절된 옛 토큰이 남았다
+    assert "관리자 토큰 재설정" in caplog.text
+    assert "tok-2" not in caplog.text and "tok-1" not in caplog.text
+    rserver.calls.clear()
+
+    flaky.fail = False
+    assert store.try_pickup_credential() is True             # 서버에 묻지 않고 저장만 다시
+    assert saved_settings(connect)["device_token"] == "tok-2"
+    assert rserver.calls == []
+
+
+def test_새_토큰을_저장하면_앞서_저장하지_못한_표시도_지운다(connect, rserver):
+    store, flaky = make_flaky_store(connect, rserver)
+    flaky.fail = True
+    store.try_pickup_credential()                            # tok-1은 메모리에만
+    flaky.fail = False
+    rserver.reset()
+    store.recover_credential("tok-1")
+    assert saved_settings(connect)["device_token"] == "tok-2"
+    writes = flaky.token_writes
+    assert store.try_pickup_credential() is True
+    assert flaky.token_writes == writes                      # 다시 저장하지 않는다

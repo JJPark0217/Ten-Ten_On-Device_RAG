@@ -266,6 +266,14 @@ API_CASES = [
         id="pickup_credential",
     ),
     pytest.param(
+        lambda c: c.pickup_credential("d1", "secret", timeout=TIMEOUT_HEARTBEAT),
+        httpx.Response(200, json={"status": "ACTIVE"}),
+        ("POST", "/api/v1/devices/d1/credential"), {},
+        {"reg_secret": "secret"},
+        TIMEOUT_HEARTBEAT, False, lambda r: r.device_token is None,
+        id="pickup_credential-timeout",   # 토큰 복구는 짧은 제한 시간을 넘긴다
+    ),
+    pytest.param(
         lambda c: c.heartbeat(db_version=5, applied_level=2),
         httpx.Response(200, json=HEARTBEAT_JSON),
         ("GET", "/api/v1/devices/me/heartbeat"), {"db_version": "5", "applied_level": "2"},
