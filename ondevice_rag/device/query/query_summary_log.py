@@ -10,6 +10,12 @@ operating_mode, 통신을 포함한 전체 시간(timing_ms.network)만 담은 �
 같은 파일에 전체 형식 줄을 덧붙이므로, 두 쪽 모두 한 줄에 JSON 하나를 append로 쓴다. 처리 중 오프라인으로 전환한
 질문의 전체 형식 줄(switched_to_offline=true)은 QueryLogWriter가 남긴다(ISS-125, 아직 공통 코어 미구현).
 
+남기는 때: 서버가 처리를 마친 질문(작업 DONE)만. 서버가 FAILED로 끝낸 작업, 결과 없는 응답, 단말기로 넘긴 질문,
+취소한 질문은 남기지 않는다(DeviceQueryCoordinator).
+
+network 값은 제출 직전부터 결과를 받을 때까지라 1초 조회 간격의 대기가 들어간다. 그래서 서버 total보다 최대 약
+1초와 조회 왕복만큼 크며, 'network − 서버 total'을 순수 통신 시간으로 쓰면 안 된다.
+
 로그 기록 실패는 답변을 막지 않는다(FR-18): 예외를 밖으로 던지지 않고 앱 로그에 남긴다.
 """
 from __future__ import annotations

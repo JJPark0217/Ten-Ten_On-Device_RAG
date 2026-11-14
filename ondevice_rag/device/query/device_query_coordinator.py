@@ -333,7 +333,9 @@ class DeviceQueryCoordinator:
             if reply.status is not QueryJobStatus.RUNNING:
                 self._raise_if_cancelled()                    # 조회하는 동안 취소했으면 결과를 버린다
                 result = self._server_result(reply, job_id)
-                if self.summary_log is not None and reply.result is not None:   # 서버가 낸 결과만(D-39)
+                # 요약 줄(D-39)은 서버가 처리를 마친 DONE만 남긴다. FAILED는 서버 작업판이 새 query_id로 만든
+                # 실패(예외·마감·등급 하락)일 수 있어 서버 처리 로그와 짝이 맞지 않는다
+                if self.summary_log is not None and reply.status is QueryJobStatus.DONE and reply.result is not None:
                     self.summary_log.write(result.query_id, OperatingMode.INTERNAL.value,
                                            (self._clock() - started) * 1000)
                 return result

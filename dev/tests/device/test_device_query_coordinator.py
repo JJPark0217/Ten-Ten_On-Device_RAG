@@ -906,13 +906,27 @@ def test_서버가_답한_질문은_요약_줄을_남긴다(connect):
     assert ms > 0
 
 
-def test_서버_처리_실패_결과도_요약_줄을_남긴다(connect):
+def test_서버가_FAILED로_끝낸_작업은_요약_줄을_남기지_않는다(connect):
+    # 서버 작업판이 만든 실패는 새 query_id라 서버 처리 로그와 짝이 맞지 않는다
     failed = server_body(status=QueryStatus.FAILED, processing_mode=FinalProcessingMode.ERROR, answer=None, sources=[])
     server = FakeServer(polls=[QueryJobResponse(status=QueryJobStatus.FAILED, result=failed)])
     c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server)
     log = with_log(c)
+    assert c.ask("질문").status is QueryStatus.FAILED
+    assert log.lines == []
+
+
+def test_실제_요약_로그_파일에_한_줄이_남는다(connect, tmp_path):
+    import json
+    from datetime import date
+    from ondevice_rag.device.query.query_summary_log import QuerySummaryLog
+    clock = FakeClock(step=0.0)
+    server = FakeServer(polls=[done()], on_submit=lambda: setattr(clock, "t", clock.t + 1.5))   # 제출이 1.5초
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, clock=clock)
+    c.summary_log = QuerySummaryLog(tmp_path, today=lambda: date(2026, 11, 14))
     c.ask("질문")
-    assert [q for q, _, _ in log.lines] == ["srv-1"]
+    [line] = (tmp_path / "query-20261114.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(line) == {"query_id": "srv-1", "operating_mode": "INTERNAL", "timing_ms": {"network": 1500}}
 
 
 @pytest.mark.parametrize("polls, submit_error", [
