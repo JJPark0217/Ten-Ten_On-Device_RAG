@@ -11,8 +11,10 @@ from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 # ---------------------------------------------------------------- 예외
 #
-# 서버 통신 예외는 '서버에 닿지 못함'과 '서버가 거절함'을 나눈다. 앞의 것은 오프라인으로 전환하고,
-# 뒤의 것은 오프라인으로 넘어가면 안 되기 때문이다.
+# 서버 통신 예외는 '서버에 닿지 못함'과 '서버가 오류로 답함'을 나눈다. 앞의 것은 오프라인으로 전환한다.
+# 뒤의 것(ServerApiError)은 상태에 따라 다르다. 서버가 지금 답할 수 없다는 응답(429·5xx, 질의 결과 조회 중
+# 404)은 DeviceQueryCoordinator가 오프라인으로 넘기고(server_cannot_answer, ISS-147 ⑥), 단말기에서 답해도
+# 풀리지 않는 거절(401 토큰, 403 사용 중지, 그 밖의 4xx, 본문 해석 실패)은 넘기지 않는다.
 #
 #   ServerUnreachable      연결 실패
 #   ServerTimeout          제한 시간 안에 응답 없음
