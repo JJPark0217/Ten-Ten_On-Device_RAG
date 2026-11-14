@@ -563,7 +563,12 @@ class RecoveryServer:
         self.issued = 0
         self.suspended = False
         self.wrong_secret = False   # 등록 비밀값 불일치(401)
-        self.missing = False        # 서버에 단말기 없음(404)
+        self.missing = False        # 서버에 단말기 없음(404 NOT_FOUND). 등록 요청을 받으면 레코드가 생겨 풀린다
+        self.heal_on_register = True   # False면 등록해도 계속 404(서버가 계속 없다고 답하는 경우)
+        self.codeless_404 = False   # 본문에 code가 없는 404(경로 오류 등)
+        self.register_status = "PENDING"
+        self.register_down = False  # 등록 요청만 연결이 끊긴다
+        self.approved = True        # False면 수령 요청에 승인 전(PENDING)이라고 답한다(404 뒤 재등록으로 생긴 새 레코드)
         self.down = False
         self.timeout = False
         self.calls: list[tuple[str, float]] = []   # (경로 끝, 읽기 제한 시간)
@@ -576,15 +581,25 @@ class RecoveryServer:
             raise httpx.ConnectError("down")
         if self.timeout:
             raise httpx.ReadTimeout("slow")
+        if self.register_down and request.url.path.endswith("/register"):
+            raise httpx.ConnectError("register down")
         self.calls.append((request.url.path.rsplit("/", 1)[-1], request.extensions["timeout"]["read"]))
         if request.url.path.endswith("/register"):
-            return httpx.Response(200, json={"status": "PENDING"})
+            if self.missing and self.heal_on_register:
+                self.missing = False
+                self.picked_up = False   # 새 승인 대기 레코드: 승인 전
+                self.approved = False
+            return httpx.Response(200, json={"status": self.register_status})
         if self.wrong_secret:
             return httpx.Response(401, json={"code": "TOKEN_INVALID", "message": "등록 비밀값 불일치"})
+        if self.codeless_404:
+            return httpx.Response(404, json={"detail": "Not Found"})
         if self.missing:
             return httpx.Response(404, json={"code": "NOT_FOUND", "message": "없는 단말기"})
         if self.suspended:
             return httpx.Response(200, json={"status": "SUSPENDED"})
+        if not self.approved:
+            return httpx.Response(200, json={"status": "PENDING"})
         if self.picked_up:
             return httpx.Response(200, json={"status": "ACTIVE"})
         self.picked_up = True
@@ -666,7 +681,7 @@ def test_토큰이_없으면_서버에_묻지_않고_None(connect, rserver):
 @pytest.mark.parametrize(
     "flag, error, status",
     [("down", ServerUnreachable, None), ("timeout", ServerTimeout, None),
-     ("wrong_secret", ServerApiError, 401), ("missing", ServerApiError, 404)],
+     ("wrong_secret", ServerApiError, 401), ("codeless_404", ServerApiError, 404)],
 )
 def test_서버_오류는_그대로_올리고_옛_토큰을_그대로_둔다(connect, rserver, flag, error, status):
     store = picked_store(connect, rserver)
@@ -678,6 +693,175 @@ def test_서버_오류는_그대로_올리고_옛_토큰을_그대로_둔다(con
         assert e.value.status == status
     assert store.token == "tok-1"
     assert saved_settings(connect)["device_token"] == "tok-1"
+
+
+def test_복구_중_잘못된_404는_재등록하지_않는다(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.codeless_404 = True
+    with pytest.raises(ServerApiError):
+        store.recover_credential("tok-1")
+    assert [name for name, _ in rserver.calls] == ["credential"]    # 등록 요청 없음
+    assert store.token == "tok-1"
+
+
+# ---------------------------------------------------------------- 서버에 단말기가 없을 때(404) 재등록
+
+def test_복구_중_404면_재등록하고_옛_토큰을_지우고_승인_대기를_돌려준다(connect, rserver):
+    from ondevice_rag.device.remote.device_identity_store import RECOVERY_TIMEOUT_S
+
+    store = picked_store(connect, rserver)
+    rserver.missing = True
+    reply = store.recover_credential("tok-1")
+    assert reply is not None and reply.status.value == "PENDING" and reply.device_token is None
+    assert rserver.calls == [("credential", RECOVERY_TIMEOUT_S), ("register", RECOVERY_TIMEOUT_S)]
+    assert store.token is None
+    assert "device_token" not in saved_settings(connect)
+
+
+def test_재등록_뒤에는_일반_승인_대기_흐름으로_새_토큰을_받는다(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.missing = True
+    store.recover_credential("tok-1")
+    assert store.try_pickup_credential() is False          # 서버가 아직 승인 전
+    assert store.last_pickup_status.value == "PENDING"
+    rserver.approved = True                                 # 관리자가 다시 승인
+    assert store.try_pickup_credential() is True and store.token == "tok-2"
+    assert store.last_pickup_status is None
+    assert saved_settings(connect)["device_token"] == "tok-2"
+
+
+def test_재등록_응답이_승인_대기가_아니면_옛_토큰을_지우지_않는다(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.missing = True
+    rserver.register_status = "ACTIVE"
+    reply = store.recover_credential("tok-1")
+    assert reply.status.value == "ACTIVE"
+    assert store.token == "tok-1" and saved_settings(connect)["device_token"] == "tok-1"
+
+
+def test_재등록_요청이_실패하면_예외를_올리고_옛_토큰을_둔다(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.missing = True
+    rserver.register_down = True
+    with pytest.raises(ServerUnreachable):
+        store.recover_credential("tok-1")
+    assert store.token == "tok-1" and saved_settings(connect)["device_token"] == "tok-1"
+
+
+def test_옛_토큰을_DB에서_지우지_못해도_메모리에서는_지우고_예외가_없다(connect, rserver, caplog):
+    import logging
+
+    class DeleteFails(DeviceSettingsRepository):
+        def delete_many(self, conn, keys):
+            raise sqlite3.OperationalError("database is locked")
+
+    api = ServerApiClient("https://server.test", transport=httpx.MockTransport(rserver))
+    store = DeviceIdentityStore(connect, api, device_name="pc-1", settings=DeleteFails())
+    assert store.try_pickup_credential() is True
+    rserver.missing = True
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.remote.device_identity_store"):
+        reply = store.recover_credential("tok-1")
+    assert reply.status.value == "PENDING" and store.token is None
+    assert saved_settings(connect)["device_token"] == "tok-1"    # DB에는 남았다(재시작하면 401 → 다시 이 경로)
+    assert "지우지 못했습니다" in caplog.text and "tok-1" not in caplog.text
+
+
+def lost_token_store(connect, rserver):
+    """이미 등록하고 토큰을 받았다가 토큰을 잃은 보관소(registered는 참, 토큰 없음). 서버 요청 기록은 비운다."""
+    store = picked_store(connect, rserver)
+    store._token = None
+    return store
+
+
+def test_토큰_없는_경로_404면_다시_등록하고_한_번만_다시_묻는다(connect, rserver):
+    store = lost_token_store(connect, rserver)
+    rserver.missing = True                                   # 서버 DB가 초기화됐다
+    assert store.try_pickup_credential() is False
+    assert [name for name, _ in rserver.calls] == ["credential", "register", "credential"]
+    assert store.last_pickup_status.value == "PENDING"
+
+
+def test_재등록_뒤에도_404면_그대로_올리고_더_반복하지_않는다(connect, rserver):
+    store = lost_token_store(connect, rserver)
+    rserver.missing = True
+    rserver.heal_on_register = False
+    with pytest.raises(ServerApiError) as e:
+        store.try_pickup_credential()
+    assert e.value.status == 404
+    assert [name for name, _ in rserver.calls] == ["credential", "register", "credential"]   # 재등록·다시 묻기 한 번씩
+
+
+def test_토큰_없는_경로의_잘못된_404는_재등록하지_않는다(connect, rserver):
+    store = lost_token_store(connect, rserver)
+    rserver.codeless_404 = True
+    with pytest.raises(ServerApiError):
+        store.try_pickup_credential()
+    assert [name for name, _ in rserver.calls] == ["credential"]
+
+
+# ---------------------------------------------------------------- last_pickup_status
+
+@pytest.mark.parametrize("flag, status", [("suspended", "SUSPENDED"), (None, "ACTIVE")])
+def test_토큰_없는_응답의_상태를_기억한다(connect, rserver, flag, status):
+    store = picked_store(connect, rserver)
+    store._token = None                                      # 토큰을 잃은 단말기(서버는 이미 수령으로 기록)
+    if flag:
+        setattr(rserver, flag, True)
+    assert store.try_pickup_credential() is False
+    assert store.last_pickup_status.value == status
+
+
+def test_재등록_뒤_다음_수령은_등록을_다시_보내지_않는다(connect, rserver):
+    store = lost_token_store(connect, rserver)
+    rserver.missing = True
+    assert store.try_pickup_credential() is False
+    rserver.calls.clear()
+    assert store.try_pickup_credential() is False
+    assert [name for name, _ in rserver.calls] == ["credential"]
+
+
+def test_토큰이_생긴_뒤_가진_토큰으로_True를_줄_때도_상태를_지운다(connect, rserver):
+    store = lost_token_store(connect, rserver)
+    assert store.try_pickup_credential() is False and store.last_pickup_status.value == "ACTIVE"
+    store._token = "tok-x"                                   # 다른 경로로 토큰이 생겼다
+    assert store.try_pickup_credential() is True
+    assert store.last_pickup_status is None
+
+
+@pytest.mark.parametrize("status, code", [(500, "NOT_FOUND"), (403, "NOT_FOUND")])
+def test_상태가_404가_아니면_NOT_FOUND_code여도_재등록하지_않는다(connect, rserver, status, code):
+    store = lost_token_store(connect, rserver)
+    original = rserver.__call__
+
+    def odd(request):
+        if request.url.path.endswith("/credential"):
+            rserver.calls.append(("credential", 0))
+            return httpx.Response(status, json={"code": code, "message": "x"})
+        return original(request)
+
+    api = ServerApiClient("https://server.test", transport=httpx.MockTransport(odd))
+    store._api = api
+    with pytest.raises(ServerApiError):
+        store.try_pickup_credential()
+    assert [name for name, _ in rserver.calls] == ["credential"]
+
+
+def test_토큰을_받거나_가지고_있으면_상태는_None(connect, rserver):
+    store = make_store(connect, rserver)
+    assert store.last_pickup_status is None                  # 아직 묻지 않았다
+    assert store.try_pickup_credential() is True             # 토큰 수령
+    assert store.last_pickup_status is None
+    assert store.try_pickup_credential() is True             # 이미 가짐
+    assert store.last_pickup_status is None
+
+
+def test_토큰이_생기면_이전에_기억한_상태를_지운다(connect, rserver):
+    store = picked_store(connect, rserver)
+    store._token = None
+    assert store.try_pickup_credential() is False and store.last_pickup_status.value == "ACTIVE"
+    rserver.reset()                                          # 관리자 토큰 재설정
+    assert store.try_pickup_credential() is True
+    assert store.last_pickup_status is None
 
 
 def test_새_토큰_저장에_실패하면_메모리에_두고_다음_확인_때_다시_저장한다(connect, rserver, caplog):

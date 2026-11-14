@@ -48,7 +48,9 @@ from contextlib import AbstractContextManager
 
 from ondevice_rag.device.remote.server_api_client import TIMEOUT_HEARTBEAT, ServerApiClient
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository, parse_bool
+from ondevice_rag.device.models import ServerApiError
 from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse
+from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,11 @@ KEY_DEVICE_TOKEN = "device_token"
 KEY_REGISTERED = "registered"
 
 ConnectFn = Callable[[], AbstractContextManager[sqlite3.Connection]]
+
+
+def _is_not_found(error: ServerApiError) -> bool:
+    """서버에 이 단말기가 없다는 응답(404 NOT_FOUND)인가. 본문에 code가 없는 404(경로 오류 등)는 해당하지 않는다."""
+    return error.status == 404 and error.code is ErrorCode.NOT_FOUND
 
 
 class DeviceIdentityStore:
@@ -95,6 +102,15 @@ class DeviceIdentityStore:
         self._token: str | None = None
         # 서버에서 받은 토큰을 DB에 저장하지 못했으면 True. 다음 try_pickup_credential() 때 다시 저장한다.
         self._token_unsaved = False
+        # 마지막 토큰 수령 요청에서 서버가 토큰 없이 알려 준 상태. 토큰을 받았거나 이미 갖고 있으면 None.
+        # 쓰고 읽는 쪽은 모두 연결 확인 스레드다(ConnectionMonitor가 False 반환 직후 읽는다).
+        self._last_pickup_status: DeviceStatus | None = None
+
+    @property
+    def last_pickup_status(self) -> DeviceStatus | None:
+        """try_pickup_credential()이 False를 돌려준 직후, 서버가 토큰 없이 알려 준 상태(PENDING·SUSPENDED·ACTIVE).
+        ACTIVE면 서버는 이미 토큰을 내줬는데 단말기에 없다는 뜻이다(관리자 토큰 재설정이 필요)."""
+        return self._last_pickup_status
 
     @property
     def device_id(self) -> str | None:
@@ -160,6 +176,7 @@ class DeviceIdentityStore:
         with self._lock:
             self.ensure_identity()  # 재시작 직후에는 DB에 저장된 토큰을 먼저 읽어와야 한다
             if self._token is not None:
+                self._last_pickup_status = None
                 if self._token_unsaved:
                     self._retry_save_token()
                 return True
@@ -174,14 +191,25 @@ class DeviceIdentityStore:
                     self._write({KEY_REGISTERED: True})
                 except sqlite3.Error:
                     logger.warning("등록 표시를 DB에 저장하지 못했습니다. 재시작하면 등록 요청을 다시 보냅니다.")
-            reply = self._api.pickup_credential(self._device_id, self._reg_secret)
+            try:
+                reply = self._api.pickup_credential(self._device_id, self._reg_secret)
+            except ServerApiError as error:
+                if not _is_not_found(error):
+                    raise
+                # 서버에 이 단말기가 없다(서버 DB 초기화 등). 같은 device_id·비밀값으로 다시 등록하고 한 번만 다시 묻는다.
+                # 두 번째 오류는 그대로 올린다. registered 표시는 이미 참이고, 서버의 등록은 멱등이라 저장하지 않는다.
+                logger.warning("서버에 이 단말기가 없어 다시 등록합니다 (device_id=%s)", self._device_id)
+                self._api.register_device(self._device_id, self._device_name, self._reg_secret)
+                reply = self._api.pickup_credential(self._device_id, self._reg_secret)
 
             if reply.device_token is None:
-                # 승인 전(PENDING)이거나, 이미 수령했는데 단말기가 토큰을 잃은 경우.
+                # 승인 전(PENDING)이거나, 이미 수령했는데 단말기가 토큰을 잃은 경우(ACTIVE), 사용 중지(SUSPENDED).
                 logger.debug("토큰 아직 없음 (서버 상태: %s)", reply.status)
+                self._last_pickup_status = DeviceStatus(reply.status)
                 return False
 
             # 서버는 원문을 한 번만 보내므로 저장보다 먼저 메모리에 둔다.
+            self._last_pickup_status = None
             self._token = reply.device_token
             try:
                 self._write({KEY_DEVICE_TOKEN: self._token})
@@ -205,16 +233,23 @@ class DeviceIdentityStore:
           try_pickup_credential()처럼 다음 호출 때 다시 저장한다.
         - 토큰이 없으면(이미 수령한 ACTIVE, SUSPENDED, PENDING) 옛 토큰을 지우지 않는다. 지우면 승인 대기로
           잘못 보이고, 서버 쪽 일시 이상으로 온 거절에 토큰을 영구히 잃는다. 응답의 상태는 호출 측이 쓴다.
-        ServerUnreachable·ServerTimeout·ServerApiError(401 비밀값 불일치, 404 미등록 등)는 그대로 올리고
-        옛 토큰은 그대로 둔다.
+        서버에 이 단말기가 없다는 404 NOT_FOUND(서버 DB 초기화 등)이면 같은 device_id·비밀값으로 다시 등록한다.
+        새 승인 대기(PENDING)가 되면 옛 토큰을 지우고 그 상태를 돌려준다(관리자가 다시 승인하면 try_pickup_credential이
+        새 토큰을 받는다). 그 밖의 ServerUnreachable·ServerTimeout·ServerApiError(401 비밀값 불일치 등)는 그대로
+        올리고 옛 토큰은 그대로 둔다.
         """
         with self._lock:
             if self._token is None or self._token != rejected:
                 return None
             assert self._device_id is not None and self._reg_secret is not None
-            reply = self._api.pickup_credential(
-                self._device_id, self._reg_secret, timeout=RECOVERY_TIMEOUT_S,
-            )
+            try:
+                reply = self._api.pickup_credential(
+                    self._device_id, self._reg_secret, timeout=RECOVERY_TIMEOUT_S,
+                )
+            except ServerApiError as error:
+                if not _is_not_found(error):
+                    raise
+                return self._reregister_after_not_found()
             if reply.device_token is None:
                 logger.debug("토큰 복구: 새 토큰 없음 (서버 상태: %s)", reply.status)
                 return reply
@@ -233,6 +268,30 @@ class DeviceIdentityStore:
                 self._token_unsaved = False
                 logger.info("서버가 거절한 토큰을 새 토큰으로 바꿨습니다")
             return reply
+
+    def _reregister_after_not_found(self) -> CredentialResponse:
+        """서버에 이 단말기가 없다(404 NOT_FOUND, 서버 DB 초기화 등)고 해서 같은 device_id·비밀값으로 다시 등록한다.
+        _lock 안에서 부른다. 등록 요청 오류는 그대로 올린다.
+
+        서버가 새 승인 대기(PENDING) 레코드를 만들었으면 가진 토큰은 이제 어느 레코드의 것도 아니므로 지운다.
+        그러면 일반 승인 대기 흐름(try_pickup_credential)이 되어, 관리자가 다시 승인한 뒤 새 토큰을 받는다.
+        지우지 못해도(DB 오류) 메모리에서는 지워 둔다. 재시작하면 옛 토큰이 돌아오지만 서버가 401로 거절하고
+        복구가 다시 등록 응답을 받으므로 같은 상태로 돌아온다. 응답의 상태를 호출 측에 돌려준다."""
+        assert self._device_id is not None and self._reg_secret is not None
+        logger.warning("서버에 이 단말기가 없어 다시 등록합니다 (device_id=%s)", self._device_id)
+        registered = self._api.register_device(
+            self._device_id, self._device_name, self._reg_secret, timeout=RECOVERY_TIMEOUT_S,
+        )
+        reply = CredentialResponse(status=registered.status)
+        if reply.status is DeviceStatus.PENDING:
+            self._token = None
+            self._token_unsaved = False
+            try:
+                with self._connect() as conn:
+                    self._settings.delete_many(conn, [KEY_DEVICE_TOKEN])
+            except sqlite3.Error as error:
+                logger.warning("서버가 거절한 옛 토큰을 DB에서 지우지 못했습니다 (%s)", error)
+        return reply
 
     def _retry_save_token(self) -> None:
         """저장하지 못한 토큰을 다시 저장한다. 실패해도 예외를 올리지 않고 다음 호출 때 다시 시도한다.

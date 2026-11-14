@@ -258,6 +258,14 @@ API_CASES = [
         id="register_device",
     ),
     pytest.param(
+        lambda c: c.register_device("d1", "단말1", "secret", timeout=TIMEOUT_HEARTBEAT),
+        httpx.Response(200, json={"status": "PENDING"}),
+        ("POST", "/api/v1/devices/register"), {},
+        {"device_id": "d1", "device_name": "단말1", "reg_secret": "secret"},
+        TIMEOUT_HEARTBEAT, False, lambda r: r.status.value == "PENDING",
+        id="register_device-timeout",   # 토큰 복구 중 재등록은 짧은 제한 시간을 넘긴다
+    ),
+    pytest.param(
         lambda c: c.pickup_credential("d1", "secret"),
         httpx.Response(200, json={"status": "ACTIVE", "device_token": "T"}),
         ("POST", "/api/v1/devices/d1/credential"), {},

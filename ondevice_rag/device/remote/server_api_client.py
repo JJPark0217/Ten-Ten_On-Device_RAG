@@ -212,10 +212,12 @@ class ServerApiClient:
 
     # D-11 등록·토큰 수령. 토큰이 생기기 전에 부르므로 토큰 헤더를 붙이지 않는다(auth=False).
 
-    def register_device(self, device_id: str, device_name: str, reg_secret: str) -> RegisterResponse:
-        """POST /devices/register. 등록을 요청한다(승인 대기 PENDING)."""
+    def register_device(
+        self, device_id: str, device_name: str, reg_secret: str, *, timeout: float | None = None,
+    ) -> RegisterResponse:
+        """POST /devices/register. 등록을 요청한다(승인 대기 PENDING). timeout을 주지 않으면 TIMEOUT_DEFAULT."""
         return self._call(
-            "POST", api_paths.DEVICE_REGISTER, RegisterResponse, auth=False,
+            "POST", api_paths.DEVICE_REGISTER, RegisterResponse, auth=False, timeout=timeout,
             body=RegisterRequest(device_id=device_id, device_name=device_name, reg_secret=reg_secret),
         )
 

@@ -35,6 +35,12 @@ LinkListener = Callable[[LinkStatus, LinkStatus], None]  # (이전 상태, 새 �
 
 # 서버가 단말기 토큰을 거절했고 스스로 다시 받지도 못했을 때 남기는 문구(관리자 토큰 재설정 필요)
 _TOKEN_REJECTED_NOTE = "서버가 단말기 토큰을 받지 않습니다. 관리자 확인이 필요합니다"
+_TOKEN_MISSING_MESSAGE = "서버는 토큰을 이미 내줬다고 답했습니다"
+_TOKEN_MISSING_NOTE = "단말기에 토큰이 없습니다. 관리자 토큰 재설정이 필요합니다"
+
+
+class _TokenNotReceived(Exception):
+    """토큰을 이미 수령한 것으로 서버가 답했는데 단말기에 토큰이 없다. 실패 종류를 구분하기 위한 내부 예외다."""
 
 
 class ConnectionMonitor:
@@ -47,6 +53,9 @@ class ConnectionMonitor:
       없으면 등록·토큰 수령을 요청해 받았으면 True, 승인 전이면 False. 서버에 닿지 못하면
       ServerUnreachable·ServerTimeout을 올려야 연결 실패로 센다. heartbeat에 토큰을 붙이는
       ServerApiClient도 같은 신원 저장소에서 토큰을 읽는다(token_provider)
+    - identity.last_pickup_status (D-16): try_pickup_credential()이 False를 준 직후 서버가 토큰 없이 알려 준 상태.
+      ACTIVE면 이미 수령했는데 단말기에 토큰이 없는 것이라 토큰 거절과 같이 실패로 세고 token_rejected를 켠다.
+      PENDING·SUSPENDED는 정상 응답이다. 속성이 없거나 None이면 승인 전(PENDING)으로 본다.
     - identity.token, identity.recover_credential(rejected) -> CredentialResponse | None (D-16): heartbeat 직전에
       token을 읽어 두고, 서버가 그 토큰을 거절하면(401 TOKEN_INVALID) 그 토큰을 넘겨 한 번 복구를 요청한다(관리자가
       토큰을 재설정했으면 새 토큰이 온다). 토큰을 바꾸는 곳은 이 확인 스레드뿐이다
@@ -185,10 +194,13 @@ class ConnectionMonitor:
         reply: HeartbeatReply | None = None
         sent: str | None = None  # heartbeat에 붙인 토큰. 거절되면 이 토큰으로 복구를 요청한다
         rejected: ServerApiError | None = None
+        token_missing = False  # 서버는 ACTIVE라는데 단말기에 토큰이 없다(이미 수령했는데 잃음)
         try:
             # 토큰 확인은 신원 저장소에 맡긴다(토큰이 있어도 매번 불러야 저장하지 못한 토큰을 다시 저장한다).
             if not self._identity.try_pickup_credential():
-                status = DeviceStatus.PENDING  # 서버가 아직 승인 전이라고 답했다(5.5절)
+                # 서버가 토큰 없이 알려 준 상태. 없으면(상태를 알려 주지 않는 신원 저장소) 승인 전으로 본다(5.5절)
+                status = DeviceStatus(getattr(self._identity, "last_pickup_status", None) or DeviceStatus.PENDING)
+                token_missing = status is DeviceStatus.ACTIVE
             else:
                 # 토큰이 있거나 방금 받았다. 토큰 수령은 서버에 묻지 않고 True를 줄 수 있으므로
                 # heartbeat 응답으로 연결과 상태를 판정한다.
@@ -221,6 +233,12 @@ class ConnectionMonitor:
             self._recover(rejected, sent)
             return
         status = DeviceStatus(status)
+        if token_missing:
+            # 서버가 알려 준 ACTIVE는 사실이므로 저장하되(오프라인 답변은 가능), 서버와는 통신할 수 없는 상태다.
+            # 토큰이 있는 거절과 같이 실패로 세고 token_rejected를 켠다. 관리자 토큰 재설정이 필요하다.
+            self._save_status(status)
+            self._rejected(_TokenNotReceived(_TOKEN_MISSING_MESSAGE), status, note=_TOKEN_MISSING_NOTE)
+            return
         # DB 쓰기는 잠금 밖에서 한다(pause()와 알림이 DB 잠금을 기다리지 않게). 확인하는 사이에
         # 오프라인 고정이 켜졌어도 서버가 실제로 알려 준 상태이므로 저장하고, 연결 상태만 반영하지 않는다.
         self._save_status(status)
@@ -311,15 +329,22 @@ class ConnectionMonitor:
         status = DeviceStatus(reply.status) if reply is not None else None
         if status is not None:
             self._save_status(status)  # DB 쓰기는 잠금 밖에서
+        if status is DeviceStatus.PENDING and self._identity.token is None:
+            # 서버에 이 단말기가 없어 다시 등록했고 거절된 옛 토큰을 지웠다. 서버가 새 승인 대기를 알려 준
+            # 정상 응답이다(승인되면 토큰 수령 경로가 새 토큰을 받는다). 거절이 아니므로 실패로 세지 않는다.
+            self._succeeded(status, None)
+            return
         self._rejected(rejected, status)
 
-    def _rejected(self, error: ServerApiError, status: DeviceStatus | None) -> None:
-        """토큰 거절을 반영한다. _failed와 같은 규칙으로 실패를 세면서 token_rejected를 켠다(status가 있으면 그 상태로).
-        상태 교체와 알림은 한 번이다."""
+    def _rejected(
+        self, error: Exception, status: DeviceStatus | None, note: str = _TOKEN_REJECTED_NOTE,
+    ) -> None:
+        """토큰 거절·미수령을 반영한다. _failed와 같은 규칙으로 실패를 세면서 token_rejected를 켠다(status가 있으면
+        그 상태로). 상태 교체와 알림은 한 번이다."""
         changes: dict = {"token_rejected": True}
         if status is not None:
             changes["device_status"] = status
-        self._failed(error, logging.ERROR, _TOKEN_REJECTED_NOTE, changes=changes)
+        self._failed(error, logging.ERROR, note, changes=changes)
 
     def _save_status(self, status: DeviceStatus) -> None:
         """D-08: 확인한 단말기 상태가 저장된 값과 다르면 저장한다. 실패하면 다음 확인 때 다시 저장한다.
