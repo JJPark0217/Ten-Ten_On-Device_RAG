@@ -11,6 +11,7 @@ from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database import connect_database
 from ondevice_rag.ragcore.database_initializer import initialize_database
 from ondevice_rag.server.api.admin_routes import router as admin_router
+from ondevice_rag.server.api.device_routes import router as device_router
 from ondevice_rag.server.api.document_routes import router as document_router
 from ondevice_rag.server.auth.admin_auth_service import AdminAuthService
 from ondevice_rag.server.auth.admin_session_store import AdminSessionStore
@@ -19,6 +20,8 @@ from ondevice_rag.server.documents.document_recovery_service import DocumentReco
 from ondevice_rag.server.documents.document_registration_service import DocumentRegistrationService, UploadBatchStore
 from ondevice_rag.server.documents.ingestion_worker import IngestionWorker
 from ondevice_rag.server.documents.original_file_store import OriginalFileStore
+from ondevice_rag.server.query.query_job_board import DEFAULT_WORKERS, QueryJobBoard
+from ondevice_rag.server.query.server_query_service import ServerQueryService
 from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
 
 
@@ -32,8 +35,13 @@ def create_app(
     pdf_extractor=None,
     tokenizer=None,
     equipment_resolver=None,
+    query_pipeline=None,
+    device_token_verifier=None,
 ) -> FastAPI:
-    """Build the app; adapters are injected so missing team adapters fail explicitly."""
+    """Build the app; adapters are injected so missing team adapters fail explicitly.
+
+    query_pipeline(공통 코어 C-20)과 device_token_verifier(S-28)가 없으면 단말기 질의 API는 503으로 답한다.
+    """
     config = load_config(config_dir)
     repository_root = Path(__file__).resolve().parents[2]
     configured_root = Path(data_root or config.get("paths", {}).get("data_root") or "var")
@@ -69,6 +77,16 @@ def create_app(
         deletion_service=deletion, registration_service=registration,
     )
 
+    query_service = None
+    query_jobs = None
+    if query_pipeline is not None:
+        query_service = ServerQueryService(pipeline=query_pipeline, db_connect=db_connect)
+        query_workers = config.get("server", {}).get("query_workers")
+        query_jobs = QueryJobBoard(   # 잘못된 스레드 수(0, 문자열 등)는 여기서 ValueError로 알린다
+            query_service.answer_for_device,
+            workers=DEFAULT_WORKERS if query_workers is None else query_workers,
+        )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         worker.start()
@@ -77,6 +95,8 @@ def create_app(
             yield
         finally:
             worker.stop()
+            if query_jobs is not None:
+                query_jobs.shutdown()
             settings_connection.close()
 
     app = FastAPI(title="Ten-Ten On-Device RAG Management Server", version="0.2.0", lifespan=lifespan)
@@ -95,8 +115,12 @@ def create_app(
     app.state.document_deletion = deletion
     app.state.document_recovery = recovery
     app.state.vector_store = vector_store
+    app.state.query_service = query_service
+    app.state.query_jobs = query_jobs
+    app.state.device_token_verifier = device_token_verifier
     app.include_router(admin_router)
     app.include_router(document_router)
+    app.include_router(device_router)
     static_dir = Path(__file__).with_name("static")
     if static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=static_dir), name="static")
