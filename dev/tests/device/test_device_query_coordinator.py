@@ -876,3 +876,86 @@ def test_오프라인_처리_결과의_chunk_근거도_이력에_남는다(conne
     c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, abstain))
     c.ask("질문")
     assert '"chunk_id": "7-00003"' in history_rows(connect)[0]["evidence_json"]
+
+
+# ---------------------------------------------------------------- 내부망 질의 요약 로그 (D-39)
+
+class FakeSummaryLog:
+    def __init__(self):
+        self.lines = []
+
+    def write(self, query_id, operating_mode, network_ms):
+        self.lines.append((query_id, operating_mode, network_ms))
+        return True
+
+
+def with_log(c):
+    c.summary_log = FakeSummaryLog()
+    return c.summary_log
+
+
+def test_서버가_답한_질문은_요약_줄을_남긴다(connect):
+    server = FakeServer(polls=[RUNNING, done()])
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, clock=FakeClock(step=0.25))
+    log = with_log(c)
+    result = c.ask("질문")
+    # 제출 직전(0초)부터 결과를 받은 뒤까지: 시계는 부를 때마다 0.25초씩 간다
+    [(query_id, mode, ms)] = log.lines
+    assert query_id == result.query_id == "srv-1" and mode == "INTERNAL"
+    assert ms == pytest.approx(c._clock.t * 1000 - 250, abs=1e-6)
+    assert ms > 0
+
+
+def test_서버_처리_실패_결과도_요약_줄을_남긴다(connect):
+    failed = server_body(status=QueryStatus.FAILED, processing_mode=FinalProcessingMode.ERROR, answer=None, sources=[])
+    server = FakeServer(polls=[QueryJobResponse(status=QueryJobStatus.FAILED, result=failed)])
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    log = with_log(c)
+    c.ask("질문")
+    assert [q for q, _, _ in log.lines] == ["srv-1"]
+
+
+@pytest.mark.parametrize("polls, submit_error", [
+    ([QueryJobResponse(status=QueryJobStatus.DONE, result=None)], None),   # 서버 결함: 결과 없음
+    ([ServerUnreachable("끊김")], None),                                    # 단말기로 전환
+    ([ServerApiError(503, None, "미조립")], None),                          # 서버가 답할 수 없음 → 단말기
+    ([RUNNING], ServerUnreachable("끊김")),                                  # 제출부터 끊김
+])
+def test_서버가_결과를_내지_않으면_요약_줄을_남기지_않는다(connect, polls, submit_error):
+    server = FakeServer(polls=polls, submit_error=submit_error)
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    log = with_log(c)
+    c.ask("질문")
+    assert log.lines == []
+
+
+def test_오프라인_질문과_취소한_질문은_요약_줄이_없다(connect):
+    c, _, _ = make(connect, mode=OperatingMode.OFFLINE)
+    log = with_log(c)
+    c.ask("질문")
+    holder = {}
+    server = FakeServer(polls=[done()], on_poll=lambda n: holder["c"].cancel())
+    c2, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    holder["c"] = c2
+    log2 = with_log(c2)
+    with pytest.raises(QueryCancelled):
+        c2.ask("질문")
+    assert log.lines == [] and log2.lines == []
+
+
+def test_요약_로그가_없으면_남기지_않고_답한다(connect):
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=FakeServer(polls=[done()]))
+    assert c.summary_log is None
+    assert c.ask("질문").processed_by is ProcessedBy.SERVER
+
+
+def test_요약_로그_기록이_실패해도_답한다(connect, tmp_path, caplog):
+    from ondevice_rag.device.query.query_summary_log import QuerySummaryLog
+    blocker = tmp_path / "logs"
+    blocker.write_text("폴더가 아니라 파일", encoding="utf-8")           # 폴더를 만들 수 없게 한다
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=FakeServer(polls=[done()]))
+    c.summary_log = QuerySummaryLog(blocker)
+    with caplog.at_level(logging.ERROR):
+        result = c.ask("질문")
+    assert result.processed_by is ProcessedBy.SERVER
+    assert "요약 로그를 남기지 못했습니다" in caplog.text

@@ -74,6 +74,7 @@ from ondevice_rag.device.models import (
     ServerUnreachable,
 )
 from ondevice_rag.device.query.query_progress import STAGE_SUBMIT, QueryProgress
+from ondevice_rag.device.query.query_summary_log import QuerySummaryLog
 from ondevice_rag.device.storage.offline_history_repository import OfflineHistoryRepository
 from ondevice_rag.device.sync.index_lock import IndexLock
 from ondevice_rag.ragcore.domain.api_schemas import (
@@ -224,6 +225,7 @@ class DeviceQueryCoordinator:
         poll_interval_s: float = POLL_INTERVAL_S,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
+        summary_log: QuerySummaryLog | None = None,
     ) -> None:
         # nan은 비교가 모두 False라 `<= 0` 검사를 지나 영원히 조회하게 되므로, 유한한 양수인지 묻는다
         if not (0 < server_timeout_s < math.inf and 0 < poll_interval_s < math.inf):
@@ -240,6 +242,7 @@ class DeviceQueryCoordinator:
         self.poll_interval_s = poll_interval_s
         self._clock = clock
         self._now = now
+        self.summary_log = summary_log           # 내부망 질의 요약 로그(D-39). None이면 남기지 않는다
         self._cancel = threading.Event()
         self._busy = threading.Lock()
 
@@ -303,7 +306,8 @@ class DeviceQueryCoordinator:
         """
         self._raise_if_cancelled()
         self.progress.set_stage(STAGE_SUBMIT)
-        deadline = self._clock() + self.server_timeout_s
+        started = self._clock()                               # 요약 로그의 통신 포함 전체 시간(D-39)도 여기서 잰다
+        deadline = started + self.server_timeout_s
         try:
             job_id = self.server.submit_query(question, uuid.uuid4().hex).job_id
         except ServerApiError as e:
@@ -328,7 +332,11 @@ class DeviceQueryCoordinator:
             self.progress.set_stage(reply.stage)
             if reply.status is not QueryJobStatus.RUNNING:
                 self._raise_if_cancelled()                    # 조회하는 동안 취소했으면 결과를 버린다
-                return self._server_result(reply, job_id)
+                result = self._server_result(reply, job_id)
+                if self.summary_log is not None and reply.result is not None:   # 서버가 낸 결과만(D-39)
+                    self.summary_log.write(result.query_id, OperatingMode.INTERNAL.value,
+                                           (self._clock() - started) * 1000)
+                return result
             remaining = deadline - self._clock()
             if remaining <= 0:
                 self._cancel_server_job(job_id)
