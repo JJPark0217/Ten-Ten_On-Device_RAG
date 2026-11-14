@@ -131,7 +131,7 @@
         head: root.querySelector(".head"),
         modeChip: byId("mode-chip"), resChip: byId("res-chip"), meta: byId("meta"),
         bell: byId("btn-bell"), sync: byId("btn-sync"), lock: byId("btn-lock"), newChat: byId("btn-new"),
-        prog: byId("sync-prog"), banner: byId("stale-banner"),
+        prog: byId("sync-prog"), banner: byId("stale-banner"), linkBanner: byId("link-banner"),
         chat: byId("chat"), log: byId("chat-log"), syncToast: byId("sync-toast"), notice: byId("device-notice"),
         form: byId("ask-form"), input: byId("ask-input"), send: byId("ask-send"),
         sheet: byId("source-sheet"), sheetTitle: byId("sheet-title"), sheetSub: byId("sheet-sub"),
@@ -230,6 +230,12 @@
         slot(el.banner, "text").textContent = s.stale_banner || "";
       }
 
+      // 서버 인증이 풀린 안내(관리자 토큰 재설정 필요). 입력창은 막지 않는다(질문은 단말기가 답한다)
+      const linkText = typeof s.link_banner === "string" ? s.link_banner : "";
+      el.linkBanner.hidden = !linkText;
+      const linkSlot = slot(el.linkBanner, "text");
+      if (linkSlot.textContent !== linkText) linkSlot.textContent = linkText;     // 같은 문구를 다시 넣어 낭독기가 되풀이하지 않게
+
       const badge = el.bell.querySelector(".badge");
       const unread = typeof s.unread_count === "number" ? s.unread_count : 0;
       badge.hidden = unread <= 0;
@@ -242,7 +248,7 @@
       // 연결 상태 변화 안내. 오프라인 모드 고정으로 끊긴 것은 고정 안내가 대신한다
       if (prev && prev.reachable !== s.reachable) {
         if (s.reachable) this.addToast(TEXT.connected, "", "link");
-        else if (s.offline_locked !== true) this.addToast(TEXT.disconnected, "warn", "link");
+        else if (s.offline_locked !== true && !s.link_banner) this.addToast(TEXT.disconnected, "warn", "link");
       }
       this._renderInput();
     }
@@ -275,7 +281,8 @@
       const running = !!(sync && sync.running);
       const busy = this._syncRunning(sync);
       el.sync.classList.toggle("busy", busy);
-      el.sync.disabled = busy || !sync || !sync.available || !s || s.device_status !== "ACTIVE";
+      // 인증 안내가 떠 있는 동안은 눌러도 동기화되지 않는다(서버가 409 TOKEN_REJECTED). 안내가 이유를 설명한다
+      el.sync.disabled = busy || !sync || !sync.available || !s || s.device_status !== "ACTIVE" || !!s.link_banner;
 
       el.prog.hidden = !running;
       const bar = el.prog.firstElementChild;

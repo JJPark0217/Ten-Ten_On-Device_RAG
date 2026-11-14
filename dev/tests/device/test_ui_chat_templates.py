@@ -17,7 +17,7 @@ jinja2 = pytest.importorskip("jinja2")
 # chat.js가 #chat-app 안에서 찾는 요소(ChatScreen 생성자)
 REQUIRED_IDS = (
     "chat-app", "mode-chip", "res-chip", "meta", "btn-bell", "btn-sync", "btn-lock", "btn-new", "sync-prog",
-    "stale-banner", "chat", "chat-log", "sync-toast", "device-notice", "ask-form", "ask-input", "ask-send",
+    "stale-banner", "link-banner", "chat", "chat-log", "sync-toast", "device-notice", "ask-form", "ask-input", "ask-send",
     "source-sheet", "sheet-title", "sheet-sub", "sheet-text", "sheet-close", "dialog", "dialog-title",
     "dialog-text", "dialog-acts", "tpl-loading", "tpl-answer", "tpl-abstain",
 )

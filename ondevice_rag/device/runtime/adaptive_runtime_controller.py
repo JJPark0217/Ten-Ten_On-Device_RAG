@@ -57,13 +57,14 @@ class AdaptiveRuntimeController:
         """질문마다 운용 모드를 정한다(D-01).
 
         오프라인 모드 고정이면 서버 연결과 무관하게 OFFLINE_LOCKED, 서버에 연결돼 있고
-        단말기가 ACTIVE면 INTERNAL, 그 밖(연결 끊김·승인 대기·사용 중지)에는 OFFLINE.
+        단말기가 ACTIVE면 INTERNAL, 그 밖(연결 끊김·승인 대기·사용 중지)에는 OFFLINE. 서버가 단말기 토큰을 거절 중이면
+        (LinkStatus.token_rejected, 연결 끊김 판정 전에도) 서버 질의가 모두 401이라 OFFLINE이다. 토큰이 복구되면 INTERNAL로 돌아온다.
         승인 대기·사용 중지 단말기의 질문 거부는 DeviceQueryCoordinator(D-17)가 따로 한다.
         """
         if self._settings.offline_locked:
             return OperatingMode.OFFLINE_LOCKED
         link = self._connection_monitor.current()
-        if link.reachable and link.device_status == DeviceStatus.ACTIVE:
+        if link.reachable and link.device_status == DeviceStatus.ACTIVE and not link.token_rejected:
             return OperatingMode.INTERNAL
         return OperatingMode.OFFLINE
 

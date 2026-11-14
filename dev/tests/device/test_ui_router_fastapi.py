@@ -85,9 +85,13 @@ def test_routes_pass_bodies_and_status_codes(client_and_stub):
 
 def test_ui_routes_match_design_list(client_and_stub):
     # 8.4절의 단말기 화면 API 중 이 작업 범위(I-24~I-29)의 6개 + 대화 화면
+    # app.routes를 읽지 않는다: FastAPI 0.162부터 include_router로 붙인 경로가 _IncludedRouter 안에 들어가 한 겹 읽기로는
+    # 보이지 않는다. 공개된 app.openapi()로 /ui 경로를 보고, 대화 화면(GET /)은 include_in_schema=False라 openapi에
+    # 없으므로 요청으로 확인한다.
     client, _ = client_and_stub
-    routes = {(m, r.path) for r in client.app.routes if hasattr(r, "methods") for m in r.methods}
-    for route in [("GET", "/"), ("POST", "/ui/query"), ("GET", "/ui/query/{job_id}"),
-                  ("POST", "/ui/query/{job_id}/cancel"), ("GET", "/ui/status"), ("POST", "/ui/offline-lock"),
-                  ("POST", "/ui/sync")]:
+    paths = client.app.openapi()["paths"]
+    routes = {(method.upper(), path) for path, item in paths.items() for method in item}
+    for route in [("POST", "/ui/query"), ("GET", "/ui/query/{job_id}"), ("POST", "/ui/query/{job_id}/cancel"),
+                  ("GET", "/ui/status"), ("POST", "/ui/offline-lock"), ("POST", "/ui/sync")]:
         assert route in routes, route
+    assert client.get("/").status_code == 200

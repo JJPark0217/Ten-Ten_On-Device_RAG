@@ -477,11 +477,45 @@ def test_status_payload_normal():
     assert body["stale_banner"] is None and body["stale_days"] is None and body["db_stale"] is False
     assert body["device_notice"] is None and body["device_status"] == "ACTIVE"
     assert body["offline_locked"] is False and body["reachable"] is True and body["settings_ok"] is True
+    assert body["token_rejected"] is False and body["link_banner"] is None
     assert body["query_busy"] is False and body["unread_count"] is None
     epoch = body["sync"].pop("epoch")
     assert body["sync"] == {"available": True, "running": False, "stage": "IDLE", "fraction": None, "text": None,
                             "seq": 0, "event": None}
     assert isinstance(epoch, str) and len(epoch) == 32
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+def test_status_link_banner_when_token_rejected(reachable):
+    # 연결 끊김 판정 전(reachable=True)과 뒤(False) 모두 같은 안내다
+    body = make(presenter=FakePresenter(view(token_rejected=True, reachable=reachable))).get_status().body
+    assert body["token_rejected"] is True and body["link_banner"] == u.LINK_BANNER_TOKEN_REJECTED
+    assert "토큰" not in body["link_banner"] and "인증" in body["link_banner"]
+    assert body["device_notice"] is None
+
+
+def test_token_rejected_messages_say_auth_not_token():
+    # 화면에는 현장 작업자가 모르는 '토큰' 대신 '인증'이라고 쓴다(기대값에 상수를 그대로 쓰는 시험이 문구를 못 지킨다)
+    for text in (u.LINK_BANNER_TOKEN_REJECTED, u.SYNC_TOKEN_REJECTED):
+        assert "토큰" not in text and "인증" in text and "관리자" in text
+
+
+@pytest.mark.parametrize("v", [
+    view(token_rejected=True, device_status=DeviceStatus.PENDING),
+    view(token_rejected=True, device_status=DeviceStatus.SUSPENDED),
+    view(token_rejected=True, offline_locked=True, operating_mode=OperatingMode.OFFLINE_LOCKED, reachable=False),
+])
+def test_status_link_banner_hidden_when_other_notice_or_locked(v):
+    # 승인 대기·사용 중지 안내가 우선이고, 오프라인 고정 중에는 알릴 것이 없다. token_rejected 값은 그대로 전한다
+    body = make(presenter=FakePresenter(v)).get_status().body
+    assert body["link_banner"] is None and body["token_rejected"] is True
+
+
+def test_status_link_banner_unknown_lock_still_shows():
+    # 운용 모드를 몰라 offline_locked가 None이면 고정이라고 단정하지 않는다
+    body = make(presenter=FakePresenter(view(token_rejected=True, offline_locked=None,
+                                              operating_mode=None))).get_status().body
+    assert body["link_banner"] == u.LINK_BANNER_TOKEN_REJECTED
 
 
 @pytest.mark.parametrize("mode, label", [
@@ -762,6 +796,14 @@ def test_sync_request_accepted():
     (view(device_status=DeviceStatus.SUSPENDED), "DEVICE_NOT_ACTIVE", "사용이 중지된 단말기입니다."),
     (view(reachable=False, operating_mode=OperatingMode.OFFLINE), "SERVER_UNREACHABLE",
      "서버에 연결되지 않아 동기화할 수 없습니다."),
+    # 거절 뒤 연결 끊김 판정이 나도(reachable=False) 원인은 인증이다
+    (view(token_rejected=True), "TOKEN_REJECTED", u.SYNC_TOKEN_REJECTED),
+    (view(token_rejected=True, reachable=False, operating_mode=OperatingMode.OFFLINE), "TOKEN_REJECTED",
+     u.SYNC_TOKEN_REJECTED),
+    # 고정·단말기 상태가 먼저다
+    (view(token_rejected=True, offline_locked=True, operating_mode=OperatingMode.OFFLINE_LOCKED), "OFFLINE_LOCKED",
+     "오프라인 모드 고정을 풀면 동기화할 수 있습니다."),
+    (view(token_rejected=True, device_status=DeviceStatus.SUSPENDED), "DEVICE_NOT_ACTIVE", "사용이 중지된 단말기입니다."),
 ])
 def test_sync_request_refused_with_reason(v, code, message):
     sync = FakeSync()

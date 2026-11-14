@@ -121,6 +121,7 @@
     eq($("#meta").textContent, "권한 등급 2 · DB v57 · 마지막 동기화 11-11 09:20", "둘째 줄");
     check(!$("#meta").classList.contains("stale"), "오래되지 않음");
     check($("#stale-banner").hidden, "경고 띠 숨김");
+    check($("#link-banner").hidden, "인증 안내 숨김");
     eq([$("#btn-lock").getAttribute("aria-pressed"), iconOf($("#btn-lock")), $("#btn-lock").disabled], ["false", "#ic-unlock", false], "자물쇠 풀림");
     check(!$("#btn-lock").classList.contains("active"), "자물쇠 색 없음");
     check(!$("#btn-sync").disabled && !$("#btn-sync").classList.contains("busy"), "동기화 버튼 누를 수 있음");
@@ -265,6 +266,55 @@
     eq(toasts(), [["서버에 연결됐습니다", "toast"]], "고정으로 끊긴 것은 끊김 안내를 하지 않는다");
   });
 
+  await scenario("status-token-rejected", async (ctx) => {
+    // 서버가 단말기 토큰을 거절 중이다. device_status는 ACTIVE라 승인 대기·사용 중지 안내와는 다르다
+    await started(ctx, F.status_token_rejected);
+    const banner = $("#link-banner");
+    check(visible(banner), "인증 안내 보임");
+    eq(banner.textContent.trim(), "서버 인증이 풀렸습니다. 관리자에게 인증 재설정을 요청하세요. 그동안은 단말기에 저장된 문서로 답합니다.", "안내 문구");
+    eq(iconOf(banner), "#ic-wifioff", "다른 경고 띠(#ic-alert)와 구별되는 아이콘");
+    eq(banner.getAttribute("role"), "status", "낭독기에 알림");
+    eq($("#btn-sync").getAttribute("aria-describedby"), "link-banner", "꺼진 까닭을 연결");
+    check($("#btn-sync").disabled, "배너가 떠 있는 동안 동기화 버튼이 꺼진다");
+    check($("#device-notice").hidden && $("#stale-banner").hidden, "다른 안내와 섞이지 않는다");
+    eq([$("#ask-input").disabled, $("#ask-send").disabled, $("#ask-input").placeholder], [false, false, "질문을 입력하세요"], "입력창은 막지 않는다");
+
+    // 같은 상태를 다시 받으면 문구를 다시 넣지 않는다(낭독기가 같은 안내를 되풀이해 읽지 않게)
+    let mutations = 0;
+    const observer = new MutationObserver((records) => { mutations += records.length; });
+    observer.observe(banner.querySelector('[data-slot="text"]'), { childList: true, characterData: true, subtree: true });
+    await ctx.screen.refreshStatus();
+    await wait(0);
+    observer.disconnect();
+    eq(mutations, 0, "같은 문구를 다시 쓰지 않는다");
+
+    // 연결 끊김 판정이 나도 끊김 토스트를 따로 띄우지 않는다(안내와 모순되지 않게). 안내는 그대로다
+    ctx.api.statusDefault = F.status_token_rejected_down;
+    await ctx.screen.refreshStatus();
+    eq(toasts(), [], "끊김 토스트 없음");
+    check(visible(banner) && $("#btn-sync").disabled, "안내와 버튼은 그대로");
+
+    // 토큰이 복구되면 안내가 사라지고 버튼이 켜진다
+    ctx.api.statusDefault = F.status_normal;
+    await ctx.screen.refreshStatus();
+    check(banner.hidden && !$("#btn-sync").disabled, "복구되면 안내가 사라진다");
+    eq(toasts(), [["서버에 연결됐습니다", "toast"]], "연결 복구 안내는 한다");
+
+    // 오프라인 고정 중에는 안내하지 않고, 사용 중지 안내가 있으면 그것만 보인다
+    ctx.api.statusDefault = F.status_token_rejected_locked;
+    await ctx.screen.refreshStatus();
+    check(banner.hidden, "고정 중에는 숨김");
+    check(!$("#btn-sync").disabled, "고정 중 동기화 버튼은 인증 안내가 아니라 고정 규칙(누를 수 있음, 누르면 409 안내)만 따른다");
+    ctx.api.statusDefault = F.status_token_rejected_suspended;
+    await ctx.screen.refreshStatus();
+    check(banner.hidden && visible($("#device-notice")), "사용 중지 안내가 우선");
+
+    // 사용 중지 안내가 있으면 배너가 없으므로 연결이 끊기면 끊김 토스트는 한다(안내가 겹치지 않는다)
+    ctx.api.statusDefault = F.status_token_rejected_suspended_down;
+    await ctx.screen.refreshStatus();
+    eq(toasts(), [["서버 연결이 끊겼습니다", "toast warn"]], "배너가 없을 때는 끊김 안내를 한다");
+  });
+
   await scenario("settings-unreadable", async (ctx) => {
     await started(ctx, F.status_stale);
     ctx.api.statusDefault = F.status_unreadable;
@@ -347,7 +397,7 @@
     // hidden 속성이 display를 정한 클래스(.chip·.overlay·.dim·.notice 등)보다 앞서야 실제로 숨는다
     await started(ctx, F.status_unknown_mode);
     for (const sel of ["#res-chip", "#source-sheet", "#dialog", "#device-notice", "#sync-toast", "#stale-banner",
-                       "#sync-prog", "#btn-bell .badge"]) {
+                       "#link-banner", "#sync-prog", "#btn-bell .badge"]) {
       eq([sel, getComputedStyle($(sel)).display], [sel, "none"], "숨긴 요소");
     }
     await askAndFinish(ctx, "질문", [F.job_server_answer]);

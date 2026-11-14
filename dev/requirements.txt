@@ -2,7 +2,6 @@ PyYAML>=6.0
 pytest
 pydantic>=2
 httpx
-fastapi
 psutil
 numpy
 fastapi

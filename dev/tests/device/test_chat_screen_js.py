@@ -130,6 +130,16 @@ def build_fixtures() -> dict:
     f["status_suspended"] = ep.status_payload(_view(device_status=DeviceStatus.SUSPENDED))
     f["status_locked"] = ep.status_payload(_view(operating_mode=OperatingMode.OFFLINE_LOCKED, offline_locked=True,
                                                  reachable=False))
+    f["status_token_rejected"] = ep.status_payload(_view(token_rejected=True))
+    f["status_token_rejected_down"] = ep.status_payload(_view(token_rejected=True, operating_mode=OperatingMode.OFFLINE,
+                                                              reachable=False))
+    f["status_token_rejected_locked"] = ep.status_payload(_view(token_rejected=True, offline_locked=True,
+                                                                operating_mode=OperatingMode.OFFLINE_LOCKED,
+                                                                reachable=False))
+    f["status_token_rejected_suspended"] = ep.status_payload(_view(token_rejected=True,
+                                                                   device_status=DeviceStatus.SUSPENDED))
+    f["status_token_rejected_suspended_down"] = ep.status_payload(_view(
+        token_rejected=True, device_status=DeviceStatus.SUSPENDED, operating_mode=OperatingMode.OFFLINE, reachable=False))
     f["status_offline"] = ep.status_payload(_view(operating_mode=OperatingMode.OFFLINE, reachable=False))
     f["status_unreadable"] = ep.status_payload(_view(settings_ok=False, access_level=None, db_version=None,
                                                      synced_at=None))
@@ -231,7 +241,7 @@ def test_chat_screen_cases_all_pass(js_results):
 def test_chat_screen_ran_every_scenario(js_results):
     # 시나리오가 통째로 빠지거나 중간에 멈추면 잡는다. 시나리오를 더하면 이 목록도 늘린다
     expected = {
-        "status", "status-stale", "status-pending", "status-suspended", "status-locked", "status-critical",
+        "status", "status-stale", "status-token-rejected", "status-pending", "status-suspended", "status-locked", "status-critical",
         "status-unknown", "sync-progress", "sync-events", "link-toasts", "settings-unreadable", "query-busy-status",
         "ask-answer", "empty-question", "source-sheet", "offline-answer", "xss", "abstain-conflict",
         "abstain-equipment", "abstain-no-result", "failed-result", "cancel", "cancel-failure", "empty-index",
@@ -241,4 +251,4 @@ def test_chat_screen_ran_every_scenario(js_results):
         "job-unreachable-slow",
     }
     assert expected <= set(js_results["sections"]), expected - set(js_results["sections"])
-    assert js_results["cases"] >= 168     # 11-13 기준 확인 수. 시험을 더하면 이 값도 올린다
+    assert js_results["cases"] >= 223     # 11-14 기준 확인 수(11-13에는 168). 시험을 더하면 이 값도 올린다

@@ -30,7 +30,7 @@
       <button type="button" class="ib" id="btn-bell" aria-label="사후 검증 알림" disabled>
         <svg class="i"><use href="#ic-bell"/></svg><span class="badge" hidden></span>
       </button>
-      <button type="button" class="ib" id="btn-sync" aria-label="지금 동기화">
+      <button type="button" class="ib" id="btn-sync" aria-label="지금 동기화" aria-describedby="link-banner">
         <svg class="i"><use href="#ic-sync"/></svg>
       </button>
       <button type="button" class="ib" id="btn-lock" aria-label="오프라인 모드 고정" aria-pressed="false">
@@ -43,6 +43,7 @@
     <div class="meta" id="meta">상태를 확인하는 중입니다</div>
   </header>
   <div class="prog" id="sync-prog" hidden><div></div></div>
+  <div class="banner warn" id="link-banner" role="status" hidden><svg class="i s"><use href="#ic-wifioff"/></svg><span data-slot="text"></span></div>
   <div class="banner warn" id="stale-banner" hidden><svg class="i s"><use href="#ic-alert"/></svg><span data-slot="text"></span></div>
 
   <main class="chat" id="chat">
