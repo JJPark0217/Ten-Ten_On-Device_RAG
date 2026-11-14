@@ -1,0 +1,152 @@
+# Raspberry Pi 5 단말기 구성 절차 (초안)
+
+> **초안입니다.** Pi 5와 7인치 화면 실물이 오기 전에 썼습니다. 명령, 설정 파일 위치, 회전 방향은 실물에서 확인한 뒤 고칩니다. 확인한 단계는 ☐를 ☑로 바꾸고, 다르게 한 것은 그 자리에 적습니다.
+
+| 항목 | 내용 |
+|---|---|
+| 체크리스트 | R-08 Raspberry Pi 5 구성, R-14 키오스크 자동 실행, R-18 7인치 터치스크린 세로 구성, R-19 키오스크 실행 옵션, E-26 가상 키보드 실물 시험 |
+| 참고 | R-18·R-19·E-26은 체크리스트 추가 항목(11-11)이라 v6 표에는 아직 없습니다. R-14는 역할분담안에 담당이 없어 단말기 화면 담당(R-05)이 맡았습니다(11-14) |
+| 함께 맞출 항목 | R-13 단말기 systemd 서비스(`deploy/device/systemd/ondevice-rag-device.service`), R-15 설치 경로 문서(`deploy/README.md`) |
+| 기준 | 상세설계서 1.4절(단말기 환경), 6.7절(단말기 화면) |
+
+## 0. 기준 환경
+
+- Raspberry Pi 5 (8GB), Raspberry Pi OS 64bit 데스크톱판 (Wayland)
+- 7인치 IPS 터치스크린 1024×600. 화면은 HDMI, 터치는 USB로 연결합니다. 세로(600×1024)로 씁니다.
+- Python 3.11 (설계서 기준)
+  - Python 3.11이 기본으로 들어 있는 판은 Bookworm(Debian 12)입니다. 그 뒤 판(Trixie)은 3.13입니다.
+  - 어느 판을 쓸지는 실물을 준비할 때 정합니다.
+- 화면 관리자(compositor)는 판과 업데이트에 따라 labwc 또는 Wayfire입니다. 아래 R-18 절차는 labwc 기준입니다.
+  - 확인 명령: `echo $XDG_CURRENT_DESKTOP`, `ps -e | grep -E 'labwc|wayfire'`
+
+## 1. R-08 기본 구성 (뼈대)
+
+자세한 순서는 실물에서 채웁니다. 설치 위치(프로그램, `var/`, `models/`, `certs/`)는 R-15 문서와 맞춥니다.
+
+- ☐ Raspberry Pi Imager로 OS를 설치하고, 데스크톱 자동 로그인을 켭니다. 키오스크 화면이 로그인 없이 떠야 합니다.
+- ☐ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 설치합니다.
+- ☐ llama-cpp-python을 빌드합니다. 폐쇄망에 설치한다면 인터넷이 되는 곳에서 aarch64 wheel을 미리 만들어 옮깁니다(ISS-100).
+- ☐ 모델 파일을 `models/` 아래에 둡니다.
+- ☐ 시계: Pi 5의 RTC는 배터리가 없으면 전원을 끈 동안 멈춥니다. 내부망 NTP 서버나 RTC 배터리 중 하나를 정합니다(ISS-131). 오래된 DB 경고 기간 계산이 이 시계를 씁니다.
+- ☐ 아래 R-18 → R-19 순서로 화면을 맞춘 뒤 E-26을 합니다.
+
+## 2. R-18 화면·터치 세로 구성
+
+화면만 돌리면 터치 좌표는 가로 그대로라서, 누른 곳과 반응하는 곳이 어긋납니다. 화면과 터치를 함께 돌려야 합니다.
+
+1. ☐ 화면 출력 이름을 확인합니다.
+   ```sh
+   wlr-randr          # 예: HDMI-A-1 1024x600
+   ```
+2. ☐ 화면을 돌려 봅니다(재부팅하면 풀림).
+   ```sh
+   wlr-randr --output HDMI-A-1 --transform 90    # 반대 방향이면 270
+   ```
+   - 90과 270 중 어느 쪽인지는 거치대에 화면을 세운 방향(케이블 쪽)에 따라 정합니다.
+3. ☐ 회전을 고정합니다.
+   - 방법: 데스크톱의 화면 구성(Screen Configuration) 도구에서 해당 출력의 방향(Orientation)을 바꾸고 적용합니다.
+   - 확인할 것: labwc에서는 이 값이 `~/.config/kanshi/config`에 다음처럼 저장되는지 봅니다.
+     ```
+     output HDMI-A-1 mode 1024x600 transform 90
+     ```
+4. ☐ 터치를 화면에 묶습니다. 아래 둘 중 **하나만** 씁니다. 둘을 함께 쓰면 두 번 돌아갑니다.
+   - 먼저 터치 장치 이름을 확인합니다.
+     ```sh
+     sudo apt install libinput-tools
+     sudo libinput list-devices      # Capabilities에 touch가 있는 장치
+     ```
+   - **방법 A (먼저 시도):** 화면 구성 도구의 Touchscreen 메뉴에서 터치 장치를 HDMI-A-1에 연결합니다.
+     - labwc에서는 `~/.config/labwc/rc.xml`에 다음과 같은 줄이 생기고, 터치가 그 출력의 회전을 따라갑니다.
+       ```xml
+       <touch deviceName="(장치 이름)" mapToOutput="HDMI-A-1" mouseEmulation="yes" />
+       ```
+   - **방법 B (A로 안 맞을 때):** udev 규칙으로 터치 좌표를 직접 돌립니다. `/etc/udev/rules.d/99-touch-rotate.rules`:
+     ```
+     ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{LIBINPUT_CALIBRATION_MATRIX}="0 -1 1 1 0 0"
+     ```
+     - 화면을 시계 방향 90°로 돌렸으면 `0 -1 1 1 0 0`, 270°로 돌렸으면 `0 1 0 -1 0 1`을 씁니다(libinput 회전 행렬).
+     - 적용한 뒤 재부팅합니다.
+5. ☐ (선택) 부팅 중 콘솔 글자도 세로로 보이게 하려면 `/boot/firmware/cmdline.txt` 한 줄 끝에 다음을 덧붙입니다. 데스크톱 화면에는 영향이 없습니다.
+   ```
+   video=HDMI-A-1:1024x600@60,rotate=90
+   ```
+6. ☐ 거치대가 세로로 세워지는지 확인합니다.
+7. ☐ 확인: 재부팅한 뒤 화면 네 모서리와 가운데를 눌러, 누른 곳에서 반응하는지 봅니다.
+
+## 3. R-14·R-19 키오스크 실행·OS 화면 키보드
+
+### 3-1. 키오스크 실행 스크립트 (R-14)
+
+`deploy/device/kiosk/start-kiosk.sh`가 Chromium을 키오스크(전체 화면, 주소창 없음)로 열어 단말기 화면 `http://127.0.0.1:<device.ui_port>/`를 띄웁니다.
+
+- 화면이 응답할 때까지 최대 300초(실제 시간) 기다린 뒤 엽니다. 그래도 응답이 없으면 경고를 남기고 엽니다.
+- 브라우저가 꺼지면 3초 뒤 다시 엽니다.
+- 전원이 갑자기 꺼진 뒤에도 '페이지 복구' 안내가 뜨지 않게, 열기 전에 프로필의 종료 상태를 정상으로 고칩니다.
+- 포트는 환경 변수 `ONDEVICE_RAG_UI_PORT`가 먼저이고, 없으면 앱과 같은 설정 로더로 `device.ui_port`(`config.local.yaml`)를 읽습니다. 설정을 읽으려면 `ONDEVICE_RAG_PYTHON`에 가상 환경의 python을 지정합니다.
+- 다른 환경 변수(프로필 폴더, 기다릴 시간, 브라우저 이름 등)는 스크립트 머리 주석에 있습니다.
+
+등록:
+
+- ☐ 단말기 App(웹 서버)이 systemd 서비스(R-13)로 먼저 떠 있게 합니다.
+- ☐ labwc 자동 실행 파일 `~/.config/labwc/autostart`에 한 줄을 넣습니다(경로는 R-15 설치 위치에 맞춥니다).
+  ```sh
+  ONDEVICE_RAG_PYTHON=/opt/ondevice-rag/.venv/bin/python /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >>/tmp/start-kiosk.log 2>&1 &
+  ```
+- ☐ 확인: 재부팅하면 로그인 없이 대화 화면이 전체 화면으로 뜹니다. 스크립트 로그는 위 줄대로 `/tmp/start-kiosk.log`에 덧붙습니다(브라우저 자체 출력은 남기지 않습니다).
+- ☐ 확인: 사용자 autostart 파일을 만든 뒤에도 시스템 autostart(`/etc/xdg/labwc/autostart`)가 함께 도는지 봅니다. 재부팅 뒤 `pgrep kanshi`가 나오지 않으면 2절의 화면 회전이 풀린 것이므로, 시스템 파일의 줄을 사용자 파일에 복사합니다(시스템 파일은 고치지 않습니다).
+- 같은 프로필로 스크립트가 두 번 돌지 않게 잠금(`flock`)을 겁니다. 이미 돌고 있으면 두 번째는 바로 끝납니다.
+
+스크립트가 넣는 Chromium 옵션:
+
+| 옵션 | 이유 | 넣는 때 |
+|---|---|---|
+| `--kiosk`, `--noerrdialogs`, `--disable-infobars`, `--no-first-run` | 전체 화면, 오류·안내 창 없이 | 늘 |
+| `--disable-features=Translate,OverscrollHistoryNavigation` | 번역 안내 막대를 띄우지 않고, 화면을 옆으로 쓸면 뒤로 가기가 되는 것을 끕니다. 키보드 위를 쓸 때 화면이 넘어가지 않게 합니다(R-19, I-45). `--disable-features`는 여러 번 주면 마지막 것만 먹으므로 한 번에 넣습니다. 예전 스위치 `--overscroll-history-navigation=0`은 지금 Chromium에 없어 쓰지 않습니다 | 늘 |
+| `--disable-pinch` | 두 손가락 확대를 끕니다(가상 키보드의 두 손가락 입력과 겹치지 않게) | 늘 |
+| `--password-store=basic` | 자동 로그인 뒤 키링 잠금 해제 창을 띄우지 않습니다 | 늘 |
+| `--user-data-dir=…` | 키오스크 전용 프로필(기본 `~/.local/state/ondevice-rag/kiosk-profile`) | 늘 |
+| `--ozone-platform=wayland` | Wayland 화면에서 직접 그립니다 | `WAYLAND_DISPLAY`가 있을 때 |
+| `--enable-wayland-ime --wayland-text-input-version=3` | Pi OS 입력기(fcitx5-hangul)로 한글을 넣을 때만 필요합니다 | `ONDEVICE_RAG_KIOSK_IME=1`일 때(E-26에서 OS 입력기를 쓰기로 정했을 때) |
+
+- ☐ 실물에서 확인할 것: Chromium 실행 파일 이름(`chromium-browser` 또는 `chromium`, 스크립트가 차례로 찾음), `--disable-pinch`로 확대가 막히는지, 키링 창이 뜨지 않는지.
+- 개발 PC 시험: `dev/tests/device/test_start_kiosk_script.py`가 브라우저 없이 만들어질 명령(`ONDEVICE_RAG_KIOSK_DRY_RUN=1`)과, 가짜 브라우저로 기다리기, 브라우저가 오류로 끝난 뒤 다시 열기, 종료 상태 고치기, 포트 검사를 확인합니다. 중복 실행 잠금 시험은 Linux에서만 돕니다.
+
+### 3-2. OS 화면 키보드(squeekboard) 끄기
+
+우리 화면에는 가상 키보드(I-45)가 있으므로, 입력창을 눌렀을 때 OS 화면 키보드가 함께 뜨면 안 됩니다.
+
+- ☐ Raspberry Pi 설정(Raspberry Pi Configuration) → Display 탭 → On-screen keyboard를 끕니다(Disabled).
+  - 또는 `sudo raspi-config` → Display Options에서 끕니다.
+  - 메뉴 이름과 위치는 판에 따라 다를 수 있습니다.
+- ☐ 확인: 키오스크 화면에서 입력창을 누르면 우리 가상 키보드만 올라옵니다.
+
+## 4. E-26 가상 키보드 실물 시험
+
+R-18·R-19를 마친 Pi에서 합니다. 개발 시험은 헤드리스 브라우저의 터치 흉내라서, 실제 터치 인식(길게 누르기 기준 시간 등)과 다를 수 있습니다. 결과 칸을 채우고, 어긋난 것은 이슈로 남깁니다.
+
+| 확인 | 기대 동작 | 결과 |
+|---|---|---|
+| 입력창 누르기 | 손가락을 뗀 뒤 키보드가 아래에서 올라오고, 화면을 밀어 올립니다(덮지 않음) | |
+| 키보드 밖 누르기 | 누른 버튼의 동작이 끝난 뒤 키보드가 내려갑니다 | |
+| 다른 입력창 누르기 | 키보드가 그쪽으로 옮겨 갑니다 | |
+| 대화 스크롤 | 키보드가 그대로 있습니다 | |
+| 길게 누르기 | 브라우저 메뉴가 뜨지 않습니다 | |
+| 두 손가락 겹쳐 누르기 | 두 키가 누른 순서대로 들어갑니다 | |
+| 두 번 누르기 | 화면이 확대되지 않습니다 | |
+| 키보드 위 옆으로 쓸기 | 뒤로 가기가 되지 않습니다(R-19 옵션) | |
+| 키 크기 | 모든 키 48px 이상, 손가락으로 오타 없이 누를 수 있습니다 | |
+| 한글 조합 | 받침 옮기기(닭 + ㅏ → 달가), 겹받침, 지우기가 맞게 됩니다(I-46) | |
+| OS 키보드 | squeekboard가 함께 뜨지 않습니다(R-19) | |
+
+- 같은 자리에서 OS 입력기(wvkbd + fcitx5-hangul)도 시험해 비교합니다(ISS-106). 쓰기로 하면 키오스크를 `ONDEVICE_RAG_KIOSK_IME=1`로 실행합니다(3-1).
+- 가상 키보드 PR(#15)은 이 시험 결과를 보고 머지 여부를 정합니다.
+
+## 5. 관련 이슈
+
+| 이슈 | 내용 |
+|---|---|
+| ISS-100 | 폐쇄망 설치용 llama-cpp-python aarch64 wheel |
+| ISS-102 | 세로 화면의 화면·터치 회전 |
+| ISS-105 | 가상 키보드의 남은 제한, 쓸어서 뒤로 가기 끄기(Chromium 기능 OverscrollHistoryNavigation) |
+| ISS-106 | OS 입력기(fcitx5-hangul)와 가상 키보드 비교 |
+| ISS-131 | Pi 5 시계(RTC·NTP)와 오래된 DB 경고 |
