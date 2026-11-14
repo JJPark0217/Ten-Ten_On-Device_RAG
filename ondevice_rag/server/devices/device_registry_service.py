@@ -1,4 +1,4 @@
-"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v3 5.5절). 지금은 S-21 request_registration, S-23 issue_credential, 토큰 재설정 reset_credential, S-25 suspend가 있다.
+"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v4.1 5.5절). 지금은 S-21 request_registration, S-22 approve, S-23 issue_credential, 토큰 재설정 reset_credential, S-25 suspend가 있다.
 
 규칙
 - 인스턴스는 요청 하나가 쓰는 연결 하나에 묶인다(요청마다 새로 만든다). 연결은
@@ -54,6 +54,12 @@ class DeviceNotRegistered(Exception):
     """등록되지 않은 device_id. 라우트가 404 NOT_FOUND로 바꾼다."""
 
 
+class DeviceAlreadyActive(Exception):
+    """이미 사용 중(ACTIVE)인 단말기에 현재와 다른 이름·등급으로 승인을 요청했다.
+    라우트가 422 INVALID_INPUT으로 바꾼다(409는 8.1절에서 문서 삭제 전용이라 쓰지 않는다).
+    등급은 change_access_level로 바꾼다. 같은 값의 재승인은 이 예외 없이 정상 반환한다(멱등)."""
+
+
 def _check_device_id(device_id: object) -> str:
     # 값을 고쳐서 받지 않고 정규형 UUID만 받는다. credential 경로의 원문과 어긋나지 않게 하기 위함.
     if not isinstance(device_id, str):
@@ -76,6 +82,15 @@ def _check_device_name(device_name: object) -> str:
     if _CONTROL_CHARS.search(name):
         raise ValueError("device_name에 제어 문자를 넣을 수 없습니다.")
     return name
+
+
+def _check_access_level(access_level: object) -> int:
+    # 저장소 _check_level은 float 2.0도 통과시키므로 서비스에서는 int만 받는다(bool 제외).
+    if isinstance(access_level, bool) or not isinstance(access_level, int):
+        raise ValueError("access_level은 정수여야 합니다.")
+    if access_level not in (1, 2, 3):
+        raise ValueError("access_level은 1, 2, 3 중 하나여야 합니다.")
+    return access_level
 
 
 def _check_reg_secret(reg_secret: object) -> str:
@@ -230,6 +245,52 @@ class DeviceRegistryService:
             self._connection.rollback()
             raise
         logger.info("사용 중지 device_id=%s", device_id)
+
+    def approve(
+        self, device_id: str, device_name: str, access_level: int, admin_password: str
+    ) -> None:
+        """단말기를 승인한다(관리자 암호 확인). 이름·권한 등급을 정하고 ACTIVE로 바꾼다.
+
+        - PENDING: 토큰은 만들지 않고 credential_pickup_pending=1(첫 수령은 issue_credential).
+        - SUSPENDED(재승인): 토큰이 있으면 그대로 쓰도록 pending=0, 없으면 1. wipe_required·wipe_seq는 건드리지
+          않는다(삭제 완료 전 재승인 가능). 토큰을 잃은 사용 중지 단말기는 재승인 뒤 reset_credential로 복구한다.
+        - ACTIVE: 이름(strip 후)·등급이 현재와 같으면 아무것도 바꾸지 않고 정상 반환한다(멱등: 더블클릭·낡은
+          화면). 다르면 DeviceAlreadyActive(등급은 change_access_level로 바꾼다).
+        applied_level·synced_*·reg_secret은 건드리지 않고 이름 중복은 검사하지 않는다(식별은 device_id).
+        동시에 둘이 불러도 UPDATE가 트랜잭션의 첫 문장이라 늦은 요청은 쓰기 잠금을 기다린 뒤 최신 상태를 보고
+        멱등·거절 경로로 간다. 대기가 끝나면 OperationalError가 그대로 올라온다.
+        순서: 입력 검사 → 관리자 암호 → 존재·상태. 암호가 틀리거나 설정 전이면 AdminPasswordMismatch(이미 ACTIVE
+        여도 암호가 먼저), 없는 단말기는 DeviceNotRegistered, 형식 오류는 ValueError.
+        알려진 한계: 현재 상태를 기대값으로 받지 않으므로, 오래된 화면(PENDING일 때 열어 둔)에서 보낸 승인이 그사이
+        사용 중지된 단말기를 다시 ACTIVE로 되돌린다(토큰이 그대로라 다시 질의할 수 있다). ACTIVE 단말기의 이름만
+        바꾸는 수단도 없다(사용 중지 후 재승인은 전체 삭제를 부른다). 둘 다 설계서 12장에 팀 확인 항목으로 둔다.
+        토큰·해시·암호는 로그에 넣지 않는다.
+        """
+        name = _check_device_name(device_name)
+        level = _check_access_level(access_level)
+        device_id = self._check_admin_request(device_id, admin_password)
+        try:
+            if not self._devices.approve(device_id, name, level):
+                record = self._devices.get(device_id)
+                if record is None:
+                    raise DeviceNotRegistered(f"device_id {device_id}는 등록되어 있지 않습니다.")
+                status = DeviceStatus(record.status)
+                if status is not DeviceStatus.ACTIVE:
+                    raise RuntimeError(f"승인이 거부되었으나 단말기 상태가 {status}입니다.")
+                if record.device_name != name:
+                    raise DeviceAlreadyActive("이미 사용 중인 단말기입니다. 이름은 바꿀 수 없습니다.")
+                if record.access_level != level:
+                    raise DeviceAlreadyActive(
+                        "이미 사용 중인 단말기입니다. 권한 등급은 권한 수정 기능으로 바꾸세요."
+                    )
+                self._connection.rollback()  # 이미 같은 값으로 승인됨: 바꾼 것이 없고, 0행 UPDATE가 연 트랜잭션을 닫는다
+                logger.debug("이미 같은 값으로 승인된 단말기 device_id=%s", device_id)
+                return
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        logger.info("단말기 승인 device_id=%s access_level=%s", device_id, level)
 
     def _check_admin_request(self, device_id: str, admin_password: str) -> str:
         """관리자 암호가 필요한 메서드의 공통 앞부분. 입력 검사 → 확인기 존재 → 열린 트랜잭션 → 암호 확인.

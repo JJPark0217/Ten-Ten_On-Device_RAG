@@ -113,17 +113,19 @@ class DeviceRepository:
         return record, created
 
     def approve(self, device_id: str, device_name: str, access_level: int) -> bool:
-        """ACTIVE로 바꾸고 이름·등급을 정한다.
+        """PENDING·SUSPENDED 단말기를 ACTIVE로 바꾸고 이름·등급을 정한다.
 
         토큰이 아직 없으면 credential_pickup_pending=1, 이미 있으면(사용 중지 후 재승인) 기존
         토큰을 그대로 쓰도록 0으로 둔다. wipe_required는 건드리지 않는다.
+        이미 ACTIVE인 단말기는 바꾸지 않는다(이름·등급이 조용히 덮어써지지 않게. 등급 변경은 set_access_level).
+        없는 단말기와 이미 ACTIVE인 단말기는 모두 False이므로 구분이 필요하면 호출자가 get으로 확인한다.
         """
         _check_level(access_level)
         cursor = self._connection.execute(
             """UPDATE devices
                SET status = 'ACTIVE', device_name = ?, access_level = ?,
                    credential_pickup_pending = CASE WHEN device_token_hash IS NULL THEN 1 ELSE 0 END
-               WHERE device_id = ?""",
+               WHERE device_id = ? AND status IN ('PENDING', 'SUSPENDED')""",
             (device_name, access_level, device_id),
         )
         return cursor.rowcount == 1
