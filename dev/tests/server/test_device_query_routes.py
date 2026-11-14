@@ -32,6 +32,7 @@ from ondevice_rag.ragcore.domain.enums import (  # noqa: E402
 )
 from ondevice_rag.ragcore.domain.objects import AbstainNotice, QueryResult, SourceRef  # noqa: E402
 from ondevice_rag.server.api.device_routes import router  # noqa: E402
+from ondevice_rag.server.devices.device_token_verifier import DeviceEndpoint  # noqa: E402
 from ondevice_rag.server.query.query_job_board import QueryJobBoard  # noqa: E402
 
 WAIT_S = 5.0
@@ -54,6 +55,8 @@ class FakeVerifier:
         self.calls = []
 
     def authenticate(self, token, endpoint):
+        if not isinstance(endpoint, DeviceEndpoint):      # 실제 S-28과 같게: 경로 문자열 같은 값은 호출 쪽 오류
+            raise ValueError("endpoint는 DeviceEndpoint여야 합니다.")
         self.calls.append((token, endpoint))
         if token == "tok-suspended":
             raise AuthFailure(ErrorCode.DEVICE_SUSPENDED, "사용 중지된 단말기입니다(대역)")
@@ -61,6 +64,10 @@ class FakeVerifier:
             return None
         if token == "tok-boom":
             raise RuntimeError("db locked")
+        if token == "tok-value-error":
+            raise ValueError("endpoint는 DeviceEndpoint여야 합니다.")
+        if token == "tok-lookup":
+            raise LookupError("x")
         if token == "tok-strcode":
             raise AuthFailure("TOKEN_INVALID")
         device = self.devices.get(token)
@@ -161,7 +168,8 @@ def test_bearer_scheme_is_case_insensitive(env):
     r = env.client.post(api_paths.QUERIES, json={"question": "q", "client_query_id": "c"},
                         headers={"Authorization": "bearer   tok-a  "})
     assert r.status_code == 202
-    assert env.verifier.calls == [("tok-a", api_paths.QUERIES)]
+    assert env.verifier.calls == [("tok-a", DeviceEndpoint.QUERY)]
+    assert env.verifier.calls[0][1] is DeviceEndpoint.QUERY
 
 
 @pytest.mark.parametrize("method, path", [
@@ -181,11 +189,11 @@ def test_every_endpoint_requires_token(env, method, path):
 def test_verifier_message_and_endpoint(env):
     r = _submit(env, token="tok-suspended")
     assert r.json()["message"] == "사용 중지된 단말기입니다(대역)"
-    assert env.verifier.calls[-1] == ("tok-suspended", api_paths.QUERIES)
+    assert env.verifier.calls[-1][0] == "tok-suspended" and env.verifier.calls[-1][1] is DeviceEndpoint.QUERY
     env.client.get(api_paths.QUERY_JOB.format(job_id="j"), headers=_auth())
-    assert env.verifier.calls[-1] == ("tok-a", api_paths.QUERY_JOB)
+    assert env.verifier.calls[-1][0] == "tok-a" and env.verifier.calls[-1][1] is DeviceEndpoint.QUERY
     env.client.delete(api_paths.QUERY_JOB.format(job_id="j"), headers=_auth("tok-b"))
-    assert env.verifier.calls[-1] == ("tok-b", api_paths.QUERY_JOB)
+    assert env.verifier.calls[-1][0] == "tok-b" and env.verifier.calls[-1][1] is DeviceEndpoint.QUERY
 
 
 def test_device_without_id_from_verifier_is_500_without_leaking(env):
@@ -203,8 +211,10 @@ def test_string_code_and_none_result_are_token_invalid(env):
     assert env.runner.calls == []
 
 
-def test_unexpected_verifier_error_is_500(env):
-    assert _submit(env, token="tok-boom").status_code == 500
+@pytest.mark.parametrize("token", ["tok-boom", "tok-value-error", "tok-lookup"])
+def test_unexpected_verifier_error_is_500(env, token):
+    r = _submit(env, token=token)
+    assert r.status_code == 500 and "endpoint" not in r.text and "db locked" not in r.text
 
 
 def test_missing_verifier_or_board_is_503(env):
@@ -509,3 +519,235 @@ def test_create_app_rejects_bad_worker_count(tmp_path, workers):
     with pytest.raises(ValueError, match="스레드 수"):
         create_app(config_dir=cfg, database_path=tmp_path / "db.sqlite3", data_root=tmp_path / "var",
                    query_pipeline=object.__new__(type("P", (), {"run": lambda self, q, s, r: None})))
+
+
+# ---------------------------------------------------------------- 진짜 인증기(S-28)와 잇기 (ISS-145)
+# 가짜 인증기만으로는 라우트와 실제 인증기의 약속(endpoint 종류, 예외 종류, 스레드)이 어긋나도 알 수 없었다.
+
+from ondevice_rag.ragcore.database import connect_database  # noqa: E402
+from ondevice_rag.server.devices.device_registry_service import DeviceRegistryService  # noqa: E402
+from ondevice_rag.server.devices.device_token_verifier import (  # noqa: E402
+    DeviceTokenVerifier,
+    PerRequestDeviceTokenVerifier,
+)
+from ondevice_rag.server.storage.device_repository import DeviceRepository  # noqa: E402
+
+from .conftest import SCHEMA_PATH  # noqa: E402
+
+_SECRET = "a" * 64
+_REAL_DEVICES = {
+    "123e4567-e89b-42d3-a456-426614174001": 2,
+    "123e4567-e89b-42d3-a456-426614174002": 1,
+}
+
+
+def _register_active(db_path, device_id, level, suspend=False):
+    conn = connect_database(db_path)
+    try:
+        service = DeviceRegistryService(conn)
+        service.request_registration(device_id, "단말", _SECRET)
+        DeviceRepository(conn).approve(device_id, "승인", level)
+        conn.commit()
+        token = service.issue_credential(device_id, _SECRET).device_token
+        if suspend:
+            DeviceRepository(conn).suspend(device_id)
+            conn.commit()
+        return token
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def real(tmp_path):
+    """파일 DB(연결마다 따로 만들어지는 :memory:가 아니다) + 진짜 DeviceTokenVerifier를 어댑터로 감싼 앱."""
+    db_path = tmp_path / "server.sqlite3"
+    conn = connect_database(db_path)
+    conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+    conn.close()
+    tokens = {did: _register_active(db_path, did, level) for did, level in _REAL_DEVICES.items()}
+    ids = list(_REAL_DEVICES)
+    opened = []
+
+    def db_connect():
+        c = connect_database(db_path, timeout=10.0, check_same_thread=False)
+        opened.append(c)
+        return c
+
+    app = FastAPI()
+    app.include_router(router)
+    runner = ControlledRunner()
+    board = QueryJobBoard(runner, workers=4)
+    app.state.device_token_verifier = PerRequestDeviceTokenVerifier(db_connect)
+    app.state.query_jobs = board
+    client = TestClient(app, raise_server_exceptions=False)
+    yield SimpleNamespace(app=app, client=client, runner=runner, board=board, db_path=db_path,
+                          a=tokens[ids[0]], b=tokens[ids[1]], ida=ids[0], idb=ids[1], opened=opened)
+    runner.gate.set()
+    board.shutdown()
+    client.close()
+
+
+def _real_submit(real, token, cid="c-1", question="냉각팬 점검"):
+    return real.client.post(api_paths.QUERIES, json={"question": question, "client_query_id": cid},
+                            headers=_auth(token))
+
+
+def _real_poll(real, job_id, token):
+    deadline = time.monotonic() + WAIT_S
+    while True:
+        body = real.client.get(api_paths.QUERY_JOB.format(job_id=job_id), headers=_auth(token)).json()
+        if body["status"] != "RUNNING" or time.monotonic() > deadline:
+            return body
+        time.sleep(0.01)
+
+
+def test_real_verifier_active_token_submit_poll_cancel(real):
+    r = _real_submit(real, real.a)
+    assert r.status_code == 202
+    body = _real_poll(real, r.json()["job_id"], real.a)
+    assert body["status"] == "DONE"
+    assert real.runner.calls == [(real.ida, "냉각팬 점검")]
+    job2 = _real_submit(real, real.a, cid="c-2", question="wait q").json()["job_id"]
+    assert real.client.delete(api_paths.QUERY_JOB.format(job_id=job2), headers=_auth(real.a)).status_code == 204
+    assert real.client.get(api_paths.QUERY_JOB.format(job_id=job2), headers=_auth(real.a)).status_code == 404
+
+
+def test_real_verifier_other_device_cannot_read_or_cancel(real):
+    job_id = _real_submit(real, real.a, question="wait q").json()["job_id"]
+    assert real.client.get(api_paths.QUERY_JOB.format(job_id=job_id), headers=_auth(real.b)).status_code == 404
+    assert real.client.delete(api_paths.QUERY_JOB.format(job_id=job_id), headers=_auth(real.b)).status_code == 404
+
+
+def test_real_verifier_wrong_token_is_401_with_fixed_message(real):
+    for token in ["wrong-token", "x" * 600, "a b"]:
+        r = _real_submit(real, token)
+        _assert_error(r, 401, ErrorCode.TOKEN_INVALID)
+        assert r.json()["message"] == "단말기 토큰이 없거나 맞지 않습니다."
+        assert token not in r.text
+    assert real.runner.calls == []
+    assert real.client.get(api_paths.QUERY_JOB.format(job_id="j"), headers=_auth("wrong")).status_code == 401
+    assert real.client.delete(api_paths.QUERY_JOB.format(job_id="j"), headers=_auth("wrong")).status_code == 401
+
+
+def test_real_verifier_reset_credential_invalidates_old_token(real):
+    assert _real_submit(real, real.a).status_code == 202
+    conn = connect_database(real.db_path)
+    DeviceRepository(conn).reset_credential(real.ida)
+    conn.commit()
+    conn.close()
+    _assert_error(_real_submit(real, real.a, cid="c-2"), 401, ErrorCode.TOKEN_INVALID)
+
+
+def test_real_verifier_suspended_is_403_for_all_three_apis(real):
+    job_id = _real_submit(real, real.a, question="wait q").json()["job_id"]
+    conn = connect_database(real.db_path)
+    DeviceRepository(conn).suspend(real.ida)
+    conn.commit()
+    conn.close()
+    for r in (_real_submit(real, real.a, cid="c-2"),
+              real.client.get(api_paths.QUERY_JOB.format(job_id=job_id), headers=_auth(real.a)),
+              real.client.delete(api_paths.QUERY_JOB.format(job_id=job_id), headers=_auth(real.a))):
+        _assert_error(r, 403, ErrorCode.DEVICE_SUSPENDED)
+        assert r.json()["message"] == "사용 중지된 단말기입니다."
+    assert _real_submit(real, real.b, cid="c-3").status_code == 202       # 다른 단말기는 영향 없음
+
+
+def test_real_verifier_concurrent_requests_never_mix_devices(real):
+    """8스레드가 활성 두 단말기·사용 중지 단말기·틀린 토큰으로 동시에 요청한다.
+    연결 하나를 공유하던 인증기는 신원이 섞이고 SUSPENDED가 통과했다(검토에서 재현)."""
+    third = "123e4567-e89b-42d3-a456-426614174003"
+    token_c = _register_active(real.db_path, third, 3, suspend=True)
+    results, errors = [], []
+    lock = threading.Lock()
+    label = {real.a: "A", real.b: "B"}
+    owner_of = {"A": real.ida, "B": real.idb}
+
+    def worker(n):
+        for i in range(30):
+            token, expect = [(real.a, 202), (real.b, 202), (token_c, 403), ("nope", 401)][(n + i) % 4]
+            r = _real_submit(real, token, cid=f"c-{n}-{i}", question=f"{label.get(token, '-')} 질문 {n}-{i}")
+            with lock:
+                results.append(r.status_code)
+                if r.status_code != expect:
+                    errors.append((token[:6], r.status_code, expect))
+            if r.status_code == 202:        # 다른 활성 단말기의 토큰으로는 이 작업이 절대 읽히지 않는다
+                other = real.b if token == real.a else real.a
+                theirs = real.client.get(api_paths.QUERY_JOB.format(job_id=r.json()["job_id"]), headers=_auth(other))
+                with lock:
+                    if theirs.status_code != 404:
+                        errors.append(("leak", token[:6], theirs.status_code))
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(WAIT_S * 6)
+    assert len(results) == 8 * 30
+    assert errors == []
+    assert {d for d, _ in real.runner.calls} <= set(_REAL_DEVICES)    # 셋째(사용 중지)의 작업이 돌았다면 여기서 걸린다
+    assert real.runner.calls                                          # 같은 단말기의 새 질문은 이전 작업을 취소하므로 개수는 정하지 않는다
+    # 처리된 작업의 단말기가 질문에 적은 주인과 같다(두 활성 단말기의 신원이 서로 바뀌면 여기서 걸린다)
+    assert all(owner_of[q.split()[0]] == device_id for device_id, q in real.runner.calls)
+
+
+def test_per_request_verifier_opens_and_closes_a_connection_per_call(real):
+    before = len(real.opened)
+    _real_submit(real, real.a)
+    _real_submit(real, "nope", cid="c-2")
+    assert len(real.opened) - before == 2          # 호출마다 새 연결
+    for c in real.opened[before:]:
+        with pytest.raises(Exception):             # 모두 닫혔다
+            c.execute("SELECT 1")
+
+
+def test_per_request_verifier_closes_connection_on_error():
+    closed = []
+
+    class Conn:
+        in_transaction = False
+
+        def execute(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    verifier = PerRequestDeviceTokenVerifier(lambda: Conn())
+    with pytest.raises(RuntimeError):
+        verifier.authenticate("tok", DeviceEndpoint.QUERY)
+    assert closed == [True]
+    with pytest.raises(ValueError):                # 잘못된 endpoint도 연결을 닫는다
+        verifier.authenticate("tok", "QUERY")
+    assert closed == [True, True]
+
+
+def test_per_request_verifier_propagates_connect_error():
+    def broken():
+        raise RuntimeError("cannot open")
+
+    with pytest.raises(RuntimeError, match="cannot open"):
+        PerRequestDeviceTokenVerifier(broken).authenticate("tok", DeviceEndpoint.QUERY)
+
+
+@needs_multipart
+def test_create_app_rejects_single_connection_verifier(tmp_path):
+    class Sub(DeviceTokenVerifier):         # 하위 클래스로 감싸도 연결 하나에 묶인 것은 같다
+        pass
+
+    conn = connect_database(":memory:")
+    try:
+        for verifier in (DeviceTokenVerifier(conn), Sub(conn)):
+            with pytest.raises(ValueError, match="PerRequestDeviceTokenVerifier"):
+                _create_app(tmp_path, device_token_verifier=verifier)
+        assert not (tmp_path / "var").exists()      # 거절 전에 DB 파일을 만들지 않는다
+    finally:
+        conn.close()
+
+
+@needs_multipart
+def test_create_app_accepts_per_request_verifier(tmp_path):
+    app = _create_app(tmp_path, device_token_verifier=PerRequestDeviceTokenVerifier(lambda: connect_database(":memory:")))
+    assert isinstance(app.state.device_token_verifier, PerRequestDeviceTokenVerifier)

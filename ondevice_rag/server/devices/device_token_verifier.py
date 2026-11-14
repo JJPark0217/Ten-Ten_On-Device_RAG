@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, _StrEnum
@@ -106,3 +107,23 @@ class DeviceTokenVerifier:
             wipe_required=record.wipe_required,
             wipe_seq=record.wipe_seq,
         )
+
+
+class PerRequestDeviceTokenVerifier:
+    """앱 전체가 함께 쓰는 인증기. 호출마다 새 연결을 열어 DeviceTokenVerifier에 맡기고 닫는다.
+
+    DeviceTokenVerifier는 연결 하나에 묶여 있고(위 머리말) 그 연결을 여러 스레드가 함께 쓰면 다른 단말기의 신원이
+    돌아오거나 사용 중지 단말기가 통과하는 등 결과가 어긋난다(동시 요청 시험으로 확인). FastAPI의 동기 라우트는
+    스레드풀에서 동시에 돌므로, 라우트에는 이것을 넣는다. 연결은 다른 쓰기와 공유하지 않는다(db_connect가 새 연결을 준다).
+    연결을 열지 못하는 오류(sqlite3.Error)는 그대로 올라간다.
+    """
+
+    def __init__(self, db_connect: Callable[[], sqlite3.Connection]) -> None:
+        self._db_connect = db_connect
+
+    def authenticate(self, token: object, endpoint: DeviceEndpoint) -> DeviceIdentity:
+        connection = self._db_connect()
+        try:
+            return DeviceTokenVerifier(connection).authenticate(token, endpoint)
+        finally:
+            connection.close()

@@ -92,7 +92,7 @@ class TooManyQueries(Exception):
 
 
 class QueryDevice(Protocol):
-    """작업을 낸(또는 조회하는) 단말기. DeviceTokenVerifier(S-28)가 돌려주는 단말기 정보가 이 두 속성을 가진다고 가정한다."""
+    """작업을 낸(또는 조회하는) 단말기. DeviceTokenVerifier(S-28)가 돌려주는 DeviceIdentity가 이 두 속성을 가진다."""
 
     device_id: str
     access_level: int | None
