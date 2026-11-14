@@ -758,7 +758,11 @@ def _verify_error():
 @pytest.mark.parametrize("error, expected", [
     (_wrapped(_verify_error()), TLS_VERIFY_NOTE),
     (_wrapped(RuntimeError("x"), "connect failed ([SSL: CERTIFICATE_VERIFY_FAILED] self-signed)"), TLS_VERIFY_NOTE),
+    (_wrapped(ssl.SSLCertVerificationError(1, "certificate verify failed")), TLS_VERIFY_NOTE),   # 형식만으로
     (_wrapped(ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")), TLS_OTHER_NOTE),
+    (_wrapped(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")), None),   # 연결 끊김
+    (_wrapped(ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed")), None),
+    (_wrapped(ssl.SSLSyscallError(5, "syscall error")), None),
     (_wrapped(ConnectionRefusedError(10061, "refused")), None),
     (ServerTimeout("heartbeat: 2초 안에 응답이 없습니다"), None),
 ])
@@ -856,6 +860,12 @@ def test_real_https_with_other_pinned_cert_is_detected(tmp_path):
     try:
         with pytest.raises(ServerUnreachable) as caught:
             client.heartbeat(db_version=0, applied_level=None)
+        chain, current = [], caught.value
+        while current is not None and len(chain) < 10:
+            chain.append(current)
+            current = current.__cause__ or current.__context__
+        # 메시지가 아니라 실제 원인 사슬의 ssl 오류로 알아냈는지 본다
+        assert any(isinstance(e, ssl.SSLCertVerificationError) for e in chain), [type(e).__name__ for e in chain]
         assert tls_problem(caught.value) == TLS_VERIFY_NOTE
     finally:
         client.close()

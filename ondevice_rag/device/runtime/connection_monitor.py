@@ -39,6 +39,8 @@ LinkListener = Callable[[LinkStatus, LinkStatus], None]  # (이전 상태, 새 �
 TLS_VERIFY_NOTE = ("TLS 인증서 검증 실패: 고정한 인증서(tls.pinned_cert_path)가 서버 인증서와 다르거나, "
                    "서버 인증서에 접속 주소(IP SAN)가 없습니다")
 TLS_OTHER_NOTE = "TLS 연결 실패: 서버와 TLS 설정(프로토콜·인증서 형식)이 맞지 않습니다"
+# SSLError의 하위 분류지만 연결이 끊긴 것이라 일반 연결 실패로 본다
+_TLS_CONNECTION_DROPS = (ssl.SSLEOFError, ssl.SSLZeroReturnError, ssl.SSLSyscallError)
 
 
 def tls_problem(error: BaseException) -> str | None:
@@ -46,11 +48,15 @@ def tls_problem(error: BaseException) -> str | None:
 
     httpx는 ssl 오류를 ConnectError로, ServerApiClient는 그것을 ServerUnreachable로 감싸므로 사슬을 따라간다.
     사슬이 끊겨도 메시지에 CERTIFICATE_VERIFY_FAILED가 있으면 검증 실패로 본다.
+    TLS 도중 연결이 끊긴 오류(SSLEOFError·SSLZeroReturnError·SSLSyscallError)는 설정 문제가 아니라 망 문제일 수
+    있어 TLS 실패로 보지 않는다(None).
     """
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        if isinstance(current, _TLS_CONNECTION_DROPS):
+            return None
         if isinstance(current, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(current):
             return TLS_VERIFY_NOTE
         if isinstance(current, ssl.SSLError):
