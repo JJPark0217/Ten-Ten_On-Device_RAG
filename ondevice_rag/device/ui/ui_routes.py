@@ -166,8 +166,8 @@ class JobError(str, Enum):
     DEVICE_NOT_ACTIVE = "DEVICE_NOT_ACTIVE"   # 승인 대기·사용 중지(DeviceNotActive)
     EMPTY_LOCAL_INDEX = "EMPTY_LOCAL_INDEX"   # 단말기에 문서가 없다(EmptyLocalIndex). 화면은 안내 창을 띄운다
     SERVER_ERROR = "SERVER_ERROR"             # 서버가 처리할 수 없다고 답했다(ServerApiError). 단말기에서 답해도 풀리지
-                                              # 않는 경우만 온다: 401 토큰, 그 밖의 4xx·3xx, 제출 때 404, 본문 해석 실패.
-                                              # 429·5xx·조회 중 404는 coordinator가 단말기 처리로 넘긴다(ISS-147 ⑥)
+                                              # 않는 경우만 온다: code가 없는 401, 그 밖의 4xx·3xx, 제출 때 404, 본문 해석 실패.
+                                              # 429·5xx·조회 중 404·401 TOKEN_INVALID는 coordinator가 단말기 처리로 넘긴다(ISS-147 ⑥)
     INTERNAL = "INTERNAL"                     # 그 밖의 예외
 
     def __str__(self) -> str:
