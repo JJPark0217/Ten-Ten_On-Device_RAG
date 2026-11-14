@@ -931,9 +931,14 @@ def test_default_core_risk_classifier(tmp_path):
                                     base_dir=tmp_path)
     with pytest.raises(MissingComponent, match="0개"):
         core.risk_classifier(cfg)                                                  # 빈 폴더
-    joblib.dump({"kind": "가짜 모델"}, folder / "risk.joblib")
+    # 학습 스크립트(E-04)가 남기는 모양 {"model", "embedding_model_id"}. 모델은 predict·classes_·n_features_in_이 있는
+    # 실제 scikit-learn 분류기여야 모델을 검사하는 분류기(C-11)에서도 읽힌다. 이 시험은 '읽혀서 분류기가 만들어지는지'만
+    # 본다(지금 main의 분류기는 읽은 값을 그대로 두므로 예측까지 되는지는 C-11 분류기에서 확인한다)
+    linear_model = pytest.importorskip("sklearn.linear_model")
+    model = linear_model.LogisticRegression().fit([[0, 0, 0, 0], [1, 1, 1, 1], [2, 2, 2, 2]], ["LOW", "MEDIUM", "HIGH"])
+    joblib.dump({"model": model, "embedding_model_id": "e"}, folder / "risk.joblib")
     classifier = core.risk_classifier(cfg)
-    assert classifier.model == {"kind": "가짜 모델"}
+    assert classifier is not None and classifier.model is not None
 
 
 def test_default_core_risk_classifier_that_could_not_load(tmp_path, monkeypatch):
@@ -952,6 +957,86 @@ def test_default_core_risk_classifier_that_could_not_load(tmp_path, monkeypatch)
                                     base_dir=tmp_path)
     with pytest.raises(MissingComponent, match="모델을 읽지 못했습니다"):
         DefaultDeviceCore().risk_classifier(cfg)
+
+
+def _classifier_module(cls):
+    return lambda name: type("Module", (), {"SklearnRiskClassifier": cls})
+
+
+def test_default_core_passes_embedding_model_id_only_when_supported(tmp_path, monkeypatch):
+    # 다른 임베딩 모델로 학습한 분류기를 거르게 models.embedding을 넘긴다. 받지 않는 생성자에는 넘기지 않는다
+    # (넘기면 생성 방법이 달라 분류기가 빠진다)
+    (tmp_path / "risk.joblib").write_bytes(b"x")
+    seen: dict[str, object] = {}
+
+    class WithId:
+        def __init__(self, model_path, expected_dimension=None, expected_embedding_model_id=None):
+            seen["with"] = (expected_dimension, expected_embedding_model_id)
+            self.model = object()
+
+    class WithoutId:
+        def __init__(self, model_path):
+            seen["without"] = model_path
+            self.model = object()
+
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                     "models": {"device_llm": "q", "embedding": "multilingual-e5-small",
+                                                "risk_classifier_path": str(tmp_path / "risk.joblib")}},
+                                    base_dir=tmp_path)
+    for cls in (WithId, WithoutId):
+        monkeypatch.setattr(m.importlib, "import_module", _classifier_module(cls))
+        assert DefaultDeviceCore().risk_classifier(cfg).model is not None
+    assert seen == {"with": (None, "multilingual-e5-small"), "without": str(tmp_path / "risk.joblib")}
+
+
+def test_default_core_classifier_from_other_embedding_model_is_missing(tmp_path, monkeypatch):
+    # 분류기가 학습한 임베딩 모델이 다르다고 거부하면 '분류기 없음'(앱은 키워드 규칙만으로 판정, 설계 4.5절)
+    (tmp_path / "risk.joblib").write_bytes(b"x")
+
+    class Mismatched:
+        def __init__(self, model_path, expected_embedding_model_id=None):
+            raise ValueError("Risk model was trained with a different embedding model")
+
+    monkeypatch.setattr(m.importlib, "import_module", _classifier_module(Mismatched))
+    cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"},
+                                     "models": {"device_llm": "q", "embedding": "e",
+                                                "risk_classifier_path": str(tmp_path / "risk.joblib")}},
+                                    base_dir=tmp_path)
+    with pytest.raises(MissingComponent, match="different embedding model"):
+        DefaultDeviceCore().risk_classifier(cfg)
+
+
+@pytest.mark.parametrize("model_dim, embed_dim, kept", [
+    (4, 4, True),            # FakeEmbedder.dimension = 4
+    (8, 4, False),           # 다른 임베딩 모델로 학습한 분류기
+    (None, 4, True),         # 분류기 차원을 알 수 없으면 보지 않는다
+    (8, None, True),         # 임베딩 차원을 알 수 없으면 보지 않는다
+    ("numpy8", 4, False),    # numpy 정수도 차원으로 본다
+])
+def test_classifier_with_other_dimension_falls_back_to_keywords(app_factory, caplog, model_dim, embed_dim, kept):
+    if model_dim == "numpy8":
+        model_dim = pytest.importorskip("numpy").int64(8)
+
+    class Model:
+        pass
+
+    class Classifier:
+        def __init__(self):
+            self.model = Model()
+            if model_dim is not None:
+                self.model.n_features_in_ = model_dim
+
+    core = FakeCore()
+    core.risk_classifier = lambda config: Classifier()
+    if embed_dim is None:
+        core.embedder = lambda config: type("NoDim", (), {"model_id": "multilingual-e5-small"})()
+    app = app_factory(core)
+    caplog.set_level(logging.WARNING, logger="ondevice_rag.device.main")
+    app.start()                                                    # 어느 경우든 시작은 멈추지 않는다
+    assert (app.risk_classifier is not None) is kept
+    assert (core.pipeline_obj.parts.risk_classifier is not None) is kept
+    warned = any("입력 차원" in r.getMessage() and "키워드 규칙만으로" in r.getMessage() for r in caplog.records)
+    assert warned is (not kept)
 
 
 def test_single_file_rules(tmp_path):
@@ -1113,3 +1198,20 @@ def test_main_logs_unexpected_errors(monkeypatch, caplog):
     assert m.main([]) == 1
     (record,) = [r for r in caplog.records if "예기치 않게 멈췄습니다" in r.getMessage()]
     assert record.exc_info[0] is RuntimeError
+
+
+def test_dimension_that_cannot_be_read_skips_the_check(app_factory):
+    # 차원 property가 오류를 내도 시작은 멈추지 않고 분류기를 그대로 쓴다(검사만 건너뜀)
+    class Model:
+        @property
+        def n_features_in_(self):
+            raise RuntimeError("지연 적재 실패")
+
+    class Classifier:
+        model = Model()
+
+    core = FakeCore()
+    core.risk_classifier = lambda config: Classifier()
+    app = app_factory(core)
+    app.start()
+    assert app.risk_classifier is not None
