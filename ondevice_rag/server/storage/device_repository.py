@@ -152,10 +152,16 @@ class DeviceRepository:
 
     # ---- 상태 변경 ----
     def set_access_level(self, device_id: str, access_level: int) -> bool:
+        """ACTIVE 단말기의 권한 등급을 바꾼다. applied_level·토큰·삭제 지시는 건드리지 않는다.
+
+        없는 단말기, ACTIVE가 아닌 단말기(승인 때 정하므로), 이미 같은 등급인 단말기는 모두 False이므로
+        구분이 필요하면 호출자가 get으로 확인한다. 등급이 NULL인 ACTIVE 행(비정상)은 `IS NOT` 덕에 고쳐진다.
+        """
         _check_level(access_level)
         cursor = self._connection.execute(
-            "UPDATE devices SET access_level = ? WHERE device_id = ?",
-            (access_level, device_id),
+            """UPDATE devices SET access_level = ?
+               WHERE device_id = ? AND status = 'ACTIVE' AND access_level IS NOT ?""",
+            (access_level, device_id, access_level),
         )
         return cursor.rowcount == 1
 

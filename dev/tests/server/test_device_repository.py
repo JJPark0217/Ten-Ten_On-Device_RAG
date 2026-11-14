@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from datetime import datetime
 
 import pytest
@@ -171,10 +172,36 @@ def test_set_access_level(repo):
     _active(repo, level=1)
     assert repo.set_access_level("d1", 3) is True
     assert repo.get("d1").access_level == 3
+    assert repo.set_access_level("d1", 3) is False           # 같은 등급
     assert repo.set_access_level("nope", 3) is False
     with pytest.raises(ValueError):
         repo.set_access_level("d1", 9)
+    with pytest.raises(ValueError):
+        repo.set_access_level("d1", True)
     assert repo.get("d1").access_level == 3
+
+
+def test_set_access_level_requires_active_and_changes_nothing_else(repo):
+    repo.register("p1", "n", "h")
+    assert repo.set_access_level("p1", 2) is False          # PENDING: 등급은 승인 때 정한다
+    assert repo.get("p1").access_level is None
+    _active(repo, "d2", level=1)
+    repo.claim_credential("d2", "tok")
+    repo.suspend("d2")
+    before = repo.get("d2")
+    assert repo.set_access_level("d2", 3) is False          # SUSPENDED
+    assert repo.get("d2") == before
+    _active(repo, "d3", level=1)
+    before = repo.get("d3")
+    assert repo.set_access_level("d3", 2) is True
+    assert repo.get("d3") == replace(before, access_level=2)   # 다른 열은 그대로
+
+
+def test_set_access_level_fixes_active_row_with_null_level(repo, conn):
+    _active(repo, level=1)
+    conn.execute("UPDATE devices SET access_level = NULL WHERE device_id = 'd1'")
+    assert repo.set_access_level("d1", 1) is True            # NULL IS NOT 1
+    assert repo.get("d1").access_level == 1
 
 
 def test_suspend_with_token_requires_wipe_and_keeps_token(repo):

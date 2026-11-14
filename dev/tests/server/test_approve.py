@@ -159,8 +159,7 @@ def test_active_different_level_is_rejected_with_pointer_to_access_level_change(
 
 def test_active_after_repository_level_change_rejects_original_level(service, conn, repo):
     _approved_with_token(service)
-    assert repo.set_access_level(DID, 3)       # S-24 구현 전이라 저장소로 흉내 낸다
-    conn.commit()
+    service.change_access_level(DID, 3, ADMIN_PW)
     with pytest.raises(DeviceAlreadyActive):
         service.approve(DID, "승인", 2, ADMIN_PW)
     assert repo.get(DID).access_level == 3

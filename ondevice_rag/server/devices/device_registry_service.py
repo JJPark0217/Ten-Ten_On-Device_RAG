@@ -1,4 +1,4 @@
-"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v4.1 5.5절). 지금은 S-21 request_registration, S-22 approve, S-23 issue_credential, 토큰 재설정 reset_credential, S-25 suspend가 있다.
+"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v4.1 5.5절). 지금은 S-21 request_registration, S-22 approve, S-23 issue_credential, S-24 change_access_level, 토큰 재설정 reset_credential, S-25 suspend가 있다.
 
 규칙
 - 인스턴스는 요청 하나가 쓰는 연결 하나에 묶인다(요청마다 새로 만든다). 연결은
@@ -46,7 +46,8 @@ class AdminPasswordMismatch(Exception):
 
 
 class DeviceNotActive(Exception):
-    """작업이 허용하지 않는 상태의 단말기에 요청했다(reset_credential은 PENDING·SUSPENDED, suspend는 PENDING).
+    """작업이 허용하지 않는 상태의 단말기에 요청했다(reset_credential·change_access_level은 PENDING·SUSPENDED,
+    suspend는 PENDING).
     라우트가 422 INVALID_INPUT으로 바꾼다."""
 
 
@@ -291,6 +292,56 @@ class DeviceRegistryService:
             self._connection.rollback()
             raise
         logger.info("단말기 승인 device_id=%s access_level=%s", device_id, level)
+
+    def change_access_level(self, device_id: str, access_level: int, admin_password: str) -> None:
+        """사용 중(ACTIVE) 단말기의 권한 등급을 바꾼다(관리자 암호 확인). 상향·하향 모두 즉시 access_level만 바꾼다.
+
+        applied_level·토큰·wipe_required·wipe_seq·동기화 기록은 건드리지 않는다. "반영 대기"는
+        access_level ≠ applied_level로 계산하는 값이라 저장하지 않으며, 단말기가 연결되어 다음 동기화를 마치고
+        보고하면 풀린다(5.5절).
+        - 이미 같은 등급이면 아무것도 바꾸지 않고 정상 반환한다(멱등: 더블클릭·낡은 화면).
+        - PENDING·SUSPENDED는 DeviceNotActive. 승인 대기·사용 중지 단말기의 등급은 (재)승인 때 정한다.
+        - 0행 UPDATE도 쓰기 잠금을 잡은 채 트랜잭션을 열어 두므로 뒤이은 get은 같은 상태를 본다(경쟁 없음).
+        순서: 입력 검사(등급 → device_id → 암호 형식) → 관리자 암호 → 존재·상태. 암호가 틀리거나 설정 전이면
+        AdminPasswordMismatch(같은 등급이어도 암호가 먼저), 없는 단말기는 DeviceNotRegistered, 형식 오류는 ValueError.
+
+        하향이 반영되려면 다른 쪽이 다음을 지켜야 한다(이 메서드는 바꾸지 않는다):
+        S-26은 heartbeat가 보고한 applied_level과 비교해 sync_required를 정하고, S-27은 보고값을 그대로 기록하며,
+        S-34는 페이지마다 그 요청에서 인증한 현재 access_level로 문서를 거르고, P-08은 전달할 때 현재 등급으로
+        다시 거른다.
+        알려진 한계(설계서 12장 팀 확인 항목): 동기화 커밋 전까지, 그리고 오프라인 모드 고정 중에는(heartbeat 없음)
+        단말기가 기존 등급의 문서를 오프라인 질의로 검색할 수 있고, 단말기에 이미 받은 사후 검증 결과·오프라인
+        이력의 근거는 하향 동기화로 지워지지 않는다. 현재 값을 기대값으로 받지 않으므로 낡은 화면의 요청이 늦게
+        오면 마지막 쓰기가 이긴다(의도적인 하향을 낡은 상향이 되돌릴 수도 있다). S-28 인증 직후 변경이 커밋되면
+        그 요청 하나는 옛 등급으로 처리된다(chunk 페이지는 최대 한 페이지).
+        로그에는 device_id와 등급만 남기고 비밀값은 넣지 않는다.
+        """
+        level = _check_access_level(access_level)
+        device_id = self._check_admin_request(device_id, admin_password)
+        try:
+            if not self._devices.set_access_level(device_id, level):
+                record = self._devices.get(device_id)
+                if record is None:
+                    raise DeviceNotRegistered(f"device_id {device_id}는 등록되어 있지 않습니다.")
+                status = DeviceStatus(record.status)
+                if status is not DeviceStatus.ACTIVE:
+                    raise DeviceNotActive(
+                        "승인 대기·사용 중지 단말기의 권한 등급은 승인할 때 정합니다."
+                    )
+                if record.access_level != level:
+                    raise RuntimeError(
+                        f"권한 등급 변경이 거부되었으나 단말기가 ACTIVE이고 등급이 {record.access_level}입니다."
+                    )
+                self._connection.rollback()  # 이미 같은 등급: 바꾼 것이 없고, 0행 UPDATE가 연 트랜잭션을 닫는다
+                logger.debug("이미 같은 권한 등급의 단말기 device_id=%s access_level=%s", device_id, level)
+                return
+            record = self._devices.get(device_id)   # 같은 트랜잭션: 쓰기 잠금을 잡고 있어 방금 쓴 값이 보인다
+            applied = None if record is None else record.applied_level
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        logger.info("권한 등급 변경 device_id=%s access_level=%s applied_level=%s", device_id, level, applied)
 
     def _check_admin_request(self, device_id: str, admin_password: str) -> str:
         """관리자 암호가 필요한 메서드의 공통 앞부분. 입력 검사 → 확인기 존재 → 열린 트랜잭션 → 암호 확인.
