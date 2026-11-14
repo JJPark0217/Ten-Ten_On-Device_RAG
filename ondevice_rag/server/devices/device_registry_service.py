@@ -94,6 +94,33 @@ def _check_access_level(access_level: object) -> int:
     return access_level
 
 
+_SQLITE_INT_MAX = 2**63 - 1   # 넘으면 sqlite3 바인딩이 OverflowError(라우트에서 500)가 된다
+
+
+def _check_applied_level(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("applied_level은 정수여야 합니다.")
+    if value not in (1, 2, 3):
+        raise ValueError("applied_level은 1, 2, 3 중 하나여야 합니다.")
+    return value
+
+
+def _check_db_version(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("db_version은 정수여야 합니다.")
+    if not 0 <= value <= _SQLITE_INT_MAX:
+        raise ValueError("db_version은 0 이상의 정수여야 합니다.")
+    return value
+
+
+def _check_wipe_seq(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("wiped=true 보고에는 정수 wipe_seq가 필요합니다.")
+    if not 1 <= value <= _SQLITE_INT_MAX:
+        raise ValueError("wipe_seq는 1 이상의 정수여야 합니다.")
+    return value
+
+
 def _check_reg_secret(reg_secret: object) -> str:
     # strip하지 않는다. credential 요청이 보내는 원문과 해시가 달라지면 안 된다.
     if not isinstance(reg_secret, str):
@@ -342,6 +369,70 @@ class DeviceRegistryService:
             self._connection.rollback()
             raise
         logger.info("권한 등급 변경 device_id=%s access_level=%s applied_level=%s", device_id, level, applied)
+
+    def record_sync_complete(
+        self,
+        device_id: str,
+        *,
+        db_version: int | None,
+        applied_level: int | None,
+        wiped: bool = False,
+        wipe_seq: int | None = None,
+    ) -> bool:
+        """동기화 완료 보고를 기록한다(POST /sync/complete, S-27). 단말기 토큰으로 인증된 내부 호출이라 관리자
+        암호는 받지 않는다(device_id는 S-28이 돌려준 DeviceIdentity.device_id).
+
+        - wiped=False: 보고한 applied_level·db_version과 서버 수신 시각을 그대로 기록한다. access_level로 덮거나
+          깎지 않는다(하향 뒤 applied_level > access_level이 정상이고, 그 차이가 "반영 대기"다).
+          ACTIVE이고 wipe_required=0일 때만 반영한다(삭제 지시 중이거나 사용 중지인 단말기의 보고는 무시).
+        - wiped=True: 보고한 wipe_seq가 현재 번호와 맞고 wipe_required=1일 때만 wipe_required를 0으로 바꾸고
+          applied_level·synced_db_version을 비운다(낡거나 중복된 보고는 무시). db_version·applied_level은
+          기록하지 않으므로 검사하지 않는다(어떤 값이든 삭제 완료를 막지 않는다. 저장소로도 None을 넘긴다).
+        반환: 기록했으면 True, 무시했으면 False. 라우트는 둘 다 204로 응답한다(멱등). 없는 단말기도 False다
+        (인증을 거친 호출이라 구분하지 않는다). doc_count는 저장하지 않아 받지 않는다.
+        형식 오류는 ValueError(DB 무변경): wipe_seq는 wiped=True일 때만, 1 이상 정수. db_version은 0 이상 정수
+        (wiped=False). applied_level은 None 또는 1~3 정수(wiped=False).
+        건드리지 않는 것: access_level·status·토큰·wipe_seq·last_seen_at(heartbeat 몫).
+        남는 한계: 보고에 순서 번호가 없어 늦게 도착한 옛 wiped=False 보고가 최신 기록을 덮을 수 있고, 사용 중지 전
+        지연된 보고 하나가 삭제 완료와 재승인 뒤에 도착하면 구분하지 못한다(동기화 워커가 하나라 드묾).
+        """
+        device_id = _check_device_id(device_id)
+        if not isinstance(wiped, bool):
+            raise ValueError("wiped는 true 또는 false여야 합니다.")
+        if wiped:
+            seq = _check_wipe_seq(wipe_seq)
+            level: int | None = None
+            version: int | None = None
+        else:
+            if wipe_seq is not None:
+                raise ValueError("wipe_seq는 wiped=true 보고에만 보냅니다.")
+            seq = None
+            version = _check_db_version(db_version)
+            level = None if applied_level is None else _check_applied_level(applied_level)
+        self._require_clean_connection()
+        try:
+            recorded = self._devices.record_sync_complete(
+                device_id,
+                applied_level=level,
+                synced_db_version=version,
+                wiped=wiped,
+                wipe_seq=seq,
+            )
+            if recorded:
+                self._connection.commit()
+            else:
+                self._connection.rollback()  # 0행 UPDATE가 연 트랜잭션을 닫는다
+        except BaseException:
+            self._connection.rollback()
+            raise
+        if recorded:
+            logger.info(
+                "동기화 완료 보고 device_id=%s wiped=%s applied_level=%s db_version=%s",
+                device_id, wiped, level, version,
+            )
+        else:
+            logger.debug("무시한 동기화 완료 보고 device_id=%s wiped=%s", device_id, wiped)
+        return recorded
 
     def _check_admin_request(self, device_id: str, admin_password: str) -> str:
         """관리자 암호가 필요한 메서드의 공통 앞부분. 입력 검사 → 확인기 존재 → 열린 트랜잭션 → 암호 확인.
