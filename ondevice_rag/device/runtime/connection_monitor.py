@@ -12,6 +12,7 @@ heartbeat가 2회 연속 실패하면 '연결 끊김', 1회 성공하면 '연결
 from __future__ import annotations
 
 import logging
+import ssl
 import threading
 import time
 from collections.abc import Callable
@@ -32,6 +33,36 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 LinkListener = Callable[[LinkStatus, LinkStatus], None]  # (이전 상태, 새 상태)
+
+# TLS 때문에 연결하지 못했을 때 남기는 안내(ISS-142). 연결 실패는 보통 DEBUG로만 남기지만, TLS 실패는
+# 설정을 고쳐야 풀리므로 연속 실패의 첫 회를 WARNING으로 남긴다.
+TLS_VERIFY_NOTE = ("TLS 인증서 검증 실패: 고정한 인증서(tls.pinned_cert_path)가 서버 인증서와 다르거나, "
+                   "서버 인증서에 접속 주소(IP SAN)가 없습니다")
+TLS_OTHER_NOTE = "TLS 연결 실패: 서버와 TLS 설정(프로토콜·인증서 형식)이 맞지 않습니다"
+# SSLError의 하위 분류지만 연결이 끊긴 것이라 일반 연결 실패로 본다
+_TLS_CONNECTION_DROPS = (ssl.SSLEOFError, ssl.SSLZeroReturnError, ssl.SSLSyscallError)
+
+
+def tls_problem(error: BaseException) -> str | None:
+    """연결 실패의 원인 사슬(__cause__·__context__)에 TLS 오류가 있으면 안내 문구, 없으면 None.
+
+    httpx는 ssl 오류를 ConnectError로, ServerApiClient는 그것을 ServerUnreachable로 감싸므로 사슬을 따라간다.
+    사슬이 끊겨도 메시지에 CERTIFICATE_VERIFY_FAILED가 있으면 검증 실패로 본다.
+    TLS 도중 연결이 끊긴 오류(SSLEOFError·SSLZeroReturnError·SSLSyscallError)는 설정 문제가 아니라 망 문제일 수
+    있어 TLS 실패로 보지 않는다(None).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, _TLS_CONNECTION_DROPS):
+            return None
+        if isinstance(current, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(current):
+            return TLS_VERIFY_NOTE
+        if isinstance(current, ssl.SSLError):
+            return TLS_OTHER_NOTE
+        current = current.__cause__ or current.__context__
+    return None
 
 
 class ConnectionMonitor:
@@ -192,7 +223,11 @@ class ConnectionMonitor:
                     raise ServerApiError(204, None, "heartbeat 응답에 본문이 없습니다")
                 status = reply.device_status
         except (ServerUnreachable, ServerTimeout) as error:
-            self._failed(error, logging.DEBUG)
+            note = tls_problem(error)
+            if note:  # 설정을 고쳐야 풀리는 실패: 종류별 첫 회를 WARNING으로(ISS-142)
+                self._failed(error, logging.WARNING, note)
+            else:     # 서버가 꺼졌거나 망이 끊김: 흔한 일이라 DEBUG
+                self._failed(error, logging.DEBUG)
             return
         except ServerApiError as error:
             if error.code is ErrorCode.TOKEN_INVALID:
