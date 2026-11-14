@@ -19,13 +19,14 @@ from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode, Operating
 ACTIVE, PENDING, SUSPENDED = DeviceStatus.ACTIVE, DeviceStatus.PENDING, DeviceStatus.SUSPENDED
 
 
-def _reply(status=ACTIVE, db=57, sync=False, wipe=False, results=False) -> HeartbeatReply:
+def _reply(status=ACTIVE, db=57, sync=False, wipe=False, results=False, wipe_seq=None) -> HeartbeatReply:
     return HeartbeatReply(
         device_status=status,
         access_level=2,
         server_db_version=db,
         sync_required=sync,
         wipe_required=wipe,
+        wipe_seq=(1 if wipe else 0) if wipe_seq is None else wipe_seq,
         stale_warning_days=7,
         results_ready=results,
     )
@@ -144,6 +145,18 @@ def test_two_failures_in_a_row_disconnect_but_keep_last_status():
         monitor._check_once()
     # 단말기 상태와 서버 DB 버전은 남기고, 동기화 지시는 지운다
     assert monitor.current() == LinkStatus(False, ACTIVE, server_db_version=61)
+
+
+def test_wipe_seq_is_copied_from_heartbeat_and_cleared_on_disconnect():
+    monitor = _monitor(api=_Api(
+        _reply(status=SUSPENDED, wipe=True, wipe_seq=4), ServerUnreachable("x"), ServerUnreachable("x"),
+    ))
+    monitor._check_once()
+    assert monitor.current().wipe_required is True and monitor.current().wipe_seq == 4
+    monitor._check_once()
+    monitor._check_once()
+    assert monitor.current().reachable is False
+    assert monitor.current().wipe_required is False and monitor.current().wipe_seq == 0
 
 
 def test_success_resets_failure_count():

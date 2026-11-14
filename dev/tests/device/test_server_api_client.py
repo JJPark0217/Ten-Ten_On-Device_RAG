@@ -32,6 +32,7 @@ HEARTBEAT_JSON = {
     "server_db_version": 7,
     "sync_required": False,
     "wipe_required": False,
+    "wipe_seq": 0,
     "stale_warning_days": 14,
     "results_ready": False,
 }
@@ -325,9 +326,19 @@ API_CASES = [
         lambda c: c.report_sync_complete(SYNC_COMPLETE_REQ),
         httpx.Response(204),
         ("POST", "/api/v1/sync/complete"), {},
-        {"db_version": 8, "applied_level": 2, "doc_count": 10, "wiped": False},
+        {"db_version": 8, "applied_level": 2, "doc_count": 10, "wiped": False, "wipe_seq": None},
         TIMEOUT_DEFAULT, True, lambda r: r is None,
         id="report_sync_complete",
+    ),
+    pytest.param(
+        lambda c: c.report_sync_complete(
+            SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, wiped=True, wipe_seq=3)
+        ),
+        httpx.Response(204),
+        ("POST", "/api/v1/sync/complete"), {},
+        {"db_version": 0, "applied_level": None, "doc_count": 0, "wiped": True, "wipe_seq": 3},
+        TIMEOUT_DEFAULT, True, lambda r: r is None,
+        id="report_sync_complete_wiped",
     ),
 ]
 

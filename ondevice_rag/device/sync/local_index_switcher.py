@@ -844,7 +844,7 @@ class LocalIndexSwitcher:
             (3) 목록을 다시 읽어 접두어 컬렉션이 남았으면 RuntimeError(조용한 drop 실패나 사이에 생긴 컬렉션. 호출 쪽이
                 이 메서드가 정상 반환한 뒤에만 wiped=true를 보고해야 한다).
             (4) 한 연결·한 트랜잭션에서 delete_all·이력 삭제·설정 키 삭제를 커밋한다(Vector DB 작업 중에는 SQLite를 쥐지 않는다).
-        예외가 나면 행·이력·설정은 그대로라 다시 부르면 이어서 지운다(서버의 wipe_required는 wiped 보고 때까지 유지된다).
+        예외가 나면 행·이력·설정은 그대로라 다시 부르면 이어서 지운다(서버의 wipe_required는 번호(wipe_seq)가 맞는 wiped 보고 때까지 유지된다).
         돌려주는 값은 없고, INFO 로그를 한 줄 남긴다. 끝나면 catalog_damaged는 None(아직 검사 안 함)으로 돌아간다.
 
         잠금·전제: wipe_all이 쓰기 잠금을 직접 잡는다(호출 쪽은 잡지 않는다. 비재진입이라 쥔 채 부르면 아무것도 지우기

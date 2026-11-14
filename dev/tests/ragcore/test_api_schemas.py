@@ -70,7 +70,7 @@ def test_sync_plan_example():
 def test_heartbeat_reply_fields():
     reply = HeartbeatReply.model_validate({
         "device_status": "ACTIVE", "access_level": 2, "server_db_version": 57,
-        "sync_required": True, "wipe_required": False, "stale_warning_days": 7, "results_ready": False,
+        "sync_required": True, "wipe_required": False, "wipe_seq": 0, "stale_warning_days": 7, "results_ready": False,
     })
     assert reply.sync_required is True
 
@@ -117,3 +117,33 @@ def test_from_domain_converts_abstain_evidence_to_sources():
     assert dumped["abstain"]["evidence"] == [
         {"no": 1, "doc_name": "m", "version": "1", "page": 3, "section": "s", "chunk_id": "1-00001"}]
     assert "text" not in dumped["abstain"]["evidence"][0]
+
+
+def test_sync_complete_wipe_seq_rules():
+    from pydantic import ValidationError
+    from ondevice_rag.ragcore.domain.api_schemas import SyncCompleteRequest
+
+    ok = SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, wiped=True, wipe_seq=2)
+    assert ok.wipe_seq == 2
+    assert SyncCompleteRequest(db_version=1, applied_level=1, doc_count=1).wipe_seq is None
+    for bad in (
+        dict(wiped=True),                       # wiped인데 번호 없음
+        dict(wiped=True, wipe_seq=0),           # 번호는 1 이상
+        dict(wiped=False, wipe_seq=1),          # wiped가 아니면 번호를 보내지 않는다
+    ):
+        with pytest.raises(ValidationError):
+            SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, **bad)
+
+
+def test_heartbeat_reply_requires_nonnegative_wipe_seq():
+    from pydantic import ValidationError
+
+    base = {
+        "device_status": "ACTIVE", "access_level": 2, "server_db_version": 1,
+        "sync_required": False, "wipe_required": True, "stale_warning_days": 7, "results_ready": False,
+    }
+    with pytest.raises(ValidationError):
+        HeartbeatReply.model_validate(base)
+    with pytest.raises(ValidationError):
+        HeartbeatReply.model_validate({**base, "wipe_seq": -1})
+    assert HeartbeatReply.model_validate({**base, "wipe_seq": 3}).wipe_seq == 3
