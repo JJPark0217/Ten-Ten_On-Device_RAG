@@ -173,8 +173,9 @@ class QueryResultBody(_Response):
 
 class QueryJobResponse(_Response):
     status: QueryJobStatus
-    # 진행 단계 키. 처리 로그 timing_ms의 키와 같다(server/query/query_job_board.STAGE_KEYS: analyze, embed, risk,
-    # retrieve_1, confidence, decide, expand_retrieve_2, consistency, generate, answer_check). 풀에서 기다리는 동안 None
+    # 진행 단계 키. 처리 로그 timing_ms의 키와 같다(목록은 server/query/query_job_board.STAGE_KEYS가 기준).
+    # 약속일 뿐 스키마가 강제하지 않으며, 단말기는 모르는 키를 '처리 중'으로 보인다(device/query/query_progress).
+    # None인 때: 풀에서 기다리는 동안, 첫 단계 전에 실패했을 때(기다리다 마감된 경우 포함)
     stage: str | None = None
     # DONE·FAILED일 때만. FAILED는 status=FAILED 결과(최종 모드 ERROR)를 담는다(실행 중 예외·작업 마감·권한 등급 하락 포함)
     result: QueryResultBody | None = None
