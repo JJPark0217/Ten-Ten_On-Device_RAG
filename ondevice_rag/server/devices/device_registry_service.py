@@ -1,4 +1,4 @@
-"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v3 5.5절). 지금은 S-21 request_registration, S-23 issue_credential, 토큰 재설정 reset_credential이 있다.
+"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v3 5.5절). 지금은 S-21 request_registration, S-23 issue_credential, 토큰 재설정 reset_credential, S-25 suspend가 있다.
 
 규칙
 - 인스턴스는 요청 하나가 쓰는 연결 하나에 묶인다(요청마다 새로 만든다). 연결은
@@ -46,7 +46,8 @@ class AdminPasswordMismatch(Exception):
 
 
 class DeviceNotActive(Exception):
-    """ACTIVE 단말기만 할 수 있는 작업을 다른 상태(PENDING·SUSPENDED)에 요청했다. 라우트가 422 INVALID_INPUT으로 바꾼다."""
+    """작업이 허용하지 않는 상태의 단말기에 요청했다(reset_credential은 PENDING·SUSPENDED, suspend는 PENDING).
+    라우트가 422 INVALID_INPUT으로 바꾼다."""
 
 
 class DeviceNotRegistered(Exception):
@@ -184,14 +185,7 @@ class DeviceRegistryService:
         순서: 입력 검사 → 관리자 암호 → 존재·상태. 암호가 틀리거나 설정 전이면 AdminPasswordMismatch,
         없는 단말기는 DeviceNotRegistered, ACTIVE가 아니면 DeviceNotActive, 형식 오류는 ValueError.
         """
-        device_id = _check_device_id(device_id)
-        if not isinstance(admin_password, str) or not admin_password:
-            raise ValueError("admin_password는 비어 있지 않은 문자열이어야 합니다.")
-        if self._admin_verifier is None:
-            raise RuntimeError("관리자 암호 확인기가 설정되지 않았습니다.")
-        self._require_clean_connection()
-        if not self._admin_verifier.verify_password(admin_password):
-            raise AdminPasswordMismatch("관리자 암호가 일치하지 않습니다.")
+        device_id = self._check_admin_request(device_id, admin_password)
         try:
             if not self._devices.reset_credential(device_id):
                 record = self._devices.get(device_id)
@@ -203,6 +197,52 @@ class DeviceRegistryService:
             self._connection.rollback()
             raise
         logger.info("토큰 재설정 device_id=%s", device_id)
+
+    def suspend(self, device_id: str, admin_password: str) -> None:
+        """단말기를 사용 중지한다(관리자 암호 확인). 토큰은 무효로 하지 않는다(삭제 지시를 받아야 하므로).
+
+        삭제할 로컬 데이터가 있을 수 있으면 wipe_required=1·wipe_seq+1이 된다(조건은 DeviceRepository.suspend).
+        이미 SUSPENDED이면 아무것도 바꾸지 않고 정상 반환한다(멱등: 더블클릭·동시 요청·낡은 화면에서도 같은 결과).
+        wipe_seq는 ACTIVE에서 처음 중지할 때만 오른다. 동시에 둘이 불러도 UPDATE가 트랜잭션의 첫 문장이라
+        늦은 요청은 쓰기 잠금을 기다린 뒤 최신 상태를 보고 멱등 경로로 간다. 대기가 끝나면 OperationalError가
+        그대로 올라온다.
+        순서: 입력 검사 → 관리자 암호 → 존재·상태. 암호가 틀리거나 설정 전이면 AdminPasswordMismatch(이미 중지된
+        단말기여도 암호가 먼저), 없는 단말기는 DeviceNotRegistered, 승인 대기(PENDING)는 DeviceNotActive,
+        형식 오류는 ValueError. 토큰·해시·암호는 로그에 넣지 않는다.
+        """
+        device_id = self._check_admin_request(device_id, admin_password)
+        try:
+            changed = self._devices.suspend(device_id)
+            if not changed:
+                record = self._devices.get(device_id)
+                if record is None:
+                    raise DeviceNotRegistered(f"device_id {device_id}는 등록되어 있지 않습니다.")
+                status = DeviceStatus(record.status)
+                if status is DeviceStatus.PENDING:
+                    raise DeviceNotActive("승인 대기 단말기는 사용 중지할 수 없습니다.")
+                if status is not DeviceStatus.SUSPENDED:
+                    raise RuntimeError(f"사용 중지가 거부되었으나 단말기 상태가 {status}입니다.")
+                self._connection.rollback()  # 이미 중지됨: 바꾼 것이 없고, 0행 UPDATE가 연 트랜잭션을 닫는다
+                logger.debug("이미 사용 중지된 단말기 device_id=%s", device_id)
+                return
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        logger.info("사용 중지 device_id=%s", device_id)
+
+    def _check_admin_request(self, device_id: str, admin_password: str) -> str:
+        """관리자 암호가 필요한 메서드의 공통 앞부분. 입력 검사 → 확인기 존재 → 열린 트랜잭션 → 암호 확인.
+        암호 확인은 트랜잭션을 열기 전에 한다(느린 PBKDF2 동안 쓰기 잠금을 잡지 않는다)."""
+        device_id = _check_device_id(device_id)
+        if not isinstance(admin_password, str) or not admin_password:
+            raise ValueError("admin_password는 비어 있지 않은 문자열이어야 합니다.")
+        if self._admin_verifier is None:
+            raise RuntimeError("관리자 암호 확인기가 설정되지 않았습니다.")
+        self._require_clean_connection()
+        if not self._admin_verifier.verify_password(admin_password):
+            raise AdminPasswordMismatch("관리자 암호가 일치하지 않습니다.")
+        return device_id
 
     def _require_clean_connection(self) -> None:
         if self._connection.in_transaction:
