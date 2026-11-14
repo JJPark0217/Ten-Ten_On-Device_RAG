@@ -4,9 +4,9 @@
 
 | 항목 | 내용 |
 |---|---|
-| 체크리스트 | R-08 Raspberry Pi 5 구성, R-18 7인치 터치스크린 세로 구성, R-19 키오스크 실행 옵션, E-26 가상 키보드 실물 시험 |
-| 참고 | R-18·R-19·E-26은 체크리스트 추가 항목(11-11)이라 v6 표에는 아직 없습니다 |
-| 함께 맞출 항목 | R-14 키오스크 자동 실행(`deploy/device/kiosk/start-kiosk.sh`, 아직 빈 파일이고 역할분담안에 담당이 없음), R-15 설치 경로 문서(`deploy/README.md`) |
+| 체크리스트 | R-08 Raspberry Pi 5 구성, R-14 키오스크 자동 실행, R-18 7인치 터치스크린 세로 구성, R-19 키오스크 실행 옵션, E-26 가상 키보드 실물 시험 |
+| 참고 | R-18·R-19·E-26은 체크리스트 추가 항목(11-11)이라 v6 표에는 아직 없습니다. R-14는 역할분담안에 담당이 없어 단말기 화면 담당(R-05)이 맡았습니다(11-14) |
+| 함께 맞출 항목 | R-13 단말기 systemd 서비스(`deploy/device/systemd/ondevice-rag-device.service`), R-15 설치 경로 문서(`deploy/README.md`) |
 | 기준 | 상세설계서 1.4절(단말기 환경), 6.7절(단말기 화면) |
 
 ## 0. 기준 환경
@@ -73,28 +73,43 @@
 6. ☐ 거치대가 세로로 세워지는지 확인합니다.
 7. ☐ 확인: 재부팅한 뒤 화면 네 모서리와 가운데를 눌러, 누른 곳에서 반응하는지 봅니다.
 
-## 3. R-19 키오스크 실행 옵션·OS 화면 키보드
+## 3. R-14·R-19 키오스크 실행·OS 화면 키보드
 
-### 3-1. Chromium 옵션
+### 3-1. 키오스크 실행 스크립트 (R-14)
 
-키오스크 실행 스크립트(`deploy/device/kiosk/start-kiosk.sh`, R-14)는 아직 빈 파일이고, 역할분담안에 담당이 정해져 있지 않습니다. 담당을 정해 R-14를 쓸 때 아래 옵션을 넣습니다.
+`deploy/device/kiosk/start-kiosk.sh`가 Chromium을 키오스크(전체 화면, 주소창 없음)로 열어 단말기 화면 `http://127.0.0.1:<device.ui_port>/`를 띄웁니다.
+
+- 화면이 응답할 때까지 최대 300초(실제 시간) 기다린 뒤 엽니다. 그래도 응답이 없으면 경고를 남기고 엽니다.
+- 브라우저가 꺼지면 3초 뒤 다시 엽니다.
+- 전원이 갑자기 꺼진 뒤에도 '페이지 복구' 안내가 뜨지 않게, 열기 전에 프로필의 종료 상태를 정상으로 고칩니다.
+- 포트는 환경 변수 `ONDEVICE_RAG_UI_PORT`가 먼저이고, 없으면 앱과 같은 설정 로더로 `device.ui_port`(`config.local.yaml`)를 읽습니다. 설정을 읽으려면 `ONDEVICE_RAG_PYTHON`에 가상 환경의 python을 지정합니다.
+- 다른 환경 변수(프로필 폴더, 기다릴 시간, 브라우저 이름 등)는 스크립트 머리 주석에 있습니다.
+
+등록:
+
+- ☐ 단말기 App(웹 서버)이 systemd 서비스(R-13)로 먼저 떠 있게 합니다.
+- ☐ labwc 자동 실행 파일 `~/.config/labwc/autostart`에 한 줄을 넣습니다(경로는 R-15 설치 위치에 맞춥니다).
+  ```sh
+  ONDEVICE_RAG_PYTHON=/opt/ondevice-rag/.venv/bin/python /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >/tmp/start-kiosk.log 2>&1 &
+  ```
+- ☐ 확인: 재부팅하면 로그인 없이 대화 화면이 전체 화면으로 뜹니다. 스크립트 로그는 위 줄대로 `/tmp/start-kiosk.log`에 남습니다.
+- ☐ 확인: 사용자 autostart 파일을 만든 뒤에도 시스템 autostart(`/etc/xdg/labwc/autostart`)가 함께 도는지 봅니다. 재부팅 뒤 `pgrep kanshi`가 나오지 않으면 2절의 화면 회전이 풀린 것이므로, 시스템 파일의 줄을 사용자 파일에 옮깁니다.
+- 같은 프로필로 스크립트가 두 번 돌지 않게 잠금(`flock`)을 겁니다. 이미 돌고 있으면 두 번째는 바로 끝납니다.
+
+스크립트가 넣는 Chromium 옵션:
 
 | 옵션 | 이유 | 넣는 때 |
 |---|---|---|
-| `--overscroll-history-navigation=0` | 화면을 옆으로 쓸면 뒤로 가기가 되는 것을 끕니다. 키보드 위를 쓸 때 화면이 넘어가지 않게 합니다(I-45) | 꼭 |
-| `--enable-wayland-ime --wayland-text-input-version=3` | Pi OS 입력기(fcitx5-hangul)로 한글을 넣을 때만 필요합니다 | E-26에서 OS 입력기를 쓰기로 정했을 때만 |
+| `--kiosk`, `--noerrdialogs`, `--disable-infobars`, `--no-first-run` | 전체 화면, 오류·안내 창 없이 | 늘 |
+| `--disable-features=Translate,OverscrollHistoryNavigation` | 번역 안내 막대를 띄우지 않고, 화면을 옆으로 쓸면 뒤로 가기가 되는 것을 끕니다. 키보드 위를 쓸 때 화면이 넘어가지 않게 합니다(R-19, I-45). `--disable-features`는 여러 번 주면 마지막 것만 먹으므로 한 번에 넣습니다. 예전 스위치 `--overscroll-history-navigation=0`은 지금 Chromium에 없어 쓰지 않습니다 | 늘 |
+| `--disable-pinch` | 두 손가락 확대를 끕니다(가상 키보드의 두 손가락 입력과 겹치지 않게) | 늘 |
+| `--password-store=basic` | 자동 로그인 뒤 키링 잠금 해제 창을 띄우지 않습니다 | 늘 |
+| `--user-data-dir=…` | 키오스크 전용 프로필(기본 `~/.local/state/ondevice-rag/kiosk-profile`) | 늘 |
+| `--ozone-platform=wayland` | Wayland 화면에서 직접 그립니다 | `WAYLAND_DISPLAY`가 있을 때 |
+| `--enable-wayland-ime --wayland-text-input-version=3` | Pi OS 입력기(fcitx5-hangul)로 한글을 넣을 때만 필요합니다 | `ONDEVICE_RAG_KIOSK_IME=1`일 때(E-26에서 OS 입력기를 쓰기로 정했을 때) |
 
-- 키오스크 기본 옵션(`--kiosk`, `--noerrdialogs`, `--disable-infobars`, `--ozone-platform=wayland` 등)과 주소(`http://127.0.0.1:<device.ui_port>`)는 R-14에서 정합니다.
-- Chromium 실행 파일 이름은 판에 따라 `chromium-browser` 또는 `chromium`입니다. `command -v chromium-browser chromium`으로 확인합니다.
-
-참고 예시 (스크립트 자체는 R-14에서 씁니다):
-
-```sh
-chromium-browser --kiosk --noerrdialogs --disable-infobars \
-  --ozone-platform=wayland \
-  --overscroll-history-navigation=0 \
-  "http://127.0.0.1:${UI_PORT}"
-```
+- ☐ 실물에서 확인할 것: Chromium 실행 파일 이름(`chromium-browser` 또는 `chromium`, 스크립트가 차례로 찾음), `--disable-pinch`로 확대가 막히는지, 키링 창이 뜨지 않는지.
+- 개발 PC 시험: `dev/tests/device/test_start_kiosk_script.py`가 브라우저 없이 만들어질 명령(`ONDEVICE_RAG_KIOSK_DRY_RUN=1`)과, 가짜 브라우저로 기다리기, 브라우저가 오류로 끝난 뒤 다시 열기, 종료 상태 고치기, 포트 검사를 확인합니다. 중복 실행 잠금 시험은 Linux에서만 돕니다.
 
 ### 3-2. OS 화면 키보드(squeekboard) 끄기
 
@@ -123,7 +138,7 @@ R-18·R-19를 마친 Pi에서 합니다. 개발 시험은 헤드리스 브라우
 | 한글 조합 | 받침 옮기기(닭 + ㅏ → 달가), 겹받침, 지우기가 맞게 됩니다(I-46) | |
 | OS 키보드 | squeekboard가 함께 뜨지 않습니다(R-19) | |
 
-- 같은 자리에서 OS 입력기(wvkbd + fcitx5-hangul)도 시험해 비교합니다(ISS-106). 쓰기로 하면 3-1의 입력기 옵션을 넣습니다.
+- 같은 자리에서 OS 입력기(wvkbd + fcitx5-hangul)도 시험해 비교합니다(ISS-106). 쓰기로 하면 키오스크를 `ONDEVICE_RAG_KIOSK_IME=1`로 실행합니다(3-1).
 - 가상 키보드 PR(#15)은 이 시험 결과를 보고 머지 여부를 정합니다.
 
 ## 5. 관련 이슈
@@ -132,6 +147,6 @@ R-18·R-19를 마친 Pi에서 합니다. 개발 시험은 헤드리스 브라우
 |---|---|
 | ISS-100 | 폐쇄망 설치용 llama-cpp-python aarch64 wheel |
 | ISS-102 | 세로 화면의 화면·터치 회전 |
-| ISS-105 | 가상 키보드의 남은 제한, 쓸어서 뒤로 가기 끄기 |
+| ISS-105 | 가상 키보드의 남은 제한, 쓸어서 뒤로 가기 끄기(Chromium 기능 OverscrollHistoryNavigation) |
 | ISS-106 | OS 입력기(fcitx5-hangul)와 가상 키보드 비교 |
 | ISS-131 | Pi 5 시계(RTC·NTP)와 오래된 DB 경고 |
