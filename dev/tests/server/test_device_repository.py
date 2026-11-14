@@ -204,6 +204,22 @@ def test_set_access_level_fixes_active_row_with_null_level(repo, conn):
     assert repo.get("d1").access_level == 1
 
 
+def test_set_access_level_changes_only_the_given_device(repo):
+    _active(repo, "d1", level=1)
+    _active(repo, "d2", level=1)
+    other = repo.get("d2")
+    assert repo.set_access_level("d1", 3) is True             # 같은 상태의 다른 ACTIVE 단말기가 있어도 한 행만
+    assert repo.get("d1").access_level == 3
+    assert repo.get("d2") == other
+
+
+def test_set_access_level_rejects_none(repo):
+    _active(repo, level=2)
+    with pytest.raises(ValueError):
+        repo.set_access_level("d1", None)                     # ACTIVE 단말기의 등급을 NULL로 비울 수 없다
+    assert repo.get("d1").access_level == 2
+
+
 def test_suspend_with_token_requires_wipe_and_keeps_token(repo):
     _active(repo)
     repo.claim_credential("d1", "tok")

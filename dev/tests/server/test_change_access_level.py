@@ -140,10 +140,25 @@ def test_suspended_is_rejected_and_nothing_changes(service, conn, repo):
     assert repo.get(DID) == before and not conn.in_transaction
 
 
+def test_suspended_with_same_level_is_rejected_not_idempotent(service, conn, repo):
+    _active(service, 2)
+    service.suspend(DID, ADMIN_PW)
+    before = repo.get(DID)
+    with pytest.raises(DeviceNotActive):                     # 등급이 같아도 상태 검사가 먼저(멱등 성공으로 숨기지 않는다)
+        service.change_access_level(DID, 2, ADMIN_PW)
+    assert repo.get(DID) == before and not conn.in_transaction
+
+
 def test_unregistered_raises_not_registered(service, conn):
     with pytest.raises(DeviceNotRegistered):
         service.change_access_level(DID, 2, ADMIN_PW)
     assert not conn.in_transaction
+
+
+def test_unregistered_message_has_no_internal_method_name(service):
+    with pytest.raises(DeviceNotRegistered) as exc:
+        service.change_access_level(DID, 2, ADMIN_PW)
+    assert "등록되어 있지 않습니다" in str(exc.value) and "change_access_level" not in str(exc.value)   # 화면에 나갈 수 있다
 
 
 def test_contradictory_state_after_refusal_is_runtime_error(conn, repo):
@@ -365,6 +380,15 @@ def test_log_levels_info_on_success_with_applied_level_debug_on_idempotent(servi
     assert len(first) == 1 and first[0][0] == logging.INFO
     assert DID in first[0][1] and "access_level=1" in first[0][1] and "applied_level=3" in first[0][1]
     assert len(second) == 1 and second[0][0] == logging.DEBUG and DID in second[0][1]
+
+
+def test_idempotent_debug_log_has_device_id_and_level(service, caplog):
+    _active(service, 3)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        caplog.clear()
+        service.change_access_level(DID, 3, ADMIN_PW)           # 처음부터 같은 등급: 멱등 경로만 탄다
+    messages = [r.getMessage() for r in caplog.records if r.name == LOGGER and r.levelno == logging.DEBUG]
+    assert len(messages) == 1 and DID in messages[0] and "access_level=3" in messages[0]
 
 
 # ---- 실제 AdminAuthService 통합 ----
