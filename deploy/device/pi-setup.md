@@ -90,10 +90,10 @@
 - ☐ 단말기 App(웹 서버)이 systemd 서비스(R-13)로 먼저 떠 있게 합니다.
 - ☐ labwc 자동 실행 파일 `~/.config/labwc/autostart`에 한 줄을 넣습니다(경로는 R-15 설치 위치에 맞춥니다).
   ```sh
-  ONDEVICE_RAG_PYTHON=/opt/ondevice-rag/.venv/bin/python /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >/tmp/start-kiosk.log 2>&1 &
+  ONDEVICE_RAG_PYTHON=/opt/ondevice-rag/.venv/bin/python /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >>/tmp/start-kiosk.log 2>&1 &
   ```
-- ☐ 확인: 재부팅하면 로그인 없이 대화 화면이 전체 화면으로 뜹니다. 스크립트 로그는 위 줄대로 `/tmp/start-kiosk.log`에 남습니다.
-- ☐ 확인: 사용자 autostart 파일을 만든 뒤에도 시스템 autostart(`/etc/xdg/labwc/autostart`)가 함께 도는지 봅니다. 재부팅 뒤 `pgrep kanshi`가 나오지 않으면 2절의 화면 회전이 풀린 것이므로, 시스템 파일의 줄을 사용자 파일에 옮깁니다.
+- ☐ 확인: 재부팅하면 로그인 없이 대화 화면이 전체 화면으로 뜹니다. 스크립트 로그는 위 줄대로 `/tmp/start-kiosk.log`에 덧붙습니다(브라우저 자체 출력은 남기지 않습니다).
+- ☐ 확인: 사용자 autostart 파일을 만든 뒤에도 시스템 autostart(`/etc/xdg/labwc/autostart`)가 함께 도는지 봅니다. 재부팅 뒤 `pgrep kanshi`가 나오지 않으면 2절의 화면 회전이 풀린 것이므로, 시스템 파일의 줄을 사용자 파일에 복사합니다(시스템 파일은 고치지 않습니다).
 - 같은 프로필로 스크립트가 두 번 돌지 않게 잠금(`flock`)을 겁니다. 이미 돌고 있으면 두 번째는 바로 끝납니다.
 
 스크립트가 넣는 Chromium 옵션:

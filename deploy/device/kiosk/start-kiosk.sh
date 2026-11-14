@@ -7,7 +7,7 @@
 # 꺼지면 다시 연다.
 #
 # 등록 예(labwc): ~/.config/labwc/autostart 에 한 줄
-#     /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >/tmp/start-kiosk.log 2>&1 &
+#     /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >>/tmp/start-kiosk.log 2>&1 &
 # 자세한 절차는 deploy/device/pi-setup.md 3절.
 #
 # 환경 변수(모두 생략 가능):
@@ -144,7 +144,8 @@ wait_for_server "$URL"
 while :; do
   mark_clean_exit
   log "$browser 를 키오스크로 엽니다: $URL"
-  "$browser" "${flags[@]}" "$URL" || log "브라우저가 오류로 끝났습니다(종료 코드 $?)"
+  # 브라우저 자체 출력은 버린다(켜져 있는 동안 로그가 끝없이 커지지 않게). 이 스크립트의 줄만 로그에 남는다
+  "$browser" "${flags[@]}" "$URL" >/dev/null 2>&1 || log "브라우저가 오류로 끝났습니다(종료 코드 $?)"
   log "3초 뒤 브라우저를 다시 엽니다"
   sleep 3
 done

@@ -31,13 +31,31 @@ BASH = _find_bash()
 pytestmark = pytest.mark.skipif(BASH is None, reason="bash가 없어 셸 스크립트 시험을 건너뜁니다")
 
 
+def _run_script(env: dict[str, str], timeout: float = 60) -> subprocess.CompletedProcess:
+    """스크립트를 돌린다. 시간이 넘으면 프로세스 트리째 끝낸다(Windows의 Git Bash 실행기는 진짜 bash를 자식으로
+    띄우므로 실행기만 죽이면 반복 루프가 남아 출력 파이프를 붙잡고 시험이 멈춘다)."""
+    kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen([BASH, str(SCRIPT)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace", **kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        pytest.fail(f"start-kiosk.sh가 {timeout}초 안에 끝나지 않았습니다")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
 def run(env_extra: dict[str, str] | None = None, drop: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith("ONDEVICE_RAG_") and k not in drop}
     env.update({"ONDEVICE_RAG_KIOSK_DRY_RUN": "1", "ONDEVICE_RAG_KIOSK_BROWSER": "chromium-browser",
                 "ONDEVICE_RAG_PYTHON": sys.executable, "PYTHONIOENCODING": "utf-8"})
     env.update(env_extra or {})
-    return subprocess.run([BASH, str(SCRIPT)], env=env, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=60)
+    return _run_script(env)
 
 
 def lines(result: subprocess.CompletedProcess) -> list[str]:
@@ -149,8 +167,7 @@ def test_missing_browser_fails():
         pytest.skip("기본 명령 폴더에 Chromium이 있습니다")
     env = {k: v for k, v in os.environ.items() if not k.startswith("ONDEVICE_RAG_")}
     env.update({"ONDEVICE_RAG_KIOSK_DRY_RUN": "1", "ONDEVICE_RAG_UI_PORT": "8765", "PATH": bin_dir})
-    result = subprocess.run([BASH, str(SCRIPT)], env=env, capture_output=True, text=True, encoding="utf-8",
-                            timeout=60)
+    result = _run_script(env)
     assert result.returncode != 0
     assert "Chromium" in result.stderr
 
@@ -181,8 +198,7 @@ def _real_run(tmp_path: Path, port: int, wait_s: str, fail_first: bool = False) 
     env.update({"ONDEVICE_RAG_UI_PORT": str(port), "ONDEVICE_RAG_KIOSK_WAIT_S": wait_s,
                 "ONDEVICE_RAG_KIOSK_BROWSER": str(_fake_browser(tmp_path, fail_first)),
                 "ONDEVICE_RAG_KIOSK_PROFILE": str(tmp_path / "profile"), "ONDEVICE_RAG_PYTHON": sys.executable})
-    return subprocess.run([BASH, str(SCRIPT)], env=env, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=60)
+    return _run_script(env)
 
 
 def test_real_run_waits_then_opens_and_clears_crash_notice(tmp_path):
