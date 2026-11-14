@@ -1,0 +1,13 @@
+{#
+  보류 안내 말풍선 SCR-D04(I-39). main.html의 <template id="tpl-abstain">으로 들어가고 chat.js가 복사해 채운다.
+  사유별 메시지(4.8절, 첫 문장과 나머지)와 다음 행동: 장비 후보 버튼(누르면 장비명을 붙여 다시 처리), 문서별 값,
+  근거 원문(출처 버튼). 숨겼다 보였다 하는 칸은 HTML 요소다(SVG 요소에는 hidden 속성 IDL이 없다).
+#}
+<div class="a abstain" data-role="abstain">
+  <div class="abstain-title"><span class="warn-icon" data-slot="warn-icon" hidden><svg class="i s"><use href="#ic-alert"/></svg></span><span data-slot="message"></span></div>
+  <div class="abstain-detail" data-slot="detail" hidden></div>
+  <div class="small next-action" data-slot="next" hidden></div>
+  <div class="cands" data-slot="candidates" hidden></div>
+  <div class="vals" data-slot="values" hidden></div>
+  <div class="srcs" data-slot="sources" hidden></div>
+</div>
