@@ -70,6 +70,7 @@ import yaml
 
 from ondevice_rag.device.query.device_query_coordinator import SERVER_TIMEOUT_S, DeviceQueryCoordinator
 from ondevice_rag.device.query.query_progress import QueryProgress
+from ondevice_rag.device.query.query_summary_log import QuerySummaryLog
 from ondevice_rag.device.remote.device_identity_store import DeviceIdentityStore
 from ondevice_rag.device.remote.server_api_client import TIMEOUT_HEARTBEAT, ServerApiClient
 from ondevice_rag.device.runtime.adaptive_runtime_controller import AdaptiveRuntimeController
@@ -631,7 +632,8 @@ class DeviceApp:
         self.coordinator = DeviceQueryCoordinator(
             settings=self.settings, runtime=self.runtime, server=self.api, index=self.switcher,
             pipeline=self.pipeline, history=self.history, connect=self.connect, progress=self.progress,
-            server_timeout_s=config.server_timeout_s)
+            server_timeout_s=config.server_timeout_s,
+            summary_log=QuerySummaryLog(config.paths.logs))  # 내부망 질의 요약 줄(D-39): logs/query-YYYYMMDD.jsonl
         self.cancel_link.target = self.coordinator           # LlamaCppEngine(cancel_requested=coordinator.cancel_requested)
 
     def _part(self, label: str, make: Callable[[], Any]) -> Any:

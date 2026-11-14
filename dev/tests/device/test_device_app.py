@@ -280,6 +280,7 @@ def test_start_wires_components_as_promised(app_factory):
     assert core.checker_engine is engine
     assert app.coordinator.pipeline is core.pipeline_obj
     assert app.coordinator.server_timeout_s == 25.0
+    assert app.coordinator.summary_log.log_dir == app.config.paths.logs   # D-39 요약 줄은 logs/query-YYYYMMDD.jsonl
 
     # 화면 API(ISS-139)
     assert app.worker._coordinator is app.coordinator and app.endpoints._sync is app.sync_agent
