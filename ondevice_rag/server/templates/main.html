@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="page-heading"><div><p class="eyebrow">OVERVIEW</p><h1>관리 메인</h1><p class="muted">문서 데이터베이스와 서버 연결 상태를 확인합니다.</p></div></section>
+<section class="stats"><article class="stat"><span>현재 DB 버전</span><strong id="db-version">-</strong></article><article class="stat"><span>등록 문서</span><strong id="doc-count">-</strong></article><article class="stat"><span>연결 중 단말기</span><strong id="device-count">-</strong></article></section>
+<section class="panel"><h2>빠른 작업</h2><div class="actions"><a class="button primary" href="/admin/upload">PDF 문서 등록</a><a class="button" href="/admin/documents">문서 목록 관리</a></div></section><p id="notice" class="message"></p>
+{% endblock %}
+{% block scripts %}<script>
+async function refreshDashboard(){const r=await fetch("/admin/api/dashboard");if(!r.ok){document.getElementById("notice").textContent="세션이 만료되었습니다. 다시 로그인해 주세요.";return;}
+const d=await r.json();document.getElementById("db-version").textContent=d.db_version;document.getElementById("doc-count").textContent=d.doc_count;document.getElementById("device-count").textContent=d.connected_devices;}
+refreshDashboard();
+</script>{% endblock %}

@@ -445,8 +445,8 @@ class DeviceSyncAgent:
             self.request(SyncTrigger.RECONNECTED)
         if not old.sync_required and new.sync_required:
             self.request(SyncTrigger.SYNC_REQUIRED)
-        if not old.wipe_required and new.wipe_required:
-            self.request(SyncTrigger.WIPE_REQUIRED)
+        if new.wipe_required and (not old.wipe_required or old.wipe_seq != new.wipe_seq):
+            self.request(SyncTrigger.WIPE_REQUIRED)   # 지시 번호만 바뀐 재중지도 바로 반응한다
         if not old.results_ready and new.results_ready:
             self.request(SyncTrigger.RESULTS_READY)
         if old.device_status == DeviceStatus.SUSPENDED and new.device_status == DeviceStatus.ACTIVE:
@@ -508,7 +508,7 @@ class DeviceSyncAgent:
             return self._skip("unreachable")
         # --- 2 전체 삭제. 하면 주기 끝
         if link.wipe_required:
-            return self._wipe()
+            return self._wipe(link.wipe_seq)
         if status == DeviceStatus.SUSPENDED:
             return self._skip("suspended")
 
@@ -600,8 +600,9 @@ class DeviceSyncAgent:
             return "unreachable", link
         return None, link
 
-    def _wipe(self) -> CycleResult:
-        """2단계 전체 삭제. wipe_all이 정상 반환한 뒤에만 wiped=true를 보고한다. 보고 실패는 WARNING만(서버가
+    def _wipe(self, wipe_seq: int) -> CycleResult:
+        """2단계 전체 삭제. wipe_all이 정상 반환한 뒤에만 wiped=true를 보고하며, 주기를 시작할 때 본 지시 번호
+        wipe_seq를 함께 보낸다(서버는 현재 번호와 다르거나 이미 완료된 낡은·중복 보고를 무시한다). 보고 실패는 WARNING만(서버가
         wipe_required를 유지하므로 다음 주기에 wipe_all이 다시 돌고, 지울 것이 없어 바로 끝난 뒤 다시 보고한다)."""
         if not self._busy.acquire(blocking=False):
             raise RuntimeError("동기화가 이미 진행 중입니다(DeviceSyncAgent는 워커 스레드 하나에서만 부릅니다)")
@@ -616,9 +617,14 @@ class DeviceSyncAgent:
             self._pending_report = None
             self._consecutive_failures = 0
             self._next_auto_at = None
+            if wipe_seq < 1:   # 서버가 번호 없는 삭제 지시를 보냈다. 보고해도 거절되므로 보내지 않는다
+                logger.warning("전체 삭제 지시 번호(%s)가 올바르지 않아 완료를 보고하지 않습니다", wipe_seq)
+                return CycleResult(("wipe",))
             try:
                 self._api.report_sync_complete(
-                    SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, wiped=True)
+                    SyncCompleteRequest(
+                        db_version=0, applied_level=None, doc_count=0, wiped=True, wipe_seq=wipe_seq
+                    )
                 )
             except Exception as e:   # noqa: BLE001
                 logger.warning("전체 삭제 완료를 보고하지 못했습니다. 다음 주기에 다시 보고합니다: %s", e)

@@ -56,10 +56,12 @@ CREATE TABLE IF NOT EXISTS devices (
     device_token_hash TEXT,
     credential_pickup_pending INTEGER NOT NULL DEFAULT 0 CHECK (credential_pickup_pending IN (0, 1)),
     wipe_required INTEGER NOT NULL DEFAULT 0 CHECK (wipe_required IN (0, 1)),
+    wipe_seq INTEGER NOT NULL DEFAULT 0 CHECK (wipe_seq >= 0), -- 전체 삭제 지시 번호. 사용 중지로 지시를 올릴 때마다 1 증가, 삭제 완료 보고가 이 번호를 되돌려 보내 낡은 보고를 구분
     synced_db_version INTEGER,
     synced_at TEXT,
     last_seen_at TEXT,
-    registered_at TEXT NOT NULL
+    registered_at TEXT NOT NULL,
+    CHECK (wipe_required = 0 OR wipe_seq >= 1) -- 삭제 지시 중이면 번호는 1 이상
 );
 CREATE INDEX IF NOT EXISTS idx_devices_status ON devices(status);
 CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices(last_seen_at);

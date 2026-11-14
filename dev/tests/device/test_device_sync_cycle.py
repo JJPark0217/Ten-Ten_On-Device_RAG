@@ -43,7 +43,7 @@ from .test_device_sync_agent import (
 
 T = SyncTrigger
 ACTIVE, SUSPENDED, PENDING = DeviceStatus.ACTIVE, DeviceStatus.SUSPENDED, DeviceStatus.PENDING
-WIPED = SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, wiped=True)
+WIPED = SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, wiped=True, wipe_seq=1)
 WAIT_S = 5.0   # 워커 테스트에서 기다리는 상한(보통은 곧바로 끝난다)
 
 
@@ -330,7 +330,7 @@ def test_트리거는_하나도_문자열도_집합도_받는다(agent, api):
 
 
 def test_sync_database와_겹치면_RuntimeError(agent, monitor):
-    monitor.put(wipe_required=True)
+    monitor.put(wipe_required=True, wipe_seq=1)
     agent._busy.acquire()
     try:
         with pytest.raises(RuntimeError):
@@ -373,7 +373,7 @@ def test_가드_경우의_수(agent, api, monitor, view, uploader, inbox, switch
 
 
 def test_고정이면_wipe_required여도_아무것도_부르지_않는다(agent, api, monitor, view, uploader, inbox, events):
-    monitor.put(device_status=SUSPENDED, wipe_required=True)
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
     view.locked = True
     result = agent.run_connected_cycle({T.WIPE_REQUIRED, T.MANUAL, T.RECONNECTED})
     assert result == CycleResult(skipped_reason="offline_locked")
@@ -384,7 +384,7 @@ def test_고정이면_wipe_required여도_아무것도_부르지_않는다(agent
 def test_고정_해제_뒤_첫_연결은_wipe만_하고_업로드_동기화_수신은_안_한다(agent, api, monitor, uploader, inbox, events, connect):
     monitor.put(reachable=False)
     agent.run_connected_cycle(())   # 고정 중·끊김: 아무것도 안 함
-    monitor.put(reachable=True, device_status=SUSPENDED, wipe_required=True, results_ready=True)
+    monitor.put(reachable=True, device_status=SUSPENDED, wipe_required=True, wipe_seq=1, results_ready=True)
     result = agent.run_connected_cycle({T.RECONNECTED, T.WIPE_REQUIRED, T.RESULTS_READY})
     assert result == CycleResult(ran=("wipe",))
     assert events == ["wipe", "report"] and uploader.calls == 0 and inbox.calls == 0
@@ -402,7 +402,7 @@ def test_첫_확인이_끊김이면_조용히_끝나고_첫_연결_플래그를_
 # ------------------------------------------------------------ 2단계 전체 삭제
 
 def test_wipe_성공이면_wiped_보고_한_번_뒤_주기_끝(agent, api, monitor, uploader, inbox, connect, switcher):
-    monitor.put(device_status=SUSPENDED, wipe_required=True, results_ready=True, sync_required=True)
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1, results_ready=True, sync_required=True)
     result = agent.run_connected_cycle({T.MANUAL, T.RESULTS_READY})
     assert result == CycleResult(ran=("wipe",))
     assert api.reports == [WIPED] and api.requests == []
@@ -411,14 +411,28 @@ def test_wipe_성공이면_wiped_보고_한_번_뒤_주기_끝(agent, api, monit
     assert switcher.busy_at_wipe == [True] and not agent._busy.locked()
 
 
+def test_wiped_보고는_주기_시작_때_본_wipe_seq를_싣는다(agent, api, monitor):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=5)
+    agent.run_connected_cycle(T.MANUAL)
+    assert api.reports == [SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, wiped=True, wipe_seq=5)]
+
+
+def test_wipe_seq가_0이면_지우되_보고하지_않는다(agent, api, monitor, switcher, connect, caplog):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=0)
+    result = agent.run_connected_cycle(T.MANUAL)
+    assert result == CycleResult(ran=("wipe",))
+    assert api.reports == [] and rows(connect) == []
+    assert "지시 번호" in caplog.text and not agent._busy.locked()
+
+
 def test_ACTIVE여도_wipe_required면_wipe만(agent, api, monitor, uploader):
-    monitor.put(wipe_required=True)
+    monitor.put(wipe_required=True, wipe_seq=1)
     assert agent.run_connected_cycle(T.MANUAL).ran == ("wipe",)
     assert api.reports == [WIPED] and uploader.calls == 0
 
 
 def test_wipe_all이_실패하면_보고하지_않는다(agent, api, monitor, switcher, connect):
-    monitor.put(device_status=SUSPENDED, wipe_required=True)
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
     switcher.fail["wipe"] = RuntimeError("drop 실패")
     result = agent.run_connected_cycle(())
     assert result == CycleResult(ran=("wipe",), skipped_reason="wipe_failed")
@@ -426,7 +440,7 @@ def test_wipe_all이_실패하면_보고하지_않는다(agent, api, monitor, sw
 
 
 def test_wipe_보고가_실패해도_예외_없이_끝난다(agent, api, monitor, connect):
-    monitor.put(device_status=SUSPENDED, wipe_required=True)
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
     api.report_error = ServerUnreachable("끊김")
     assert agent.run_connected_cycle(()) == CycleResult(ran=("wipe",))
     assert rows(connect) == [] and api.reports == []
@@ -436,7 +450,7 @@ def test_wipe_뒤에는_보내지_못한_완료_보고와_백오프가_없다(ag
     make_pending_report(agent, api, events)
     agent._consecutive_failures = 5
     agent._next_auto_at = 10 ** 9
-    monitor.put(device_status=SUSPENDED, wipe_required=True)
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
     agent.run_connected_cycle(())
     assert not agent.has_pending_report and api.reports == [WIPED]
     assert agent._consecutive_failures == 0 and agent._next_auto_at is None
@@ -444,7 +458,7 @@ def test_wipe_뒤에는_보내지_못한_완료_보고와_백오프가_없다(ag
 
 def test_wipe_보고_직후_한_번_더_돌아도_안전하다(agent, api, monitor, connect, switcher):
     """보정 4: 보고 뒤 다음 heartbeat까지 wipe_required가 참으로 남아 같은 삭제가 다시 돈다."""
-    monitor.put(device_status=SUSPENDED, wipe_required=True)
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
     first = agent.run_connected_cycle(T.WIPE_REQUIRED)
     second = agent.run_connected_cycle(())
     assert first == second == CycleResult(ran=("wipe",))
@@ -841,12 +855,27 @@ def test_리스너는_거짓에서_참_전이만_request한다(worker, monitor, 
     monitor.set(reachable=True)
     monitor.set(sync_required=True)
     monitor.set(server_db_version=9)               # 전이가 아님
-    monitor.set(wipe_required=True, results_ready=True)
+    monitor.set(wipe_required=True, wipe_seq=1, results_ready=True)
     monitor.set(sync_required=False, wipe_required=False, results_ready=False)   # 참 → 거짓
     monitor.set(device_status=SUSPENDED)
     monitor.set(device_status=ACTIVE)              # 재승인
     monitor.set(reachable=False)
     assert asked == [T.RECONNECTED, T.SYNC_REQUIRED, T.WIPE_REQUIRED, T.RESULTS_READY, T.SYNC_REQUIRED]
+
+
+def test_wipe_seq만_바뀌어도_삭제를_요청한다(worker, monitor, monkeypatch):
+    monitor.put(reachable=False)
+    worker.start()
+    worker.wait_until(lambda: worker.cycles)
+    asked: list = []
+    monkeypatch.setattr(worker, "request", asked.append)
+    monitor.set(reachable=True, wipe_required=True, wipe_seq=1)
+    monitor.set(wipe_seq=1, results_ready=False)       # 번호가 그대로면 다시 요청하지 않는다
+    monitor.set(wipe_seq=2)                            # 삭제 도중 재사용 중지
+    monitor.set(wipe_required=False, wipe_seq=2)       # 참 → 거짓은 요청하지 않는다
+    monitor.set(wipe_required=True)                    # 번호가 그대로여도 거짓 → 참 전이는 요청한다
+    monitor.set(wipe_seq=1)                            # 번호가 줄어도(서버 DB 재생성 등) 다른 지시로 본다
+    assert asked == [T.RECONNECTED, T.WIPE_REQUIRED, T.WIPE_REQUIRED, T.WIPE_REQUIRED, T.WIPE_REQUIRED]
 
 
 def test_멈춘_동안_리스너는_아무것도_안_한다(worker, monitor):
@@ -933,7 +962,7 @@ def test_stop_전에_쌓인_요청은_다음_start가_가져간다(worker):
 def test_wipe_보고가_실패해도_보내지_못한_완료_보고는_버린다(agent, api, monitor, events):
     """지운 단말기의 옛 완료 보고(옛 db_version)가 남았다가 나중에 다시 가면 안 된다."""
     make_pending_report(agent, api, events)
-    monitor.put(device_status=SUSPENDED, wipe_required=True)
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
     api.report_error = ServerUnreachable("끊김")
     assert agent.run_connected_cycle(()) == CycleResult(ran=("wipe",))
     assert not agent.has_pending_report

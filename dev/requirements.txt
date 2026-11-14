@@ -5,4 +5,6 @@ httpx
 fastapi
 psutil
 numpy
+fastapi
 jinja2
+python-multipart

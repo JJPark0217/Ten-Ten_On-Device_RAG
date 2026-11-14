@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .enums import (
     AbstainReason,
@@ -97,6 +97,7 @@ class HeartbeatReply(_Response):
     server_db_version: int
     sync_required: bool
     wipe_required: bool
+    wipe_seq: int = Field(ge=0)   # 전체 삭제 지시 번호. 삭제 완료 보고(SyncCompleteRequest.wipe_seq)에 그대로 돌려보낸다
     stale_warning_days: int
     results_ready: bool
 
@@ -278,6 +279,15 @@ class SyncCompleteRequest(_Request):
     applied_level: int | None
     doc_count: int
     wiped: bool = False     # 사용 중지 단말기의 전체 삭제 완료 보고
+    wipe_seq: int | None = Field(default=None, ge=1)   # wiped=true일 때만, 따르는 삭제 지시의 번호(heartbeat의 wipe_seq)
+
+    @model_validator(mode="after")
+    def _wipe_seq_only_with_wiped(self) -> "SyncCompleteRequest":
+        if self.wiped and self.wipe_seq is None:
+            raise ValueError("wiped=true 보고에는 wipe_seq가 필요합니다.")
+        if not self.wiped and self.wipe_seq is not None:
+            raise ValueError("wipe_seq는 wiped=true 보고에만 보냅니다.")
+        return self
 
 
 # ---------------------------------------------------------------- 오프라인 이력·사후 검증 (FR-25, FR-26)
