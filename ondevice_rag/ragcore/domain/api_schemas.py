@@ -217,6 +217,17 @@ class RuleRef(_Response):
 
 
 class SyncPlan(_Response):
+    """동기화 계획 (5.7절, 서버 SyncPlanner.plan_for가 만든다).
+
+    서버가 지킬 계약(단말기 commit_switch가 믿고, 어기면 그 동기화를 실패시킨다):
+        - full_resync면 remove는 비어 있다(단말기가 이전 컬렉션 전체를 내린다).
+        - 모든 add 문서의 access_level은 applied_level 이하다.
+        - add와 remove는 겹치지 않고, 각각 doc_id 중복이 없다.
+        - target_db_version은 서버의 현재 DB 버전, applied_level은 단말기의 현재 access_level이다
+          (어긋나면 heartbeat의 sync_required가 꺼지지 않아 동기화가 반복된다).
+    계획에 embedding_model_id는 싣지 않는다(모델 불일치는 서버가 full_resync로 처리한다).
+    """
+
     target_db_version: int
     full_resync: bool
     applied_level: int
