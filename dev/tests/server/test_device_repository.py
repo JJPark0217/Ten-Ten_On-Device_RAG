@@ -128,6 +128,20 @@ def test_claim_credential_blocked_when_suspended_before_pickup(repo):
     assert repo.get("d1").device_token_hash is None
 
 
+def test_claim_credential_allowed_when_suspended_with_wipe_pending(repo):
+    _active(repo)
+    repo.claim_credential("d1", "tok")
+    repo.record_sync_complete("d1", 2, 5, False)
+    repo.reset_credential("d1")
+    repo.suspend("d1")
+    rec = repo.get("d1")
+    assert rec.status == "SUSPENDED" and rec.wipe_required and rec.credential_pickup_pending
+    assert repo.claim_credential("d1", "tok2") is True
+    assert repo.claim_credential("d1", "tok3") is False
+    rec = repo.get("d1")
+    assert rec.device_token_hash == "tok2" and rec.credential_pickup_pending is False and rec.status == "SUSPENDED"
+
+
 def test_claim_credential_race_across_connections(tmp_path, schema_sql):
     """서로 다른 두 연결이 동시에 수령해도 한 번만 성공한다."""
     path = tmp_path / "s.db"

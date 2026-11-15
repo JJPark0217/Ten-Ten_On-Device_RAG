@@ -131,12 +131,19 @@ class DeviceRepository:
         return cursor.rowcount == 1
 
     def claim_credential(self, device_id: str, token_hash: str) -> bool:
-        """토큰 해시 저장과 수령 대기 해제를 한 문장으로 처리한다. 동시에 불러도 한 번만 True."""
+        """토큰 해시 저장과 수령 대기 해제를 한 문장으로 처리한다. 동시에 불러도 한 번만 True.
+
+        ACTIVE이면서 수령 대기인 단말기가 대상이다. 예외로 SUSPENDED이면서 수령 대기이고 삭제 지시가 남은
+        (wipe_required=1) 단말기도 받는다. 토큰을 재설정한 뒤 사용 중지하면 이 상태가 되는데, 토큰이 없으면
+        heartbeat가 401이라 삭제 지시를 영영 받지 못하기 때문이다. 사용 중지 단말기의 토큰은 heartbeat와 삭제
+        완료 보고에만 쓸 수 있다(DeviceTokenVerifier). 삭제 지시가 없는 사용 중지 단말기는 받지 못한다.
+        """
         if not token_hash:
             raise ValueError("token_hash가 비어 있습니다.")
         cursor = self._connection.execute(
             """UPDATE devices SET device_token_hash = ?, credential_pickup_pending = 0
-               WHERE device_id = ? AND status = 'ACTIVE' AND credential_pickup_pending = 1""",
+               WHERE device_id = ? AND credential_pickup_pending = 1
+                 AND (status = 'ACTIVE' OR (status = 'SUSPENDED' AND wipe_required = 1))""",
             (token_hash, device_id),
         )
         return cursor.rowcount == 1

@@ -176,7 +176,10 @@ class DeviceRegistryService:
     def issue_credential(self, device_id: str, reg_secret: str) -> CredentialResponse:
         """토큰을 수령한다(POST /devices/{device_id}/credential). 승인 뒤 첫 수령에서만 토큰 원문을 준다.
 
-        - 승인 전(PENDING)·사용 중지(SUSPENDED)·이미 수령한 ACTIVE: 상태만 돌려주고 토큰은 없다.
+        - 승인 전(PENDING)·이미 수령한 ACTIVE·삭제 지시가 없는 사용 중지(SUSPENDED): 상태만 돌려주고 토큰은 없다.
+        - 예외: 토큰 재설정 뒤 사용 중지되어 수령 대기이면서 삭제 지시(wipe_required)가 남은 SUSPENDED는 토큰을
+          받는다(status=SUSPENDED와 함께). 토큰이 없으면 heartbeat가 401이라 삭제 지시를 받지 못하기 때문이다.
+          이 토큰은 heartbeat와 삭제 완료 보고에만 쓸 수 있다.
           (이미 수령했는데 단말기가 토큰을 잃었다면 이 요청으로는 복구할 수 없다. 관리자가
           reset_credential로 수령 대기를 되돌려야 한다.)
         - 승인 뒤 첫 수령: 토큰 생성 → claim_credential(해시만 저장) → commit 성공 → 원문 반환 순서다.
@@ -200,11 +203,13 @@ class DeviceRegistryService:
                     f"device_id {device_id}의 등록 비밀값이 일치하지 않습니다."
                 )
             status = DeviceStatus(record.status)
-            if status is DeviceStatus.ACTIVE and record.credential_pickup_pending:
+            if record.credential_pickup_pending and (
+                status is DeviceStatus.ACTIVE or (status is DeviceStatus.SUSPENDED and record.wipe_required)
+            ):
                 token = secrets.token_urlsafe(32)
                 if self._devices.claim_credential(device_id, hash_credential(token)):
                     self._connection.commit()
-                    return CredentialResponse(status=DeviceStatus.ACTIVE, device_token=token)
+                    return CredentialResponse(status=status, device_token=token)
                 # 조회와 UPDATE 사이에 다른 요청이 먼저 수령했거나 상태가 바뀌었다. 실제 상태를 다시 읽는다.
                 self._connection.rollback()
                 latest = self._devices.get(device_id)
