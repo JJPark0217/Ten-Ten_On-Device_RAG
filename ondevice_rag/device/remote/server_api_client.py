@@ -19,8 +19,7 @@ download_chunk_page의 offset·limit)는 클라이언트가 검사하지 않고 
 거절한 응답이 ServerApiError(404·422 등)로 올라온다. request_sync_plan·report_sync_complete는 호출 측이
 만든 요청 모델을 받으므로, 그 모델을 만드는 쪽에서 ValidationError가 난다.
 
-아직 비워 둔 것:
-    - 인증서 고정(A-05): verify에 인증서 경로를 넘기면 httpx가 그 인증서만 신뢰한다.
+인증서 고정(A-05): verify에 고정할 서버 인증서 하나만 신뢰하는 ssl.SSLContext를 넘긴다(DeviceApp._tls_verify가 만든다).
 
 재시도(A-06·A-07): 요청 단위로 RetryPolicy를 붙인다(아래 "재시도 정책" 참고). 서버 응답이 온 실패(4xx·5xx)는 재시도하지 않고
 그대로 올린다. 5xx·503은 동기화 주기(백오프)와 호출 측 재전송이 이미 다시 시도하기 때문이다.
@@ -30,6 +29,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+import ssl
 import threading
 import time
 from dataclasses import dataclass
@@ -115,7 +115,8 @@ class ServerApiClient:
 
     base_url        device.server_url 값 (예: "https://192.168.0.10:8443"). 설정 로더가 생기면 거기서 읽어 넘긴다.
     token_provider  현재 단말기 토큰을 돌려주는 함수. 토큰이 없으면 None. 토큰은 승인 뒤에 생기므로 요청할 때마다 읽는다.
-    verify          True/False 또는 고정할 서버 인증서 경로(tls.pinned_cert_path). A-05에서 경로를 넘긴다.
+    verify          True/False 또는 ssl.SSLContext. 인증서 고정(A-05)은 고정할 서버 인증서 하나만 cafile로 신뢰하는 SSLContext를
+                    넘긴다(tls.pinned_cert_path로 DeviceApp._tls_verify가 만든다. 실제 핸드셰이크 시험: test_tls_pinning.py).
     transport       테스트용(httpx.MockTransport. 가짜 응답 생성)을 넘길 예정. 실제 실행에서는 None을 넘겨 httpx가 진짜 네트워크를 사용하게 함.
                     주의: transport를 넘기면 httpx가 verify를 무시한다. 인증서 고정이 조용히 꺼지고 기본 신뢰 저장소를 쓰게 되므로
                     (NFR-12) 실제 실행에서 재시도 등을 위해 transport를 넣을 때는 같은 SSL 설정을 넣은
@@ -129,7 +130,7 @@ class ServerApiClient:
         base_url: str,
         token_provider: Callable[[], str | None] | None = None,
         *,
-        verify: bool | str = True,
+        verify: bool | ssl.SSLContext = True,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] | None = None,
     ) -> None:
