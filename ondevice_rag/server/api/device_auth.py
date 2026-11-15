@@ -64,6 +64,11 @@ def token_invalid_response() -> JSONResponse:
     return _auth_error(ErrorCode.TOKEN_INVALID)
 
 
+def device_suspended_response() -> JSONResponse:
+    """인증 뒤에 단말기가 사용 중지됐음을 알릴 때 쓰는 403 DEVICE_SUSPENDED(인증기의 거절과 같은 문구). 동기화 라우트가 쓴다."""
+    return _auth_error(ErrorCode.DEVICE_SUSPENDED)
+
+
 def bearer_token(request: Request) -> str | None:
     """Authorization 헤더에서 토큰을 꺼낸다. 헤더가 없거나 scheme이 Bearer가 아니거나 토큰이 비면 None."""
     header = request.headers.get("authorization")

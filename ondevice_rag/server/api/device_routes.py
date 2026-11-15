@@ -1,11 +1,12 @@
 """단말기용 API (상세설계서 8.1절·8.2절).
 
 지금은 단말기 등록 요청(I-02)·토큰 수령(I-03)·heartbeat(I-04)·동기화 완료 보고(I-11)와 내부망 질의 3개(I-05~I-07)가
-있다. 동기화 계획·내려받기·오프라인 이력 API(I-08~I-10)는 각 담당이 같은 router에 더한다.
+있다. 동기화 계획(I-08)을 더했고, 내려받기·오프라인 이력 API(I-09·I-10)는 각 담당이 같은 router에 더한다.
 
 - POST   /api/v1/devices/register  등록 요청 → 200 {status}                       (I-02, 토큰 인증 없음)
 - POST   /api/v1/devices/{device_id}/credential  토큰 수령 → 200 {status, device_token}  (I-03, 토큰 인증 없음)
 - GET    /api/v1/devices/me/heartbeat  연결 확인 → 200 HeartbeatReply                    (I-04)
+- POST   /api/v1/sync/plan         동기화 계획 요청 → 200 SyncPlan                       (I-08)
 - POST   /api/v1/sync/complete     동기화·전체 삭제 완료 보고 → 204                      (I-11)
 - POST   /api/v1/queries           질문 제출 → 202 {job_id}                       (I-05)
 - GET    /api/v1/queries/{job_id}  진행 단계와 결과 → {status, stage, result}     (I-06)
@@ -43,6 +44,13 @@ INVALID_INPUT이다. 인증 뒤에 단말기가 없어졌으면(DeviceNotRegiste
 라우트만 **본문을 먼저 검사하고 인증한다**(토큰·본문이 둘 다 틀리면 422). 기록했든 무시했든 204이고, 본문 오류와 서비스의
 입력 오류는 422 INVALID_INPUT, DB 잠금 대기(10초)가 끝나면 {"detail": …} 503이다. 요청마다 새 연결을 열고 닫는다.
 
+동기화 계획(I-08): endpoint는 DeviceEndpoint.SYNC(SUSPENDED 거절). 인증 → DB 경로 확인 → 본문(SyncPlanRequest) 검사 순이며 본문 오류는
+422 INVALID_INPUT이다. 계획은 SyncPlanner.plan_for가 모두 정하고 여기서는 예외만 바꾼다: DeviceNotRegistered(인증 뒤 단말기 없음·ACTIVE 아님)는
+401 TOKEN_INVALID(heartbeat와 같다), DeviceSuspended는 403 DEVICE_SUSPENDED, SyncPlanUnavailable(server_settings.embedding_model_id 없음.
+T-01/S-40이 시작 때 채우기 전까지 모든 동기화가 이 응답)과 DB 잠금 대기 종료(SYNC_PLAN_DB_WAIT_S)는 {"detail": …} 503이다. 단말기는 5xx를
+실패 횟수에 세지 않고 다음 주기에 다시 한다. ValueError·계약 검사 RuntimeError·pydantic 오류는 DB 데이터 이상이지 요청 오류가 아니므로 422가
+아니라 500이다(RuntimeError는 error 로그). 요청마다 새 연결을 열고 닫으며 응답에 Cache-Control: no-store를 붙인다. 읽기 전용이다.
+
 두 인증 없는 라우트(I-02·I-03)는 본문이 MAX_OPEN_BODY_BYTES(16KiB)를 넘으면 읽지 않고 413 INVALID_INPUT으로 거절한다.
 
 요청 본문은 인증한 뒤에 검사한다(토큰 없는 요청은 본문과 상관없이 401. 동기화 완료 보고 I-11만 예외). 본문 오류는 {code, message} 형식의
@@ -77,16 +85,24 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     RegisterRequest,
     RegisterResponse,
     SyncCompleteRequest,
+    SyncPlan,
+    SyncPlanRequest,
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
-from ondevice_rag.server.api.device_auth import authenticate_device, error_response, token_invalid_response
+from ondevice_rag.server.api.device_auth import (
+    authenticate_device,
+    device_suspended_response,
+    error_response,
+    token_invalid_response,
+)
 from ondevice_rag.server.devices.device_registry_service import (
     DeviceNotRegistered,
     DeviceRegistryService,
     RegistrationSecretMismatch,
 )
-from ondevice_rag.server.devices.device_token_verifier import DeviceEndpoint
+from ondevice_rag.server.devices.device_token_verifier import DeviceEndpoint, DeviceSuspended
 from ondevice_rag.server.query.query_job_board import InvalidQuery, TooManyQueries
+from ondevice_rag.server.sync.sync_planner import SyncPlanner, SyncPlanUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +115,8 @@ CREDENTIAL_DB_WAIT_S = 0.5
 HEARTBEAT_DB_WAIT_S = 0.5
 # 동기화 완료 보고(I-11)의 DB 대기. 기본값(10초)과 같다. 보고는 멱등이라 단말기가 먼저 끊어도 다시 보내면 되므로 줄이지 않는다.
 SYNC_REPORT_DB_WAIT_S = 10.0
+# 동기화 계획(I-08)의 DB 대기. 단말기 기본 제한 시간(10초)보다 짧아야 서버의 503이 단말기에 닿는다. 읽기 전용이라 실제로 기다릴 일은 드물다.
+SYNC_PLAN_DB_WAIT_S = 5.0
 
 
 class _BoundedBodyRoute(APIRoute):
@@ -307,6 +325,61 @@ def device_heartbeat(request: Request) -> Any:
         if connection is not None:
             connection.close()
     return JSONResponse(reply.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+
+@router.post(
+    api_paths.SYNC_PLAN,
+    response_model=SyncPlan,
+    responses={
+        401: {"model": ErrorResponse, "description": "단말기 토큰 거절 또는 단말기 없음(TOKEN_INVALID)"},
+        403: {"model": ErrorResponse, "description": "사용 중지 단말기(DEVICE_SUSPENDED)"},
+        422: {"model": ErrorResponse, "description": "본문 형식 오류(INVALID_INPUT)"},
+        503: {"description": "서버 임베딩 모델 설정 없음·DB 잠금 대기 초과·서버 조립 전. {detail}"},
+    },
+)
+def request_sync_plan(request: Request, body: Any = Body(None)) -> Any:
+    """동기화 계획 요청(I-08). 단말기가 가진 문서 목록과 서버의 목표 목록을 대조한 계획을 돌려준다(상세설계서 5.7절).
+
+    계산은 모두 SyncPlanner.plan_for(S-33)가 한다. 본문은 인증한 뒤에 검사하며, 그 검사 try는 model_validate 한 줄만 감싼다(plan_for
+    안의 오류가 422로 둔갑하지 않게). 예외 변환은 모듈 머리말. 단말기가 삭제 대기(wipe_required)여도 ACTIVE면 정상 계획을 준다.
+
+    알려진 한계: 서버 임베딩 모델 ID 설정이 채워지기 전(T-01/S-40)에는 모든 단말기가 503을 받는다. 계획 계약 검사 실패(RuntimeError)는
+    그 등급 단말기 전체에 500이다. 요청 제한과 본문 상한이 없다(인증 뒤 호출이고 doc_ids가 문서 수만큼 커진다).
+    """
+    device = authenticate_device(request, DeviceEndpoint.SYNC)
+    if isinstance(device, JSONResponse):
+        return device
+    db_path = getattr(request.app.state, "database_path", None)
+    if db_path is None:
+        raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
+    try:
+        report = SyncPlanRequest.model_validate(body)
+    except ValidationError as exc:
+        return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
+    connection = None
+    try:
+        # 연결을 여는 중의 BUSY도 아래 503 판정을 거치도록 try 안에서 연다.
+        connection = connect_database(db_path, timeout=SYNC_PLAN_DB_WAIT_S, check_same_thread=False)
+        plan = SyncPlanner(connection).plan_for(device, report)
+    except DeviceNotRegistered:
+        return token_invalid_response()
+    except DeviceSuspended:
+        return device_suspended_response()
+    except SyncPlanUnavailable as exc:
+        logger.warning("동기화 계획을 만들 수 없습니다: device_id=%s: %s", device.device_id, exc)
+        raise HTTPException(status_code=503, detail="서버가 동기화 계획을 만들 준비가 되지 않았습니다.") from None
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.warning("동기화 계획을 DB 잠금 때문에 만들지 못했습니다: device_id=%s", device.device_id)
+        raise HTTPException(status_code=503, detail="서버가 바빠 동기화 계획을 만들지 못했습니다.") from None
+    except RuntimeError as exc:        # 계획 계약 검사 실패(데이터 이상). 500으로 두되 원인을 남긴다
+        logger.error("동기화 계획 계약 검사에 실패했습니다: device_id=%s: %s", device.device_id, exc)
+        raise
+    finally:
+        if connection is not None:
+            connection.close()
+    return JSONResponse(plan.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
 
 @router.post(
