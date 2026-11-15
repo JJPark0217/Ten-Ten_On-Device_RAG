@@ -35,7 +35,18 @@ def quantile(data, q):
     return round(values[low] + (values[high] - values[low]) * (index - low), 3)
 
 
+def _is_network_summary(row):
+    """D-39 writes a network timing row for the same server question."""
+    timing = row.get("timing_ms") or {}
+    return (not row.get("question") and not row.get("risk")
+            and not row.get("retrieval") and isinstance(timing, dict)
+            and "network" in timing and not any(
+                stage in timing and timing[stage] is not None
+                for stage in ("analyze", "embed", "risk", "retrieve_1", "generate")))
+
+
 def metrics(logs, labels=None, post_verifications=None, sync_events=None, store_audit=None, comparisons=None):
+    logs = [row for row in logs if not _is_network_summary(row)]
     labels = {str(row["query_id"]): row for row in (labels or []) if "query_id" in row}
     result = {"query_count": len(logs)}
     answered = [row for row in logs if row.get("mode", {}).get("processing_mode") in ("ECO", "NORMAL", "SAFE")]

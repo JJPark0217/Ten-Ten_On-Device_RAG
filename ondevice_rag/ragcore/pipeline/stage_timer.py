@@ -1,40 +1,44 @@
-"""Track stage time and the highest measured process memory use."""
-from __future__ import annotations
+"""Track the time and sampled resident memory of each query stage.
 
+A per-stage 20ms sampler catches transient RSS spikes. The result is not a
+historical peak for the Python process (ru_maxrss), and is only a sampled peak.
+"""
+from __future__ import annotations
 from contextlib import contextmanager
-import sys
+import threading
 import time
 
 
-def _peak_rss_mb():
-    samples = []
+def _rss_mb():
     try:
         import psutil
-        mem = psutil.Process().memory_info()
-        samples.append(mem.rss / (1024 * 1024))
-        # Windows exposes peak working set in some psutil builds.
-        if getattr(mem, "peak_wset", None) is not None:
-            samples.append(mem.peak_wset / (1024 * 1024))
+        return psutil.Process().memory_info().rss / (1024 * 1024)
     except (ImportError, OSError):
-        pass
-    try:
-        import resource
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        # macOS reports bytes; Linux reports KiB.
-        samples.append(peak / (1024 * 1024 if sys.platform == "darwin" else 1024))
-    except (ImportError, OSError, ValueError):
-        pass
-    return max(samples) if samples else None
+        return None
 
 
 class StageTimer:
+    def _sample(self, ctx):
+        value = _rss_mb()
+        if value is not None:
+            ctx.peak_rss_mb = max(ctx.peak_rss_mb or 0., value)
+
     @contextmanager
     def stage(self, ctx, name: str):
         start = time.perf_counter()
+        stop = threading.Event()
+        self._sample(ctx)
+
+        def poll():
+            while not stop.wait(.02):
+                self._sample(ctx)
+
+        worker = threading.Thread(target=poll, daemon=True)
+        worker.start()
         try:
             yield
         finally:
+            stop.set()
+            worker.join()
+            self._sample(ctx)
             ctx.timing_ms[name] = round((time.perf_counter() - start) * 1000, 3)
-            peak = _peak_rss_mb()
-            if peak is not None:
-                ctx.peak_rss_mb = max(ctx.peak_rss_mb or 0.0, peak)

@@ -1,4 +1,7 @@
-"""Create a Korean prompt with numbered sources."""
+"""Compose a numbered Korean evidence prompt within the model context budget."""
+from __future__ import annotations
+import math
+import re
 
 
 class EvidencePromptBuilder:
@@ -10,25 +13,50 @@ class EvidencePromptBuilder:
                  require_tokenizer: bool = False):
         if require_tokenizer and token_counter is None:
             raise ValueError("A real tokenizer is needed for production token budgets")
+        if n_ctx <= 0 or reserve_tokens < 0:
+            raise ValueError("Context size and output reserve must be valid")
         self.token_counter = token_counter
         self.n_ctx = n_ctx
         self.reserve_tokens = reserve_tokens
+        self.require_tokenizer = require_tokenizer
 
-    def _count(self, value: str) -> int:
-        if self.token_counter is not None:
-            return int(self.token_counter(value))
-        # Rough estimate for local tests, not a guarantee for production.
-        return len(value.encode("utf-8")) // 2 + 1
+    def _count(self, text: str, token_counter=None) -> int:
+        counter = token_counter or self.token_counter
+        if counter is not None:
+            return int(counter(text))
+        if self.require_tokenizer:
+            raise ValueError("A real tokenizer is needed for production token budgets")
+        # A development-only estimate: Hangul syllables often occupy ~1 token,
+        # rather than three UTF-8 bytes/2. Always pass a real tokenizer in production.
+        tokens = 0
+        for item in re.findall(r"[가-힣]|[一-鿿]|[A-Za-z0-9_]+|[^\s]", text):
+            tokens += math.ceil(len(item) / 4) if item.isascii() and item.isalnum() else 1
+        return tokens
+
+    def build_with_evidence(self, question: str, evidence, reserve_tokens: int | None = None,
+                            token_counter=None):
+        """Return (prompt, actual_hits); discard lower-ranked overflow hits."""
+        reserve = self.reserve_tokens if reserve_tokens is None else int(reserve_tokens)
+        if reserve < 0:
+            raise ValueError("Token reserve cannot be negative")
+        end = "[질문] " + question
+        parts = [self.HEADER]
+        selected = []
+        if self._count(self.HEADER + end, token_counter) + reserve > self.n_ctx:
+            raise ValueError("Question exceeds the token budget")
+        for hit in evidence:
+            i = len(selected) + 1
+            part = f"[{i}] {hit.doc_name} v{hit.version} p.{hit.page} §{hit.section}\n{hit.text}\n"
+            if self._count("".join(parts) + part + end, token_counter) + reserve > self.n_ctx:
+                # Retrieval is ranked; stop at the highest-ranked fitting prefix.
+                break
+            parts.append(part)
+            selected.append(hit)
+        if evidence and not selected:
+            raise ValueError("No single evidence chunk fits the token budget")
+        parts.append(end)
+        return "".join(parts), tuple(selected)
 
     def build(self, question: str, evidence, reserve_tokens: int | None = None) -> str:
-        reserve = self.reserve_tokens if reserve_tokens is None else reserve_tokens
-        parts = [self.HEADER]
-        for i, hit in enumerate(evidence, 1):
-            part = f"[{i}] {hit.doc_name} v{hit.version} p.{hit.page} §{hit.section}\n{hit.text}\n"
-            if self._count("".join(parts) + part + "[질문] " + question) + reserve > self.n_ctx:
-                raise ValueError("Evidence does not fit the token budget")
-            parts.append(part)
-        parts.append("[질문] " + question)
-        if self._count("".join(parts)) + reserve > self.n_ctx:
-            raise ValueError("Question exceeds the token budget")
-        return "".join(parts)
+        prompt, _selected = self.build_with_evidence(question, evidence, reserve_tokens)
+        return prompt

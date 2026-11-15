@@ -24,10 +24,10 @@ class ChunkConsistencyChecker:
         for hit in hits:
             for fact in self.numeric_extractor.extract_facts(hit.text, meta.measured_terms):
                 key = (hit.doc_name, hit.version)
-                by_term[(fact.term, fact.unit)][key].append(ConflictingValue(
+                by_term[(fact.term, fact.unit, fact.context)][key].append(ConflictingValue(
                     hit.doc_name, hit.version, fact.value, fact.unit, hit.chunk_id))
         conflicts = []
-        for (term, _unit), documents in by_term.items():
+        for (term, _unit, _context), documents in by_term.items():
             document_values = list(documents.values())
             # Compare every value across different documents, not only the first.
             for index, first in enumerate(document_values):

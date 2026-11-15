@@ -11,7 +11,11 @@ _VALUE = re.compile(
     r"(°[FC]|℃|℉|kPa|psi|bar|m³/h|m3/h|L/min|N·m|Nm|mm/s|rpm|Hz|sec|min|초|분|s|V|A)"
     r"(?![A-Za-z])", re.IGNORECASE,
 )
-_SECTION = re.compile(r"(?<!\d)[,，]|[,，](?!\d)|[;；\n。!?]+")
+_SECTION = re.compile(r"(?<!\d)[,，]|[,，](?!\d)|[;；\n。!?…]+|\.{3,}")
+# Qualifiers distinguish normal operating pressure from alarm/setpoint pressure.
+_QUALIFIER = re.compile(
+    r"(?:경보|경고|정상|기준|최대|최소|상한|하한|설정|목표|운전|허용|차단|안전|흡입|토출|출력|입력)$"
+)
 _DEFAULT_TERMS = (
     "압력", "온도", "전압", "전류", "진동", "회전수", "유량", "토크", "속도", "주파수", "시간"
 )
@@ -29,6 +33,7 @@ class NumericFact:
     term: str
     value: float
     unit: str
+    context: str = ""
 
 
 class NumericFactExtractor:
@@ -105,5 +110,9 @@ class NumericFactExtractor:
                 allowed = _UNITS_BY_TERM.get(term)
                 if allowed is not None and unit not in allowed:
                     continue
-                facts.append(NumericFact(term, value, unit))
+                prefix = section[max(0, start - 18):start].strip()
+                # A nearby qualifier is part of the measurement identity.
+                qualifier = _QUALIFIER.search(prefix)
+                context = qualifier.group() if qualifier else ""
+                facts.append(NumericFact(term, value, unit, context))
         return facts

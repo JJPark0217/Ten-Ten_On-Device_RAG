@@ -29,8 +29,11 @@ def _jsonable(value):
 
 
 class QueryLogWriter:
-    def __init__(self, data_root="var"):
-        self.folder = Path(data_root) / "logs"
+    def __init__(self, data_root=None):
+        # The caller should pass paths.data_root. A deterministic repository path
+        # avoids writing into an unrelated folder when started by systemd.
+        base = Path(data_root) if data_root is not None else Path(__file__).resolve().parents[3] / "var"
+        self.folder = base / "logs"
 
     def build_record(self, ctx) -> dict:
         confidence = _jsonable(ctx.confidence) if ctx.confidence else None
@@ -47,7 +50,7 @@ class QueryLogWriter:
                     for item in result.hits]
         retrieval = {"first": hits(ctx.first), "second": hits(ctx.second),
                      "dropped_by_permission": sum(item.dropped_by_permission for item in (ctx.first, ctx.second) if item)}
-        return {"query_id": ctx.query_id, "asked_at": _jsonable(ctx.asked_at), "question": ctx.question,
+        return {"query_id": ctx.query_id, "cancelled": bool(getattr(ctx, "cancelled", False)), "asked_at": _jsonable(ctx.asked_at), "question": ctx.question,
                 "meta": _jsonable(ctx.meta), "device_id": ctx.device_id, "access_level": ctx.access_level,
                 "db_version": ctx.db_version, "processed_by": _jsonable(getattr(ctx, "processed_by", None)),
                 "operating_mode": _jsonable(ctx.operating_mode), "switched_to_offline": ctx.switched_to_offline,
@@ -65,7 +68,7 @@ class QueryLogWriter:
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
             target = self.folder / f"query-{ctx.asked_at:%Y%m%d}.jsonl"
-            with target.open("a", encoding="utf-8") as output:
+            with target.open("a", encoding="utf-8", newline="\n") as output:
                 output.write(json.dumps(self.build_record(ctx), ensure_ascii=False, allow_nan=False) + "\n")
-        except (OSError, TypeError, ValueError):
+        except Exception:
             logger.exception("Could not write query log")

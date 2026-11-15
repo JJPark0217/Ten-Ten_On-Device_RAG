@@ -11,9 +11,10 @@ _VERSION_SUFFIX = re.compile(r"(?<!\d)(\d+(?:\.\d+)*)\s*판\b")
 _EQUIPMENT_ID = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z]{2,}[ _-]?\d+[A-Za-z0-9_-]*)(?![A-Za-z0-9_-])")
 _KOREAN_EQUIPMENT_ID = re.compile(
     r"(?:펌프|모터|압축기|밸브)\s*\d+\s*(?:호기|호|번)|"
-    r"\d+\s*(?:호기|호|번)\s*(?:펌프|모터|압축기|밸브)|"
-    r"(?<!\d)\d+\s*호기"
+    r"\d+\s*(?:호기|호|번)\s*(?:펌프|모터|압축기|밸브)"
 )
+# These prefixes describe voltage, ingress protection or a version, not a device ID.
+_NON_EQUIPMENT_PREFIXES = {"ac", "dc", "ip", "version", "ver", "model", "type"}
 
 
 class QueryMetadataExtractor:
@@ -45,7 +46,8 @@ class QueryMetadataExtractor:
         """Return unknown model codes or several different named devices."""
         text = unicodedata.normalize("NFC", question)
         known = self._found_equipment(text)
-        candidates = [(match.start(), match.end(), match.group(1)) for match in _EQUIPMENT_ID.finditer(text)]
+        candidates = [(match.start(), match.end(), match.group(1)) for match in _EQUIPMENT_ID.finditer(text)
+                      if not re.match(r"[A-Za-z]+", match.group(1)).group().casefold() in _NON_EQUIPMENT_PREFIXES]
         candidates.extend((match.start(), match.end(), match.group())
                           for match in _KOREAN_EQUIPMENT_ID.finditer(text))
         unknown = [raw for start_at, end_at, raw in candidates

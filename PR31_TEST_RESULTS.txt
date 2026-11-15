@@ -1,0 +1,20 @@
+PR #31 C-area 修复与验证报告（2026-11-15）
+
+基准：用户上传的 Ten-Ten_On-Device_RAG-main.zip + PR#31 提交 d8e24b5 的 C-area 变更
+设计：上传的「상세설계서 v4」(文档页首还列出 v4.1 修订内容)
+
+已处理：H1 / H2 / M1 / M2 / T（单元测试）/ I1 / I2 / L1-L10 / config 部分覆盖。
+修复前先对合成项目测试：1433 passed, 1 skipped。
+修复后完整测试：1462 passed, 1 skipped in 24.84s。
+Python compileall: 通过。
+
+特别说明：
+1. 组长要求的 I3 / I4 属于终端设备组，本文件不擅自修改；PR #34 请依照组长指示先行合并。
+2. 真正 ChromaDB + sentence-transformers + Ollama/llama.cpp + 树莓派实机集成未在该环境测试。ChromaDB 安装失败的原因是网络 DNS 不可用；已使用模拟 collection 单元测试分页行为。
+3. 生成模型真实 Tokenizer 需要装配时注入（engine.count_tokens 或 EvidencePromptBuilder(token_counter=...)）。缺少 tokenizer 时采用韩文字符启发式估算，不能保证所有模型精确。
+4. M1 数值冲突识别现在区分「压力」与「报警压力」等常见场景，不能替代所有工业设备语义判定；仍应在真实手册上验证。
+5. StageTimer 用 20ms 周期监测每次提问的 RSS，提供的是采样峰值，不是严格的数学最大瞬时内存。
+6. 这是本地生成的文件，不代表 PR #31 已重新 Push/合并。仍需覆盖到 feature/c-pipeline-final 分支，提交包含测试的修改。
+7. 新的 ZIP 以用户上传的 main ZIP 为底稿，无法核实 GitHub 当前远端 main 是否已包含 PR #34 等更晚的变更。上传时不要覆盖队友刚合并的代码。
+
+建议上传方式：只使用 PR31_Changed_Files_2026-11-15.zip 的文件更新原分支，而不是将完整工程覆盖 GitHub 的 main。
