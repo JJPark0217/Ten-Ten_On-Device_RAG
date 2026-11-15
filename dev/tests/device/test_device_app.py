@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import threading
 import sqlite3
 import time
@@ -1104,6 +1105,78 @@ def test_run_binds_localhost_and_stops_after_server(tmp_path, monkeypatch):
     assert events == ["logging", ("build", m.PROJECT_ROOT / "var", True, True), "start",
                       ("serve", "web-app", {"host": "127.0.0.1", "port": 8765, "log_config": None,
                                             "access_log": False}), "stop"]
+
+
+def _patch_run(monkeypatch, uvicorn_run, events):
+    class FakeApp:
+        def __init__(self, config, *, allow_missing_core, allow_insecure_http):
+            pass
+
+        def start(self):
+            events.append("start")
+
+        def stop(self):
+            events.append(("stop", signal.getsignal(signal.SIGTERM)))
+
+    monkeypatch.setattr(m, "load_web_server", lambda: type("FakeUvicorn", (), {"run": staticmethod(uvicorn_run)}))
+    monkeypatch.setattr(m, "DeviceApp", FakeApp)
+    monkeypatch.setattr(m, "create_web_app", lambda app: "web-app")
+    monkeypatch.setattr(m, "configure_logging", lambda paths: None)
+
+
+def test_run_stops_app_when_uvicorn_re_raises_sigterm(tmp_path, monkeypatch):
+    """systemctl stop·재부팅(R-13): uvicorn은 정상 종료 뒤 받은 SIGTERM을 원래 처리기로 되돌려 다시 낸다.
+    그 처리기가 KeyboardInterrupt를 내야 uvicorn.run이 정상 반환하고 App.stop이 돈다(기본 동작이면 즉시 종료)."""
+    events: list = []
+    original = signal.getsignal(signal.SIGTERM)
+
+    def uvicorn_run(web, **kwargs):
+        handler = signal.getsignal(signal.SIGTERM)
+        events.append(("serve", handler is signal.default_int_handler))
+        if handler is not signal.default_int_handler:   # 고쳐지지 않았으면 신호를 내지 않는다(시험 프로세스가 죽지 않게)
+            return
+        try:                                            # uvicorn.main.run: server.run() 안에서 raise_signal, 밖에서 KeyboardInterrupt
+            signal.raise_signal(signal.SIGTERM)
+        except KeyboardInterrupt:
+            events.append("interrupted")
+
+    _patch_run(monkeypatch, uvicorn_run, events)
+    assert m.run(["--config-dir", str(write_config_dir(tmp_path))]) == 0
+    assert events == ["start", ("serve", True), "interrupted", ("stop", original)]
+    assert signal.getsignal(signal.SIGTERM) == original   # 나온 뒤 원래 처리기로 되돌림
+
+
+def test_run_stops_app_when_signal_arrives_outside_uvicorn(tmp_path, monkeypatch):
+    """화면 서버를 열기 직전·닫은 직후에 온 종료 신호(KeyboardInterrupt)도 App을 멈추고 0으로 끝난다."""
+    events: list = []
+
+    def uvicorn_run(web, **kwargs):
+        events.append("serve")
+        raise KeyboardInterrupt
+
+    _patch_run(monkeypatch, uvicorn_run, events)
+    try:
+        code = m.run(["--config-dir", str(write_config_dir(tmp_path))])
+    except KeyboardInterrupt:   # 밖으로 새면 pytest 전체가 멈추므로 실패로 바꾼다
+        pytest.fail("KeyboardInterrupt가 run() 밖으로 나왔습니다")
+    assert code == 0
+    assert events[:2] == ["start", "serve"] and events[2][0] == "stop"
+
+
+def test_sigterm_handler_is_left_alone_off_main_thread():
+    """신호 처리기는 주 스레드에서만 바꿀 수 있다. 다른 스레드에서는 바꾸지 않고 오류도 내지 않는다."""
+    original = signal.getsignal(signal.SIGTERM)
+    seen: list = []
+
+    def worker():
+        with m.sigterm_as_keyboard_interrupt():
+            seen.append(signal.getsignal(signal.SIGTERM))
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join(5)
+    assert seen == [original]
+    assert signal.getsignal(signal.SIGTERM) == original
 
 
 def test_main_reports_errors(tmp_path, monkeypatch, capsys, caplog):

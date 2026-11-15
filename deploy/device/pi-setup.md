@@ -4,9 +4,9 @@
 
 | 항목 | 내용 |
 |---|---|
-| 체크리스트 | R-08 Raspberry Pi 5 구성, R-14 키오스크 자동 실행, R-18 7인치 터치스크린 세로 구성, R-19 키오스크 실행 옵션, E-26 가상 키보드 실물 시험 |
-| 참고 | R-18·R-19·E-26은 체크리스트 추가 항목(11-11)이라 v6 표에는 아직 없습니다. R-14는 역할분담안에 담당이 없어 단말기 화면 담당(R-05)이 맡았습니다(11-14) |
-| 함께 맞출 항목 | R-13 단말기 systemd 서비스(`deploy/device/systemd/ondevice-rag-device.service`), R-15 설치 경로 문서(`deploy/README.md`) |
+| 체크리스트 | R-08 Raspberry Pi 5 구성, R-13 단말기 systemd 서비스, R-14 키오스크 자동 실행, R-18 7인치 터치스크린 세로 구성, R-19 키오스크 실행 옵션, E-26 가상 키보드 실물 시험 |
+| 참고 | R-18·R-19·E-26은 체크리스트 추가 항목(11-11)이라 v6 표에는 아직 없습니다. R-13·R-14는 역할분담안에 담당이 없어 단말기 화면 담당(R-05)이 맡았습니다(R-14는 11-14, R-13은 11-16) |
+| 함께 맞출 항목 | R-15 설치 경로 문서(`deploy/README.md`) |
 | 기준 | 상세설계서 1.4절(단말기 환경), 6.7절(단말기 화면) |
 
 ## 0. 기준 환경
@@ -28,7 +28,69 @@
 - ☐ llama-cpp-python을 빌드합니다. 폐쇄망에 설치한다면 인터넷이 되는 곳에서 aarch64 wheel을 미리 만들어 옮깁니다(ISS-100).
 - ☐ 모델 파일을 `models/` 아래에 둡니다.
 - ☐ 시계: Pi 5의 RTC는 배터리가 없으면 전원을 끈 동안 멈춥니다. 내부망 NTP 서버나 RTC 배터리 중 하나를 정합니다(ISS-131). 오래된 DB 경고 기간 계산이 이 시계를 씁니다.
+- ☐ 단말기 App을 systemd 서비스로 등록합니다(아래 1-1).
 - ☐ 아래 R-18 → R-19 순서로 화면을 맞춘 뒤 E-26을 합니다.
+
+### 1-1. 단말기 App 서비스 (R-13)
+
+`deploy/device/systemd/ondevice-rag-device.service`가 단말기 App(`python -m ondevice_rag.device.main`)을 부팅 때 띄우고, 비정상 종료되면 10초 뒤 다시 띄웁니다. 키오스크(3-1)는 이 App의 화면이 응답할 때까지 기다렸다가 엽니다.
+
+- 서비스 계정 `ondevice-rag`로 돕니다(로그인 불가, 홈 폴더 없음). 이 계정은 데이터 폴더 `var/`만 씁니다.
+- 경로는 `/opt/ondevice-rag`(프로그램)와 `/opt/ondevice-rag/.venv`(가상 환경)가 기준입니다. 다른 곳에 두면 서비스 파일의 `WorkingDirectory`와 `ExecStart`를 함께 고칩니다(R-15와 맞춤). `/home` 아래에 두면 서비스 파일의 `ProtectHome`이 `/home`을 가려 서비스가 시작하지 못하고, `/usr`·`/etc`·`/boot` 아래에 두면 `ProtectSystem` 때문에 `var/`에 쓰지 못합니다.
+- 화면 포트 `device.ui_port`는 1024 이상으로 정합니다. 서비스 계정은 1024보다 작은 포트를 열 수 없습니다.
+- 네트워크 연결도, 시계 동기화도 기다리지 않습니다. 폐쇄망이거나 서버가 꺼져 있어도 단말기 답변은 되어야 하기 때문입니다. 서버 연결은 App의 연결 모니터가 맡습니다. 시계 대책(ISS-131)으로 `systemd-time-wait-sync`를 켜더라도, 이 서비스에 `time-sync.target` 순서를 다시 넣지 않습니다(NTP가 없는 곳에서 App이 뜨지 않게 됩니다).
+- 폐쇄망이므로 Hugging Face 허브에 접속하지 않게 `HF_HUB_OFFLINE=1`을, ChromaDB 사용 통계를 보내지 않게 `ANONYMIZED_TELEMETRY=False`를 둡니다. 라이브러리 캐시는 `/var/cache/ondevice-rag`에 생깁니다.
+- `systemctl stop`이나 재부팅 때 App은 화면 서버를 닫고, 시작한 것을 거꾸로 멈춘 뒤 끝납니다.
+- 5분 안에 5번 실패하면 다시 띄우기를 멈춥니다(설정 오류 등). 원인을 고친 뒤 `sudo systemctl reset-failed ondevice-rag-device`, `sudo systemctl restart ondevice-rag-device`를 합니다. App이 300초 넘게 뜨지 않았다면 키오스크가 Chromium 오류 화면에 머물러 있으므로, `pkill chromium`(키오스크 스크립트가 3초 뒤 다시 엶)이나 재부팅으로 화면을 다시 엽니다.
+
+등록:
+
+1. ☐ 서비스 계정을 만듭니다.
+   ```sh
+   sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ondevice-rag
+   ```
+2. ☐ 데이터 폴더를 이 계정의 것으로 만듭니다. 프로그램, `.venv/`, `models/`, `certs/`, `config/`는 root 소유로 두고 읽기만 열어 둡니다(키오스크 스크립트도 `config/`에서 화면 포트를 읽습니다).
+   ```sh
+   sudo install -d -o ondevice-rag -g ondevice-rag -m 700 /opt/ondevice-rag/var
+   ```
+   - 개발하면서 다른 계정으로 App을 돌려 `var/`가 이미 있으면 소유자를 바꿉니다: `sudo chown -R ondevice-rag:ondevice-rag /opt/ondevice-rag/var`
+   - (선택) 프로그램 폴더는 root 소유라 App이 바이트코드(`__pycache__`)를 쓰지 못해 시작할 때마다 다시 컴파일합니다. 설치·업데이트 뒤 한 번 만들어 둡니다: `cd /opt/ondevice-rag && sudo .venv/bin/python -m compileall -q ondevice_rag`
+3. ☐ 서비스 파일을 넣고 켭니다.
+   ```sh
+   sudo cp /opt/ondevice-rag/deploy/device/systemd/ondevice-rag-device.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now ondevice-rag-device
+   ```
+   - 저장소의 서비스 파일이 바뀌면 `/etc/systemd/system/`에 복사한 파일은 그대로이므로, 위 `cp`와 `daemon-reload`를 다시 하고 `sudo systemctl restart ondevice-rag-device`를 합니다.
+4. ☐ 확인: `systemctl status ondevice-rag-device`가 `active (running)`입니다. 모델 적재에 수십 초가 걸리므로 잠시 기다린 뒤 `curl -fsS http://127.0.0.1:<device.ui_port>/`가 화면 HTML을 돌려주는지 봅니다(실패하면 오류를 출력합니다). 로그는 `journalctl -u ondevice-rag-device -f`로 봅니다. App 로그 파일(`var/logs/app/`)은 `var/`가 서비스 계정 전용이라 `sudo`로 봅니다.
+5. ☐ 확인: 재부팅한 뒤 로그인 전에도 App이 떠 있습니다(`systemctl is-active ondevice-rag-device`).
+
+App을 손으로 돌릴 때:
+
+- 서비스를 멈추고, 같은 계정·같은 폴더에서 돌립니다. root나 데스크톱 계정으로 돌리면 `var/` 안에 그 계정 소유의 파일(DB의 `-wal`·`-shm`, 로그)이 생겨, 다음에 서비스가 시작하지 못하고 다시 띄우기를 되풀이합니다.
+  ```sh
+  sudo systemctl stop ondevice-rag-device
+  cd /opt/ondevice-rag && sudo -u ondevice-rag env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 ANONYMIZED_TELEMETRY=False \
+      XDG_CACHE_HOME=/var/cache/ondevice-rag .venv/bin/python -m ondevice_rag.device.main
+  ```
+  - `python -m`은 작업 폴더에서 `ondevice_rag`를 찾으므로 `cd`가 필요합니다.
+  - 환경 변수는 서비스 파일과 같게 둡니다(서비스 계정에는 홈 폴더가 없어 캐시 위치를 따로 줍니다). 캐시 폴더는 서비스를 한 번 띄우면 생깁니다.
+
+개발용 옵션:
+
+- 서버가 아직 http이거나(인증서 A-03·A-04 전), 공통 코어가 빠진 채 시연할 때만 개발용 옵션을 붙입니다. 서비스 파일은 고치지 않고 덮어쓰기 파일을 만듭니다.
+  ```sh
+  sudo systemctl edit ondevice-rag-device
+  ```
+  ```ini
+  [Service]
+  ExecStart=
+  ExecStart=/opt/ondevice-rag/.venv/bin/python -m ondevice_rag.device.main --allow-insecure-http
+  ```
+  - 첫 줄 `ExecStart=`는 원래 명령을 지우는 줄입니다. 공통 코어 없이 띄울 때는 `--allow-missing-core`를 더합니다.
+  - `edit`는 설정만 다시 읽고 돌고 있는 App을 다시 시작하지 않습니다. 저장한 뒤 `sudo systemctl reset-failed ondevice-rag-device`(다시 띄우기가 멈춘 경우)와 `sudo systemctl restart ondevice-rag-device`를 합니다.
+  - 시연이 끝나면 덮어쓰기를 지우고 다시 시작합니다: `sudo systemctl revert ondevice-rag-device`, `sudo systemctl restart ondevice-rag-device`
+- 개발 PC 시험: `dev/tests/device/test_device_systemd_unit.py`가 서비스 파일의 실행 명령, 계정, 다시 띄우기 설정, 폐쇄망 설정, 주석 형식, 이 문서·키오스크 스크립트와의 경로 일치를 확인합니다. 실제 systemd에서 도는지는 Pi에서 위 4·5번으로 확인합니다.
 
 ## 2. R-18 화면·터치 세로 구성
 
@@ -87,7 +149,7 @@
 
 등록:
 
-- ☐ 단말기 App(웹 서버)이 systemd 서비스(R-13)로 먼저 떠 있게 합니다.
+- ☐ 단말기 App(웹 서버)이 systemd 서비스(R-13, 1-1절)로 먼저 떠 있게 합니다.
 - ☐ labwc 자동 실행 파일 `~/.config/labwc/autostart`에 한 줄을 넣습니다(경로는 R-15 설치 위치에 맞춥니다).
   ```sh
   ONDEVICE_RAG_PYTHON=/opt/ondevice-rag/.venv/bin/python /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >>/tmp/start-kiosk.log 2>&1 &
