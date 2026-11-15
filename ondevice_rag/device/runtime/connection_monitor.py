@@ -20,6 +20,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout, ServerUnreachable
+from ondevice_rag.device.storage.device_settings_repository import STALE_WARNING_DAYS_MAX
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 if TYPE_CHECKING:
@@ -124,6 +125,8 @@ class ConnectionMonitor:
         self._failures = 0
         self._failure_kinds: set[tuple] = set()  # 이번 연속 실패에서 이미 크게 남긴 실패 종류
         self._save_failing = False  # 상태 저장이 실패하는 중이면 True(로그를 한 번만 크게 남긴다)
+        self._days_save_failing = False   # 경고 기간 저장이 실패하는 중이면 True(ISS-130)
+        self._bad_days: object = None     # 마지막으로 경고한 범위 밖 경고 기간(같은 값은 한 번만 남긴다)
         self._paused = False
         self._listeners: list[LinkListener] = []
         # 상태 교체와 알림을 한 줄로 세워, 알림이 상태가 바뀐 순서대로 나가게 한다.
@@ -278,6 +281,8 @@ class ConnectionMonitor:
         # 오프라인 고정이 켜졌어도 서버가 실제로 알려 준 상태이므로 저장하고, 연결 상태만 반영하지 않는다.
         self._save_status(status)
         self._succeeded(status, reply)
+        if reply is not None:   # 연결 상태를 먼저 반영한다(저장이 DB 잠금을 기다려도 늦지 않게)
+            self._save_stale_warning_days(reply.stale_warning_days)
 
     def _succeeded(self, status: DeviceStatus, reply: HeartbeatReply | None) -> None:
         with self._lock:
@@ -405,6 +410,36 @@ class ConnectionMonitor:
             self._save_failing = True
             return
         self._save_failing = False
+
+    def _save_stale_warning_days(self, days: object) -> None:
+        """D-08: heartbeat 응답의 오래된 DB 경고 기간(stale_warning_days, 서버 설정)이 저장된 값과 다르면 저장한다
+        (ISS-130). DeviceStatusPresenter(D-34)가 이 값으로 경고를 판단한다. 확인 스레드에서 잠금 밖에서 부른다.
+
+        - 이 속성이 없는 settings(속성 5개만 있던 예전 모양·시험용 가짜)면 건너뛴다.
+        - 1~36500 밖이면 저장하지 않는다(같은 값은 한 번만 WARNING). 화면은 저장된 값이나 초기값을 그대로 쓴다.
+        - 저장에 실패하면 다음 확인 때 다시 저장한다(처음 한 번만 크게 남긴다).
+        - 오프라인 고정이 켜진 사이에도 서버가 실제로 알려 준 값이므로 저장한다(_save_status와 같다).
+        """
+        if not hasattr(type(self._settings), "stale_warning_days"):
+            return
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= STALE_WARNING_DAYS_MAX:
+            if days != self._bad_days:
+                logger.warning("서버가 보낸 오래된 DB 경고 기간(stale_warning_days=%r)이 1~%d일 밖이라 저장하지 않습니다",
+                               days, STALE_WARNING_DAYS_MAX)
+                self._bad_days = days
+            return
+        self._bad_days = None
+        try:
+            if self._settings.stale_warning_days != days:
+                self._settings.stale_warning_days = days
+        except Exception:
+            if self._days_save_failing:
+                logger.debug("오래된 DB 경고 기간(%d일)을 다시 저장하지 못했습니다", days, exc_info=True)
+            else:
+                logger.exception("오래된 DB 경고 기간(%d일)을 저장하지 못했습니다. 다음 확인 때 다시 저장합니다", days)
+            self._days_save_failing = True
+            return
+        self._days_save_failing = False
 
     # ------------------------------------------------------------ 내부 보조 (잠금 안에서 부른다)
 

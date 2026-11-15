@@ -10,12 +10,12 @@ python -m pytest dev/tests/integration -q
 
 | 파일 | 내용 |
 |---|---|
-| `test_device_link_integration.py` | 단말기 연결 확인(ISS-008). 실제 단말기 DB(schema.sql)·`DeviceSettingsView`·`DeviceIdentityStore`·`ServerApiClient`·`ConnectionMonitor`를 D-40 조립(`device/main.py`)과 같은 방식으로 잇는다. 등록 → 승인 → 토큰 수령 → heartbeat, 재시작, 서버 끊김, 사용 중지와 전체 삭제 지시, 토큰 재설정 뒤 복구, 토큰 분실, 같은 비밀값 재등록, 서버 DB 초기화 뒤 재등록을 확인한다 |
+| `test_device_link_integration.py` | 단말기 연결 확인(ISS-008). 실제 단말기 DB(schema.sql)·`DeviceSettingsView`·`DeviceIdentityStore`·`ServerApiClient`·`ConnectionMonitor`를 D-40 조립(`device/main.py`)과 같은 방식으로 잇는다. 등록 → 승인 → 토큰 수령 → heartbeat, 재시작, 서버 끊김, 사용 중지와 전체 삭제 지시, 토큰 재설정 뒤 복구, 토큰 분실, 같은 비밀값 재등록, 서버 DB 초기화 뒤 재등록, 오래된 DB 경고 기간 저장을 확인한다 |
 | `fake_device_server.py` | 단말기 등록·토큰 수령·heartbeat 계약(설계 5.5절, 8.1·8.2절)대로 답하는 가짜 서버. `httpx.MockTransport`로 붙인다. 관리자 동작(승인·사용 중지·토큰 재설정)과 서버 꺼짐을 시험에서 바꾼다 |
 | `test_crash_recovery_e4.py` | E-13(무결성, 강제 종료 복구) 시험 자리. 아직 비어 있다 |
 
 - 서버의 등록·토큰 수령·heartbeat 라우트(I-02~I-04)가 아직 없어 가짜 서버를 쓴다(heartbeat 처리 서비스는 S-26). 라우트가 생기면 실제 서버 앱(`create_app`)을 붙이는 시험을 더한다.
-- 아직 없는 동작은 `xfail(strict=True)`로 남긴다. 구현되면 시험이 XPASS로 실패하므로 표시를 지우면 된다(지금: ISS-130 heartbeat의 `stale_warning_days` 저장).
+- 아직 없는 동작은 `xfail(strict=True)`로 남긴다. 구현되면 시험이 XPASS로 실패하므로 표시를 지우면 된다(ISS-130 경고 기간 저장은 구현해 표시를 지웠다).
 - 확인 스레드 대신 `ConnectionMonitor._check_once()`를 한 번씩 불러 시간에 기대지 않는다.
 
 ## 다음에 더할 자동 통합 시험 (후보)

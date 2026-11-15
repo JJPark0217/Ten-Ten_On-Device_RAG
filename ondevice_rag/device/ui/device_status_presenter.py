@@ -60,7 +60,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
 from ondevice_rag.device.models import DeviceStatusView, LinkStatus
-from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
+from ondevice_rag.device.storage.device_settings_repository import STALE_WARNING_DAYS_MAX, DeviceSettingsRepository
 from ondevice_rag.ragcore.domain.enums import OperatingMode, ResourceLevel
 from ondevice_rag.ragcore.domain.objects import ResourceSnapshot
 
@@ -72,7 +72,7 @@ STALE_WARNING_DAYS_DEFAULT = 7          # 6.7절 초기값. 서버가 heartbeat�
 # 시계가 synced_at보다 이만큼까지 이르면 재부팅 뒤 늦은 시계로 본다. 최소 경고 기간(1일)보다 길게 잡지 않는다
 # (그 안쪽의 음수 경과 시간은 경고 기간을 넘을 수 없어서, 경과 시간 비교만으로 판단해도 되기 때문이다)
 CLOCK_BEHIND_TOLERANCE = timedelta(days=1)
-_MAX_WARNING_DAYS = 36500               # 100년. 이보다 크면 깨진 값으로 본다(timedelta 범위도 넘지 않게)
+_MAX_WARNING_DAYS = STALE_WARNING_DAYS_MAX   # 100년. 이보다 크면 깨진 값으로 본다(timedelta 범위도 넘지 않게). 저장 쪽과 같은 값
 
 _KEYS = ["db_version", "applied_level", "synced_at", "stale_warning_days"]
 

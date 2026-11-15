@@ -1179,3 +1179,82 @@ def test_real_https_with_other_pinned_cert_is_detected(tmp_path):
         client.close()
         thread.join(timeout=5)
         httpd.server_close()
+
+
+
+# ---------------------------------------------------------------- 오래된 DB 경고 기간 저장 (D-08, ISS-130)
+
+class _SettingsWithDays(_Settings):
+    """stale_warning_days까지 읽고 쓰는 View 흉내. fail_writes번은 쓰기가 실패한다(DB 잠김)."""
+
+    def __init__(self, *args, days=None, fail_writes=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._days = days
+        self._fail_writes = fail_writes
+        self.days_writes: list[int] = []
+
+    @property
+    def stale_warning_days(self):
+        return self._days
+
+    @stale_warning_days.setter
+    def stale_warning_days(self, value) -> None:
+        if self._fail_writes:
+            self._fail_writes -= 1
+            raise sqlite3.OperationalError("database is locked")
+        self._days = value
+        self.days_writes.append(value)
+
+
+def _reply_days(days) -> HeartbeatReply:
+    return _reply().model_copy(update={"stale_warning_days": days})
+
+
+def test_heartbeat의_경고_기간이_바뀌면_저장하고_같으면_다시_쓰지_않는다():
+    settings = _SettingsWithDays(days=7)
+    monitor = _monitor(settings, _Api(_reply_days(14), _reply_days(14), _reply_days(30)))
+    for _ in range(3):
+        monitor._check_once()
+    assert settings.days_writes == [14, 30]
+    assert monitor.current().reachable
+
+
+def test_범위_밖_경고_기간은_저장하지_않고_값마다_한_번만_경고(caplog):
+    settings = _SettingsWithDays(days=7)
+    monitor = _monitor(settings, _Api(_reply_days(0), _reply_days(0), _reply_days(36501), _reply_days(14)))
+    caplog.set_level(logging.WARNING, logger="ondevice_rag.device.runtime.connection_monitor")
+    for _ in range(4):
+        monitor._check_once()
+    assert settings.days_writes == [14]
+    warned = [r.getMessage() for r in caplog.records if "stale_warning_days=" in r.getMessage()]
+    assert len(warned) == 2 and "=0" in warned[0] and "=36501" in warned[1]
+    assert monitor.current().reachable                     # 연결 판정은 그대로
+
+
+def test_경고_기간_저장이_실패하면_한_번만_크게_남기고_다음_확인에서_다시_저장(caplog):
+    settings = _SettingsWithDays(days=7, fail_writes=2)
+    monitor = _monitor(settings, _Api(_reply_days(14), _reply_days(14), _reply_days(14)))
+    caplog.set_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor")
+    for _ in range(3):
+        monitor._check_once()
+    assert settings.days_writes == [14]
+    loud = [r for r in caplog.records if r.levelno >= logging.ERROR and "경고 기간" in r.getMessage()]
+    assert len(loud) == 1
+    assert monitor.current().reachable and monitor.current().device_status is ACTIVE
+
+
+def test_경고_기간_속성이_없는_settings면_건너뛴다(caplog):
+    monitor = _monitor(_Settings(), _Api(_reply_days(14)))
+    caplog.set_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor")
+    monitor._check_once()                                  # 예전 모양 settings: 오류 없이 연결만 판정
+    assert monitor.current().reachable
+    assert not [r for r in caplog.records if "경고 기간" in r.getMessage()]   # 저장을 시도조차 하지 않는다
+
+
+def test_오프라인_고정_중에도_서버가_알려_준_경고_기간은_저장한다():
+    settings = _SettingsWithDays(days=7)
+    monitor = _monitor(settings, _Api(_reply_days(14)))
+    monitor.pause()
+    monitor._check_once()
+    assert settings.days_writes == [14]                    # 상태 저장(_save_status)과 같다
+    assert monitor.current().reachable is False            # 연결 상태는 반영하지 않는다
