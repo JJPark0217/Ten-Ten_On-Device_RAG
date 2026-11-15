@@ -1,9 +1,10 @@
 """단말기용 API (상세설계서 8.1절·8.2절).
 
-지금은 단말기 등록 요청 1개(I-02)와 내부망 질의 3개(I-05~I-07)가 있다. 토큰 수령·heartbeat·동기화·오프라인 이력
-API(I-03·I-04, I-08~I-11)는 각 담당이 같은 router에 더한다.
+지금은 단말기 등록 요청(I-02)·토큰 수령(I-03)과 내부망 질의 3개(I-05~I-07)가 있다. heartbeat·동기화·오프라인 이력
+API(I-04, I-08~I-11)는 각 담당이 같은 router에 더한다.
 
 - POST   /api/v1/devices/register  등록 요청 → 200 {status}                       (I-02, 토큰 인증 없음)
+- POST   /api/v1/devices/{device_id}/credential  토큰 수령 → 200 {status, device_token}  (I-03, 토큰 인증 없음)
 - POST   /api/v1/queries           질문 제출 → 202 {job_id}                       (I-05)
 - GET    /api/v1/queries/{job_id}  진행 단계와 결과 → {status, stage, result}     (I-06)
 - DELETE /api/v1/queries/{job_id}  작업 취소 → 204                              (I-07)
@@ -25,11 +26,19 @@ API(I-03·I-04, I-08~I-11)는 각 담당이 같은 router에 더한다.
 reg_secret이면 401 TOKEN_INVALID(message "등록 비밀값이 일치하지 않습니다."로 토큰 거절과 구분, 8.1절). DB 잠금 대기가 끝나면
 {"detail": …} 503, 그 밖의 DB 오류는 500이다. 요청마다 새 연결을 열고 닫는다. reg_secret·해시·이름은 로그에 남기지 않는다.
 
+토큰 수령(I-03): 인증이 없다(reg_secret이 자격). 등록되지 않은 device_id는 404 NOT_FOUND, reg_secret 불일치는 401
+TOKEN_INVALID(message "등록 비밀값이 일치하지 않습니다."), 형식 오류는 422 INVALID_INPUT이다. 누가 토큰을 받는지는 전부
+DeviceRegistryService.issue_credential이 정하고 여기서는 다시 판정하지 않는다. DB 쓰기 잠금은 CREDENTIAL_DB_WAIT_S(0.5초)만
+기다린다(단말기의 일반 수령 제한 시간 10초·복구 12초보다 한참 짧게. 서버가 늦게 토큰을 저장하면 단말기는 이미 끊어 토큰을 잃는다).
+응답에는 Cache-Control: no-store를 붙이고, 토큰·reg_secret·해시는 로그에 남기지 않는다.
+
+두 인증 없는 라우트(I-02·I-03)는 본문이 MAX_OPEN_BODY_BYTES(16KiB)를 넘으면 읽지 않고 413 INVALID_INPUT으로 거절한다.
+
 요청 본문은 인증한 뒤에 검사한다(토큰 없는 요청은 본문과 상관없이 401). 본문 오류는 {code, message} 형식의
 422 INVALID_INPUT이다. 다만 JSON으로 읽을 수 없는 본문은 FastAPI가 먼저 기본 형식 422로 거절한다.
 
 {code, message} 형식이 아닌 응답(ErrorCode에 해당 코드가 없음): 인증기나 질의 작업판이 조립되지 않았거나(S-40 전)
-서버를 끄는 중이면 503, 한 단말기의 진행 작업이 상한에 닿으면 429 ({"detail": …}).
+서버를 끄는 중이면 503, 토큰 수령에서 DB 쓰기 잠금 대기가 끝났거나 DB 경로가 조립되지 않았어도 503, 한 단말기의 진행 작업이 상한에 닿으면 429 ({"detail": …}).
 """
 from __future__ import annotations
 
@@ -39,10 +48,15 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
+from ondevice_rag.ragcore.database import connect_database
 from ondevice_rag.ragcore.domain import api_paths
 from ondevice_rag.ragcore.domain.api_schemas import (
+    CredentialRequest,
+    CredentialResponse,
+    ErrorResponse,
     QueryJobResponse,
     QueryResultBody,
     QuerySubmitRequest,
@@ -52,13 +66,56 @@ from ondevice_rag.ragcore.domain.api_schemas import (
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
 from ondevice_rag.server.api.device_auth import authenticate_device, error_response
-from ondevice_rag.server.devices.device_registry_service import DeviceRegistryService, RegistrationSecretMismatch
+from ondevice_rag.server.devices.device_registry_service import (
+    DeviceNotRegistered,
+    DeviceRegistryService,
+    RegistrationSecretMismatch,
+)
 from ondevice_rag.server.devices.device_token_verifier import DeviceEndpoint
 from ondevice_rag.server.query.query_job_board import InvalidQuery, TooManyQueries
 
 logger = logging.getLogger(__name__)
 
+# 토큰 없이 부르는 라우트(I-02·I-03)의 본문 상한. 정상 본문은 device_id 36자·이름 64자·reg_secret 512자 이하이며 JSON
+# \uXXXX 이스케이프(비BMP는 12바이트)를 모두 써도 7KB 안이다.
+MAX_OPEN_BODY_BYTES = 16 * 1024
+# 토큰 수령의 DB 쓰기 잠금 대기. 단말기 일반 수령 제한 시간(10초)·복구(12초)보다 한참 짧아야 한다(모듈 머리말).
+CREDENTIAL_DB_WAIT_S = 0.5
+
+
+class _BoundedBodyRoute(APIRoute):
+    """본문이 MAX_OPEN_BODY_BYTES를 넘으면 FastAPI가 읽기 전에 413으로 거절하는 라우트(인증 없는 라우트용).
+
+    Content-Length가 크면 바로 거절하고, 없거나 거짓인 요청(chunked)은 읽다가 넘는 순간 멈춘다. 읽은 본문은
+    Request에 보관해 FastAPI가 같은 값을 다시 쓴다.
+    """
+
+    def get_route_handler(self):
+        inner = super().get_route_handler()
+
+        async def handler(request: Request) -> Response:
+            too_large = error_response(
+                413, ErrorCode.INVALID_INPUT, f"요청 본문이 너무 큽니다(최대 {MAX_OPEN_BODY_BYTES}바이트)."
+            )
+            declared = request.headers.get("content-length")
+            if declared is not None and declared.isdigit() and int(declared) > MAX_OPEN_BODY_BYTES:
+                return too_large
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_OPEN_BODY_BYTES:
+                    return too_large
+                chunks.append(chunk)
+            request._body = b"".join(chunks)
+            return await inner(request)
+
+        return handler
+
+
 router = APIRouter()
+# 인증 없는 라우트는 여기에 단다. 파일 맨 아래에서 router에 합친다(include_router가 라우트 종류를 그대로 옮긴다).
+_open_router = APIRouter(route_class=_BoundedBodyRoute)
 
 
 def _job_board(request: Request) -> Any:
@@ -84,15 +141,15 @@ def _is_db_busy(exc: sqlite3.OperationalError) -> bool:
     return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED)
 
 
-@router.post(api_paths.DEVICE_REGISTER, response_model=RegisterResponse)
+@_open_router.post(api_paths.DEVICE_REGISTER, response_model=RegisterResponse)
 def register_device(request: Request, body: Any = Body(None)) -> Any:
     """등록 요청(I-02). 토큰이 없는 라우트라 인증하지 않는다. 같은 device_id·reg_secret의 재요청은 현재 상태를 돌려준다.
 
     알려진 한계(설계서에 정해진 것이 없어 이번에는 구현하지 않았다. 이슈로 다룬다)
-    - 서버: 요청 제한이 없다. 내부망의 누구나 PENDING 행을 계속 만들 수 있고, 본문 크기 제한도 없다. 등록 때 보낸
-      device_name이 관리자 승인 화면에 그대로 보여 다른 단말기 이름을 사칭해 승인을 유도할 수 있다. 요청이 몰리면
-      스레드풀과 DB 쓰기 잠금을 차지해 heartbeat(2초 제한)가 늦어질 수 있다. 완화 후보: PENDING 개수 상한, 본문
-      크기 제한, 승인 화면에 등록 시각·device_id 일부를 함께 표시.
+    - 서버: 요청 제한이 없다(본문 크기만 MAX_OPEN_BODY_BYTES로 막았다). 내부망의 누구나 PENDING 행을 계속 만들 수
+      있고, 등록 때 보낸 device_name이 관리자 승인 화면에 그대로 보여 다른 단말기 이름을 사칭해 승인을 유도할 수
+      있다. 요청이 몰리면 스레드풀과 DB 쓰기 잠금을 차지해 heartbeat(2초 제한)가 늦어질 수 있다. 완화 후보: PENDING
+      개수 상한, 승인 화면에 등록 시각·device_id 일부를 함께 표시.
     - 단말기(D-15·D-16): 이 라우트의 401(등록 비밀값 불일치)을 받으면 DeviceIdentityStore가 등록 완료로 기록하지
       않고, ConnectionMonitor가 이를 "서버가 단말기 토큰을 받지 않는다"(_TOKEN_REJECTED_NOTE)로 안내한 채 5초마다 다시
       등록을 보낸다. 그때마다 아래 불일치 warning이 서버 로그에 쌓인다. message("등록 비밀값이 일치하지 않습니다.")로
@@ -128,6 +185,63 @@ def register_device(request: Request, body: Any = Body(None)) -> Any:
             connection.close()
     logger.info("단말기 등록 요청: device_id=%s status=%s", payload.device_id, status.value)
     return RegisterResponse(status=status)
+
+
+@_open_router.post(
+    api_paths.DEVICE_CREDENTIAL,
+    response_model=CredentialResponse,
+    responses={
+        401: {"model": ErrorResponse, "description": "등록 비밀값 불일치(TOKEN_INVALID)"},
+        404: {"model": ErrorResponse, "description": "등록되지 않은 단말기(NOT_FOUND)"},
+        413: {"model": ErrorResponse, "description": "본문이 너무 큼(INVALID_INPUT)"},
+        422: {"model": ErrorResponse, "description": "형식 오류(INVALID_INPUT)"},
+        503: {"description": "DB 쓰기 잠금 대기 초과 또는 서버 조립 전. {detail}"},
+    },
+)
+def pickup_credential(device_id: str, request: Request, body: Any = Body(None)) -> Any:
+    """토큰 수령(I-03). 토큰이 없는 라우트라 인증하지 않는다(reg_secret이 자격).
+
+    누가 토큰을 받는지는 서비스 issue_credential이 정한다. 토큰 원문은 승인 뒤 첫 수령 응답에만 한 번 실린다.
+    동기 def라 스레드풀에서 돈다(SQLite가 블로킹이다).
+
+    알려진 한계: commit은 됐는데 응답이 단말기에 닿지 못하면 토큰을 잃는다(관리자 재설정으로 푼다). 비밀값 불일치
+    요청 제한이 없다(reg_secret은 32자 이상 무작위라 추측은 어렵다). 404와 401이 device_id 존재 여부를 알려 주나
+    설계서(8.1절)가 요구한 구분이고 device_id는 추측하기 어려운 UUID다.
+    """
+    db_path = getattr(request.app.state, "database_path", None)
+    if db_path is None:
+        raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
+    try:
+        payload = CredentialRequest.model_validate(body)
+    except ValidationError as exc:
+        return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
+    connection = None
+    try:
+        # 연결을 여는 중의 BUSY도 아래 503 판정을 거치도록 try 안에서 연다.
+        connection = connect_database(db_path, timeout=CREDENTIAL_DB_WAIT_S, check_same_thread=False)
+        reply = DeviceRegistryService(connection).issue_credential(device_id, payload.reg_secret)
+    except UnicodeError:               # ValueError의 하위. 입력 문자·위치가 문구에 실리므로 고정 문구를 쓴다
+        return error_response(422, ErrorCode.INVALID_INPUT, _NOT_ENCODABLE)
+    except ValueError as exc:          # 서비스가 만든 입력 오류 문구(입력값 자체는 없다). DB의 깨진 status도 여기로 온다
+        return error_response(422, ErrorCode.INVALID_INPUT, str(exc))
+    except DeviceNotRegistered:
+        return error_response(404, ErrorCode.NOT_FOUND, "등록되지 않은 단말기입니다.")
+    except RegistrationSecretMismatch:
+        # 틀린 비밀값 요청이 반복되면 로그가 쌓이므로 info로 둔다
+        logger.info("토큰 수령 거절(등록 비밀값 불일치): device_id=%s", device_id)
+        return error_response(401, ErrorCode.TOKEN_INVALID, _REGISTER_SECRET_MISMATCH)
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.warning("토큰 수령을 DB 잠금 때문에 처리하지 못했습니다: device_id=%s", device_id)
+        raise HTTPException(status_code=503, detail="서버가 바빠 토큰 수령을 처리하지 못했습니다.") from None
+    finally:
+        if connection is not None:
+            connection.close()
+    logger.info(
+        "토큰 수령: device_id=%s status=%s token_issued=%s", device_id, reply.status.value, reply.device_token is not None
+    )
+    return JSONResponse(reply.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
 
 @router.post(api_paths.QUERIES, status_code=202, response_model=QuerySubmitResponse)
@@ -178,3 +292,6 @@ def cancel_query_job(job_id: str, request: Request) -> Response:
     if not _job_board(request).cancel(job_id, device):
         return error_response(404, ErrorCode.NOT_FOUND, "질의 작업이 없거나 보관 시간이 지났습니다.")
     return Response(status_code=204)
+
+
+router.include_router(_open_router)
