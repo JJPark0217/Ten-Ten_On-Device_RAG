@@ -3,7 +3,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime
 import logging
+import re
 import time
+import unicodedata
 import uuid
 
 from ..domain.enums import (AbstainReason, FinalProcessingMode, OperatingMode,
@@ -59,7 +61,9 @@ class QueryPipeline:
         self.expander = expander or rules_expander or SynonymQueryExpander()
         terms = rule_bundle.get("measured_terms") if rule_bundle else None
         self.consistency_checker = consistency_checker or ChunkConsistencyChecker(
-            numeric_extractor=NumericFactExtractor(known_terms=terms))
+            numeric_extractor=NumericFactExtractor(
+                known_terms=terms,
+                qualifier_groups=rule_bundle.get("numeric_qualifier_groups") if rule_bundle else None))
         self.answer_generator = answer_generator or AnswerGenerator(
             k_by_mode=mode_settings.get("k") or {}, tokens_by_mode=mode_settings.get("max_tokens") or {})
         self.abstain_responder = abstain_responder or AbstainResponder()
@@ -128,13 +132,28 @@ class QueryPipeline:
                 ctx.risk = self.risk_assessor.assess(question, ctx.query_vector)
             with self._stage(ctx, "retrieve_1", on_stage, cancel_requested):
                 ctx.first = self.retriever.retrieve(ctx.query_vector, ctx.meta, scope)
-            if not ctx.first.hits:
+            # A missing first result is not always final: for an unknown
+            # code, the expanded SAFE retrieval may find its real manual.
+            # Do not guess an answer when both searches are empty.
+            if not ctx.first.hits and not ctx.meta.unknown_codes:
                 return self._finish_abstain(ctx, AbstainReason.NO_RESULT)
-            with self._stage(ctx, "confidence", on_stage, cancel_requested):
-                ctx.confidence = self.confidence_evaluator.evaluate(ctx.first.hits)
+            if ctx.first.hits:
+                with self._stage(ctx, "confidence", on_stage, cancel_requested):
+                    ctx.confidence = self.confidence_evaluator.evaluate(ctx.first.hits)
             with self._stage(ctx, "decide", on_stage, cancel_requested):
-                ctx.decided_mode = self.mode_selector.select_mode(
-                    ctx.risk.final_level, ctx.confidence.level, resource.level if resource else None)
+                if ctx.first.hits:
+                    ctx.decided_mode = self.mode_selector.select_mode(
+                        ctx.risk.final_level, ctx.confidence.level, resource.level if resource else None)
+                else:
+                    # Confidence cannot be evaluated on an empty hit list.
+                    ctx.decided_mode = ProcessingMode.SAFE
+                # Codes absent from the first evidence force SAFE regardless
+                # of risk or confidence, including when the first list is empty.
+                missing = tuple(code for code in ctx.meta.unknown_codes
+                                if not self._code_in_chunks(code, ctx.first.hits))
+                if missing:
+                    ctx.decided_mode = ProcessingMode.SAFE
+                    ctx.decision_reason = "UNKNOWN_CODE_MISSING_IN_FIRST_EVIDENCE"
             if ctx.decided_mode is ProcessingMode.ABSTAIN:
                 return self._finish_abstain(ctx, AbstainReason.LOW_CONFIDENCE)
             evidence = ctx.first.hits
@@ -159,6 +178,13 @@ class QueryPipeline:
             logger.exception("Query failed")
             return self._finish_failed(ctx, error)
 
+    @staticmethod
+    def _code_in_chunks(code, hits):
+        text_code = unicodedata.normalize("NFC", code)
+        pattern = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(text_code) +
+                             r"(?![A-Za-z0-9_-])", re.IGNORECASE)
+        return any(pattern.search(unicodedata.normalize("NFC", hit.text)) for hit in hits)
+
     def _run_safe_path(self, ctx, scope, on_stage=None, cancel_requested=None):
         with self._stage(ctx, "expand_retrieve_2", on_stage, cancel_requested):
             expanded = self.expander.expand(ctx.question)
@@ -180,6 +206,15 @@ class QueryPipeline:
             ctx.abstain = self.abstain_responder.build_notice(result.reason,
                 {"equipment_candidates": result.equipment_candidates,
                  "conflicts": result.conflicts, "evidence": ctx.second.hits})
+            return None
+        # If an unknown model/code remains absent even in expanded SAFE
+        # evidence, answering from a *different* known model is unsafe.
+        # Multi-equipment evidence was already handled above as ambiguous.
+        missing = tuple(code for code in ctx.meta.unknown_codes
+                        if not self._code_in_chunks(code, ctx.second.hits))
+        if missing:
+            ctx.abstain = self.abstain_responder.build_notice(
+                AbstainReason.NO_RESULT, {"evidence": ctx.second.hits})
             return None
         return ctx.second.hits
 

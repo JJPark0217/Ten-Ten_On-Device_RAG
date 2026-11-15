@@ -7,7 +7,7 @@ from ..domain.objects import QueryMeta
 
 _VERSION = re.compile(r"(?<![\w.])(?:v\s*|버전\s*|version\s*)(\d+(?:\.\d+)*)\b", re.IGNORECASE)
 _VERSION_SUFFIX = re.compile(r"(?<!\d)(\d+(?:\.\d+)*)\s*판\b")
-# An explicit model code should not be treated as an unspecified device.
+# Alphanumeric tokens can be alarms, sensors or standards, not only models.
 _EQUIPMENT_ID = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z]{2,}[ _-]?\d+[A-Za-z0-9_-]*)(?![A-Za-z0-9_-])")
 _KOREAN_EQUIPMENT_ID = re.compile(
     r"(?:펌프|모터|압축기|밸브)\s*\d+\s*(?:호기|호|번)|"
@@ -42,18 +42,31 @@ class QueryMetadataExtractor:
                     found.append((match.start(), match.end(), str(official)))
         return found
 
-    def unresolved_equipment(self, question: str) -> tuple[str, ...]:
-        """Return unknown model codes or several different named devices."""
-        text = unicodedata.normalize("NFC", question)
-        known = self._found_equipment(text)
-        candidates = [(match.start(), match.end(), match.group(1)) for match in _EQUIPMENT_ID.finditer(text)
-                      if not re.match(r"[A-Za-z]+", match.group(1)).group().casefold() in _NON_EQUIPMENT_PREFIXES]
+    def _unknown_codes(self, text: str, known) -> tuple[str, ...]:
+        candidates = [
+            (match.start(), match.end(), match.group(1))
+            for match in _EQUIPMENT_ID.finditer(text)
+            if re.match(r"[A-Za-z]+", match.group(1)).group().casefold()
+            not in _NON_EQUIPMENT_PREFIXES
+        ]
         candidates.extend((match.start(), match.end(), match.group())
                           for match in _KOREAN_EQUIPMENT_ID.finditer(text))
-        unknown = [raw for start_at, end_at, raw in candidates
-                   if not any(start <= start_at and end_at <= end for start, end, _ in known)]
+        # A token mentioned inside a recognized official name or alias is
+        # not unknown. In particular, the aliases for MEP-803A include 803A.
+        return tuple(dict.fromkeys(raw for start_at, end_at, raw in candidates
+                                   if not any(start <= start_at and end_at <= end
+                                              for start, end, _ in known)))
+
+    def unresolved_equipment(self, question: str) -> tuple[str, ...]:
+        """Backward-compatible diagnostic for codes and multiple known models.
+
+        This is NOT a list to pass into the vector-store equipment filter.
+        """
+        text = unicodedata.normalize("NFC", question)
+        known = self._found_equipment(text)
+        unknown = self._unknown_codes(text, known)
         if unknown:
-            return tuple(dict.fromkeys(unknown))
+            return unknown
         names = tuple(dict.fromkeys(official for _, _, official in known))
         return names if len(names) > 1 else ()
 
@@ -64,9 +77,7 @@ class QueryMetadataExtractor:
         known = self._found_equipment(text)
         # Longest official alias wins when several aliases refer to one device.
         found_equipment = max(known, key=lambda item: item[1] - item[0])[2] if known else None
-        unresolved = self.unresolved_equipment(text)
-        if unresolved and not known:
-            # Keep the identifier so direct retriever calls cannot use another device.
-            found_equipment = unresolved[0]
+        unknown_codes = self._unknown_codes(text, known)
         words = tuple(term for term in self.measured_terms if unicodedata.normalize("NFC", term) in text)
-        return QueryMeta(equipment=found_equipment, version=version, measured_terms=tuple(dict.fromkeys(words)))
+        return QueryMeta(equipment=found_equipment, version=version,
+                         measured_terms=tuple(dict.fromkeys(words)), unknown_codes=unknown_codes)

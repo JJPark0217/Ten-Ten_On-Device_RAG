@@ -90,7 +90,7 @@ def test_m1_same_two_values_in_two_documents_not_false_conflict():
     from dataclasses import replace
     b = replace(a, doc_id=2, doc_name='매뉴얼 B', chunk_id='2-00001')
     facts = NumericFactExtractor().extract_facts(a.text, ('압력',))
-    assert [(f.value, f.context) for f in facts] == [(100, ''), (150, '경보')]
+    assert [(f.value, f.context) for f in facts] == [(100, '운전값'), (150, '경보값')]
     assert ChunkConsistencyChecker().check((a, b), QueryMeta(measured_terms=('압력',))).passed
 
 
@@ -138,7 +138,7 @@ def test_i1_cancellation_is_per_run_not_shared_state(tmp_path):
     with pytest.raises(GenerationCancelled):
         pipeline.run('점검', scope(), cancel_requested=lambda: True)
     assert pipeline.run('점검', scope(), cancel_requested=lambda: False).status is QueryStatus.ANSWERED
-    rows = [json.loads(line) for line in next((tmp_path / 'logs').glob('query-*.jsonl')).read_text().splitlines()]
+    rows = [json.loads(line) for line in next((tmp_path / 'logs').glob('query-*.jsonl')).read_text(encoding='utf-8').splitlines()]
     assert [row['cancelled'] for row in rows] == [True, False]
 
 
@@ -206,7 +206,7 @@ def test_l7_memory_sample_does_not_use_lifetime_highwater(monkeypatch):
 
 def test_l9_dev_requirements_cover_runtime_dependencies():
     repo = Path(__file__).resolve().parents[3]
-    requirements = (repo/'dev/requirements.txt').read_text().lower()
+    requirements = (repo/'dev/requirements.txt').read_text(encoding='utf-8').lower()
     for dependency in ('chromadb', 'sentence-transformers', 'scikit-learn'):
         assert dependency in requirements
 

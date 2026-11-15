@@ -22,6 +22,13 @@ def load_rules(file_path: str | Path) -> dict:
             raise ValueError(f"{name} must be an object")
     if not isinstance(data.get("measured_terms", []), list):
         raise ValueError("measured_terms must be a list")
+    groups = data.get("numeric_qualifier_groups", {})
+    if not isinstance(groups, dict) or any(
+        not isinstance(group, str) or not isinstance(words, list) or
+        not all(isinstance(word, str) and word.strip() for word in words)
+        for group, words in groups.items()
+    ):
+        raise ValueError("numeric_qualifier_groups must map group names to string lists")
     return data
 
 

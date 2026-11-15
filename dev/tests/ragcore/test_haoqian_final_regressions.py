@@ -20,20 +20,20 @@ from ondevice_rag.ragcore.safe.synonym_query_expander import SynonymQueryExpande
 from .test_haoqian_hardening import _chunk, FakeEmbedder, FakeEngine, FakeStore, _scope
 
 
-def test_conflicting_second_value_is_not_ignored():
+def test_unmatched_values_on_both_sides_are_a_conflict():
     a = _chunk(1, "A", "압력 10 kPa; 압력 20 kPa")
-    b = _chunk(2, "B", "압력 10 kPa")
+    b = _chunk(2, "B", "압력 10 kPa; 압력 30 kPa")
     result = ChunkConsistencyChecker().check((a, b), QueryMeta(measured_terms=("압력",)))
     assert result.reason is AbstainReason.VALUE_CONFLICT
-    assert sorted(v.value for v in result.conflicts[0].values) == [10, 20]
+    assert sorted(v.value for v in result.conflicts[0].values) == [20, 30]
     assert {v.doc_name for v in result.conflicts[0].values} == {"A", "B"}
 
 
 def test_different_values_within_one_document_only_are_not_cross_doc_conflicts():
     a = _chunk(1, "A", "압력 10 kPa; 압력 20 kPa")
     b = _chunk(2, "B", "압력 10 kPa; 압력 20 kPa")
-    # Two different operating cases still need manual context; this checker is conservative.
-    assert not ChunkConsistencyChecker().check((a, b), QueryMeta(measured_terms=("압력",))).passed
+    # Identical sets in two manuals are not contradictory, even with two values.
+    assert ChunkConsistencyChecker().check((a, b), QueryMeta(measured_terms=("압력",))).passed
     assert ChunkConsistencyChecker().check((a,), QueryMeta(measured_terms=("압력",))).passed
 
 
@@ -57,10 +57,12 @@ def test_identify_unknown_or_ambiguous_equipment(question, expected):
 
 def test_unknown_identifier_is_not_silently_dropped():
     extractor = QueryMetadataExtractor({"PUMP-01": []})
-    assert extractor.extract("PUMP-99 과열").equipment == "PUMP-99"
+    meta = extractor.extract("PUMP-99 과열")
+    assert meta.equipment is None
+    assert meta.unknown_codes == ("PUMP-99",)
 
 
-def test_pipeline_rejects_unknown_device_before_search(tmp_path):
+def test_pipeline_checks_unknown_device_after_search_not_as_filter(tmp_path):
     store = FakeStore([_chunk(1, "A", "PUMP-01 압력 10 kPa", equipment="PUMP-01")])
     pipeline = QueryPipeline(embedder=FakeEmbedder(), vector_store=store,
                              engine=FakeEngine(), log_writer=QueryLogWriter(tmp_path))
@@ -70,8 +72,12 @@ def test_pipeline_rejects_unknown_device_before_search(tmp_path):
     assert result.abstain.reason is AbstainReason.NO_RESULT
     assert store.calls != []
     saved = json.loads(next((tmp_path / "logs").glob("query-*.jsonl")).read_text(encoding="utf-8"))
-    assert saved["meta"]["equipment"] == "PUMP-99"
+    assert saved["meta"]["equipment"] is None
+    assert saved["meta"]["unknown_codes"] == ["PUMP-99"]
+    assert saved["mode"]["decided_mode"] == "SAFE"
+    assert saved["mode"]["decision_reason"] == "UNKNOWN_CODE_MISSING_IN_FIRST_EVIDENCE"
     assert saved["risk"]["final_level"] == "HIGH"
+    assert all("equipment" not in json.dumps(call) for call in store.calls)
 
 
 def _risk_model():

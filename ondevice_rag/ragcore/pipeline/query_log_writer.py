@@ -56,6 +56,7 @@ class QueryLogWriter:
                 "operating_mode": _jsonable(ctx.operating_mode), "switched_to_offline": ctx.switched_to_offline,
                 "risk": risk, "confidence": confidence, "resource": _jsonable(ctx.resource),
                 "mode": {"decided_mode": _jsonable(ctx.decided_mode), "processing_mode": _jsonable(ctx.processing_mode),
+                         "decision_reason": getattr(ctx, "decision_reason", None),
                          "abstain_reason": _jsonable(ctx.abstain.reason if ctx.abstain else None)},
                 "retrieval": retrieval, "evidence": [{key: getattr(hit, key) for key in
                                                       ("doc_name", "version", "page", "section")} for hit in ctx.evidence],
