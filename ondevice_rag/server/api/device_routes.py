@@ -86,7 +86,18 @@ def _is_db_busy(exc: sqlite3.OperationalError) -> bool:
 
 @router.post(api_paths.DEVICE_REGISTER, response_model=RegisterResponse)
 def register_device(request: Request, body: Any = Body(None)) -> Any:
-    """등록 요청(I-02). 토큰이 없는 라우트라 인증하지 않는다. 같은 device_id·reg_secret의 재요청은 현재 상태를 돌려준다."""
+    """등록 요청(I-02). 토큰이 없는 라우트라 인증하지 않는다. 같은 device_id·reg_secret의 재요청은 현재 상태를 돌려준다.
+
+    알려진 한계(설계서에 정해진 것이 없어 이번에는 구현하지 않았다. 이슈로 다룬다)
+    - 서버: 요청 제한이 없다. 내부망의 누구나 PENDING 행을 계속 만들 수 있고, 본문 크기 제한도 없다. 등록 때 보낸
+      device_name이 관리자 승인 화면에 그대로 보여 다른 단말기 이름을 사칭해 승인을 유도할 수 있다. 요청이 몰리면
+      스레드풀과 DB 쓰기 잠금을 차지해 heartbeat(2초 제한)가 늦어질 수 있다. 완화 후보: PENDING 개수 상한, 본문
+      크기 제한, 승인 화면에 등록 시각·device_id 일부를 함께 표시.
+    - 단말기(D-15·D-16): 이 라우트의 401(등록 비밀값 불일치)을 받으면 DeviceIdentityStore가 등록 완료로 기록하지
+      않고, ConnectionMonitor가 이를 "서버가 단말기 토큰을 받지 않는다"(_TOKEN_REJECTED_NOTE)로 안내한 채 5초마다 다시
+      등록을 보낸다. 그때마다 아래 불일치 warning이 서버 로그에 쌓인다. message("등록 비밀값이 일치하지 않습니다.")로
+      토큰 거절과 구분할 수 있으나 단말기는 message를 보지 않는다.
+    """
     connect = getattr(request.app.state, "db_connection", None)
     if connect is None:
         raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
