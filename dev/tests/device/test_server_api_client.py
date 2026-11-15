@@ -672,3 +672,40 @@ def _catch(fn):
         fn()
     except Exception as e:  # noqa: BLE001
         return e
+
+
+def test_재시도할_때마다_토큰을_다시_읽는다():
+    token = ["old"]
+    seen = []
+
+    def handler(req):
+        seen.append(req.headers["authorization"])
+        if len(seen) == 1:
+            token[0] = "new"   # 첫 실패 뒤 토큰 복구가 끝났다고 가정
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json=HEARTBEAT_JSON)
+
+    client = ServerApiClient(
+        "https://server.test", token_provider=lambda: token[0],
+        transport=httpx.MockTransport(handler), sleep=lambda s: None,
+    )
+    get_heartbeat(client, retry=RETRY_IDEMPOTENT)
+    assert seen == ["Bearer old", "Bearer new"]
+
+
+def test_재시도_도중_토큰이_사라지면_보내지_않고_TOKEN_INVALID():
+    token = ["old"]
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        token[0] = None
+        raise httpx.ConnectError("refused")
+
+    client = ServerApiClient(
+        "https://server.test", token_provider=lambda: token[0],
+        transport=httpx.MockTransport(handler), sleep=lambda s: None,
+    )
+    with pytest.raises(ServerApiError) as e:
+        get_heartbeat(client, retry=RETRY_IDEMPOTENT)
+    assert e.value.code is ErrorCode.TOKEN_INVALID and len(calls) == 1

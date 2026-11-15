@@ -208,9 +208,9 @@ class ServerApiClient:
         전송 실패(ServerUnreachable·ServerTimeout)만 retry 정책대로 다시 보낸다. 서버가 응답을 준 오류는 재시도하지 않는다.
         정책을 다 쓰고도 실패하면 마지막 예외를 그대로 올린다.
         """
-        headers = self._auth_headers() if auth else {}
         attempt = 0
         while True:
+            headers = self._auth_headers() if auth else {}   # 시도마다 읽는다: 재시도 사이에 토큰이 복구됐으면 새 토큰을 쓴다
             try:
                 response = self._send_once(method, path, headers, timeout, params, body)
                 break
