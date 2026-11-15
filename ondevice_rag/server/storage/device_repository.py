@@ -1,4 +1,4 @@
-"""devices 테이블 저장소 (상세설계서 v3 5.5절, 7.2절).
+"""devices 테이블 저장소 (상세설계서 v4.1 5.5절, 7.2절).
 
 규칙
 - 연결은 생성자로 받고 commit/rollback은 호출자가 한다(상태 변경은 한 건마다 커밋).
@@ -113,28 +113,37 @@ class DeviceRepository:
         return record, created
 
     def approve(self, device_id: str, device_name: str, access_level: int) -> bool:
-        """ACTIVE로 바꾸고 이름·등급을 정한다.
+        """PENDING·SUSPENDED 단말기를 ACTIVE로 바꾸고 이름·등급을 정한다.
 
         토큰이 아직 없으면 credential_pickup_pending=1, 이미 있으면(사용 중지 후 재승인) 기존
         토큰을 그대로 쓰도록 0으로 둔다. wipe_required는 건드리지 않는다.
+        이미 ACTIVE인 단말기는 바꾸지 않는다(이름·등급이 조용히 덮어써지지 않게. 등급 변경은 set_access_level).
+        없는 단말기와 이미 ACTIVE인 단말기는 모두 False이므로 구분이 필요하면 호출자가 get으로 확인한다.
         """
         _check_level(access_level)
         cursor = self._connection.execute(
             """UPDATE devices
                SET status = 'ACTIVE', device_name = ?, access_level = ?,
                    credential_pickup_pending = CASE WHEN device_token_hash IS NULL THEN 1 ELSE 0 END
-               WHERE device_id = ?""",
+               WHERE device_id = ? AND status IN ('PENDING', 'SUSPENDED')""",
             (device_name, access_level, device_id),
         )
         return cursor.rowcount == 1
 
     def claim_credential(self, device_id: str, token_hash: str) -> bool:
-        """토큰 해시 저장과 수령 대기 해제를 한 문장으로 처리한다. 동시에 불러도 한 번만 True."""
+        """토큰 해시 저장과 수령 대기 해제를 한 문장으로 처리한다. 동시에 불러도 한 번만 True.
+
+        ACTIVE이면서 수령 대기인 단말기가 대상이다. 예외로 SUSPENDED이면서 수령 대기이고 삭제 지시가 남은
+        (wipe_required=1) 단말기도 받는다. 토큰을 재설정한 뒤 사용 중지하면 이 상태가 되는데, 토큰이 없으면
+        heartbeat가 401이라 삭제 지시를 영영 받지 못하기 때문이다. 사용 중지 단말기의 토큰은 heartbeat와 삭제
+        완료 보고에만 쓸 수 있다(DeviceTokenVerifier). 삭제 지시가 없는 사용 중지 단말기는 받지 못한다.
+        """
         if not token_hash:
             raise ValueError("token_hash가 비어 있습니다.")
         cursor = self._connection.execute(
             """UPDATE devices SET device_token_hash = ?, credential_pickup_pending = 0
-               WHERE device_id = ? AND status = 'ACTIVE' AND credential_pickup_pending = 1""",
+               WHERE device_id = ? AND credential_pickup_pending = 1
+                 AND (status = 'ACTIVE' OR (status = 'SUSPENDED' AND wipe_required = 1))""",
             (token_hash, device_id),
         )
         return cursor.rowcount == 1
@@ -150,10 +159,16 @@ class DeviceRepository:
 
     # ---- 상태 변경 ----
     def set_access_level(self, device_id: str, access_level: int) -> bool:
+        """ACTIVE 단말기의 권한 등급을 바꾼다. applied_level·토큰·삭제 지시는 건드리지 않는다.
+
+        없는 단말기, ACTIVE가 아닌 단말기(승인 때 정하므로), 이미 같은 등급인 단말기는 모두 False이므로
+        구분이 필요하면 호출자가 get으로 확인한다. 등급이 NULL인 ACTIVE 행(비정상)은 `IS NOT` 덕에 고쳐진다.
+        """
         _check_level(access_level)
         cursor = self._connection.execute(
-            "UPDATE devices SET access_level = ? WHERE device_id = ?",
-            (access_level, device_id),
+            """UPDATE devices SET access_level = ?
+               WHERE device_id = ? AND status = 'ACTIVE' AND access_level IS NOT ?""",
+            (access_level, device_id, access_level),
         )
         return cursor.rowcount == 1
 

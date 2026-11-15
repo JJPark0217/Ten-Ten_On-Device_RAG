@@ -46,7 +46,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 
-from ondevice_rag.device.remote.server_api_client import TIMEOUT_HEARTBEAT, ServerApiClient
+from ondevice_rag.device.remote.server_api_client import ServerApiClient
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository, parse_bool
 from ondevice_rag.device.models import ServerApiError
 from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse
@@ -54,9 +54,13 @@ from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 logger = logging.getLogger(__name__)
 
-# 토큰 복구 요청의 제한 시간(초). 연결 확인 스레드에서 heartbeat 뒤에 보내므로 heartbeat와 같은 값을 쓴다.
-# 단말기가 먼저 끊으면 서버가 이미 commit한 새 토큰을 잃으므로 너무 짧게 하지 않는다.
-RECOVERY_TIMEOUT_S = TIMEOUT_HEARTBEAT
+# 토큰 복구 요청의 제한 시간(초). 서버는 다른 쓰기로 바쁘면 DB 쓰기 잠금을 최대 10초(server/main.py의
+# connect_database timeout) 기다린 뒤 새 토큰을 저장한다. 단말기가 그보다 먼저 끊으면 서버만 새 토큰을
+# 저장하고 단말기는 그 토큰을 잃어 token_rejected가 이어지므로(PR #32 검토 2번) 서버 대기보다 길게 둔다.
+# 토큰 읽기(token)는 잠금을 쓰지 않아 질문 처리는 막히지 않는다. 확인 스레드는 daemon이라 stop()은
+# 3초 안에 끝나지 않으면 경고만 남긴다.
+SERVER_DB_LOCK_WAIT_S = 10.0
+RECOVERY_TIMEOUT_S = SERVER_DB_LOCK_WAIT_S + 2.0
 
 # device_settings의 key
 KEY_DEVICE_ID = "device_id"

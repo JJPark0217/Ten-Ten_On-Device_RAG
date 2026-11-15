@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from datetime import datetime
 
 import pytest
@@ -127,6 +128,20 @@ def test_claim_credential_blocked_when_suspended_before_pickup(repo):
     assert repo.get("d1").device_token_hash is None
 
 
+def test_claim_credential_allowed_when_suspended_with_wipe_pending(repo):
+    _active(repo)
+    repo.claim_credential("d1", "tok")
+    repo.record_sync_complete("d1", 2, 5, False)
+    repo.reset_credential("d1")
+    repo.suspend("d1")
+    rec = repo.get("d1")
+    assert rec.status == "SUSPENDED" and rec.wipe_required and rec.credential_pickup_pending
+    assert repo.claim_credential("d1", "tok2") is True
+    assert repo.claim_credential("d1", "tok3") is False
+    rec = repo.get("d1")
+    assert rec.device_token_hash == "tok2" and rec.credential_pickup_pending is False and rec.status == "SUSPENDED"
+
+
 def test_claim_credential_race_across_connections(tmp_path, schema_sql):
     """서로 다른 두 연결이 동시에 수령해도 한 번만 성공한다."""
     path = tmp_path / "s.db"
@@ -171,10 +186,52 @@ def test_set_access_level(repo):
     _active(repo, level=1)
     assert repo.set_access_level("d1", 3) is True
     assert repo.get("d1").access_level == 3
+    assert repo.set_access_level("d1", 3) is False           # 같은 등급
     assert repo.set_access_level("nope", 3) is False
     with pytest.raises(ValueError):
         repo.set_access_level("d1", 9)
+    with pytest.raises(ValueError):
+        repo.set_access_level("d1", True)
     assert repo.get("d1").access_level == 3
+
+
+def test_set_access_level_requires_active_and_changes_nothing_else(repo):
+    repo.register("p1", "n", "h")
+    assert repo.set_access_level("p1", 2) is False          # PENDING: 등급은 승인 때 정한다
+    assert repo.get("p1").access_level is None
+    _active(repo, "d2", level=1)
+    repo.claim_credential("d2", "tok")
+    repo.suspend("d2")
+    before = repo.get("d2")
+    assert repo.set_access_level("d2", 3) is False          # SUSPENDED
+    assert repo.get("d2") == before
+    _active(repo, "d3", level=1)
+    before = repo.get("d3")
+    assert repo.set_access_level("d3", 2) is True
+    assert repo.get("d3") == replace(before, access_level=2)   # 다른 열은 그대로
+
+
+def test_set_access_level_fixes_active_row_with_null_level(repo, conn):
+    _active(repo, level=1)
+    conn.execute("UPDATE devices SET access_level = NULL WHERE device_id = 'd1'")
+    assert repo.set_access_level("d1", 1) is True            # NULL IS NOT 1
+    assert repo.get("d1").access_level == 1
+
+
+def test_set_access_level_changes_only_the_given_device(repo):
+    _active(repo, "d1", level=1)
+    _active(repo, "d2", level=1)
+    other = repo.get("d2")
+    assert repo.set_access_level("d1", 3) is True             # 같은 상태의 다른 ACTIVE 단말기가 있어도 한 행만
+    assert repo.get("d1").access_level == 3
+    assert repo.get("d2") == other
+
+
+def test_set_access_level_rejects_none(repo):
+    _active(repo, level=2)
+    with pytest.raises(ValueError):
+        repo.set_access_level("d1", None)                     # ACTIVE 단말기의 등급을 NULL로 비울 수 없다
+    assert repo.get("d1").access_level == 2
 
 
 def test_suspend_with_token_requires_wipe_and_keeps_token(repo):

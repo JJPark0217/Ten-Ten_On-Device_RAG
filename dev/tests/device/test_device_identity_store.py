@@ -629,8 +629,8 @@ def test_재설정_뒤_복구하면_새_토큰으로_바꾸고_저장한다(conn
     assert reply is not None and reply.status.value == "ACTIVE" and reply.device_token == "tok-2"
     assert store.token == "tok-2"
     assert saved_settings(connect)["device_token"] == "tok-2"
-    assert rserver.calls == [("credential", RECOVERY_TIMEOUT_S)]   # 등록은 다시 보내지 않고, 짧은 제한 시간
-    assert RECOVERY_TIMEOUT_S == 2.0
+    assert rserver.calls == [("credential", RECOVERY_TIMEOUT_S)]   # 등록은 다시 보내지 않고, 서버 DB 대기보다 긴 제한 시간
+    assert RECOVERY_TIMEOUT_S == 12.0 and RECOVERY_TIMEOUT_S > 10.0   # 서버 DB 잠금 대기(10초)보다 길어야 새 토큰을 잃지 않는다
 
 
 def test_복구한_토큰은_재시작해도_이어_쓰고_서버에_묻지_않는다(connect, rserver):

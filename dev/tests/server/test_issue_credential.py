@@ -135,6 +135,77 @@ def test_suspended_after_pickup_returns_suspended(service, conn, repo):
     assert reply.status == DeviceStatus.SUSPENDED and reply.device_token is None
 
 
+# ---- 재설정 뒤 사용 중지 (PR #32 검토 1번) ----
+def _reset_then_suspend(service, conn, repo, synced=True):
+    """수령 → (동기화 기록) → 토큰 재설정 → 사용 중지. 단말기는 옛 토큰을 잃은 채 로컬 데이터를 가진다."""
+    _register(service, conn, approve=True)
+    service.issue_credential(DID, SECRET)
+    if synced:
+        assert repo.record_sync_complete(DID, 2, 5, False)
+    assert repo.reset_credential(DID)
+    assert repo.suspend(DID)
+    conn.commit()
+
+
+def test_reset_then_suspended_with_wipe_pending_gets_token(service, conn, repo):
+    _reset_then_suspend(service, conn, repo)
+    rec = repo.get(DID)
+    assert rec.status == "SUSPENDED" and rec.wipe_required and rec.credential_pickup_pending
+    assert rec.device_token_hash is None
+    reply = service.issue_credential(DID, SECRET)
+    assert reply.status == DeviceStatus.SUSPENDED and reply.device_token
+    rec = repo.get(DID)
+    assert rec.device_token_hash == hash_credential(reply.device_token)
+    assert rec.credential_pickup_pending is False and rec.wipe_required and rec.status == "SUSPENDED"
+    again = service.issue_credential(DID, SECRET)                       # 한 번만
+    assert again.status == DeviceStatus.SUSPENDED and again.device_token is None
+
+
+def test_reset_then_suspended_without_local_data_gets_no_token(service, conn, repo):
+    _reset_then_suspend(service, conn, repo, synced=False)             # 동기화한 적이 없어 지울 것이 없다
+    assert repo.get(DID).wipe_required is False
+    reply = service.issue_credential(DID, SECRET)
+    assert reply.status == DeviceStatus.SUSPENDED and reply.device_token is None
+    assert repo.get(DID).device_token_hash is None
+
+
+def test_token_from_suspended_pickup_works_for_heartbeat_and_wipe_report_only(service, conn, repo):
+    from ondevice_rag.server.devices.device_token_verifier import (
+        DeviceEndpoint,
+        DeviceSuspended,
+        DeviceTokenVerifier,
+    )
+
+    _reset_then_suspend(service, conn, repo)
+    token = service.issue_credential(DID, SECRET).device_token
+    verifier = DeviceTokenVerifier(conn)
+    assert verifier.authenticate(token, DeviceEndpoint.HEARTBEAT).device_id == DID
+    assert verifier.authenticate(token, DeviceEndpoint.WIPE_REPORT).device_id == DID
+    with pytest.raises(DeviceSuspended):
+        verifier.authenticate(token, DeviceEndpoint.QUERY)
+    seq = repo.get(DID).wipe_seq
+    assert repo.record_sync_complete(DID, None, None, True, wipe_seq=seq)   # 삭제 완료까지 간다
+    assert repo.get(DID).wipe_required is False
+
+
+def test_reapproval_after_suspended_pickup_keeps_the_token(service, conn, repo):
+    _reset_then_suspend(service, conn, repo)
+    token = service.issue_credential(DID, SECRET).device_token
+    repo.approve(DID, "재승인", 2)
+    conn.commit()
+    rec = repo.get(DID)
+    assert rec.status == "ACTIVE" and rec.credential_pickup_pending is False
+    assert rec.device_token_hash == hash_credential(token)
+    assert service.issue_credential(DID, SECRET).device_token is None
+
+
+def test_suspended_pickup_still_checks_secret(service, conn, repo):
+    _reset_then_suspend(service, conn, repo)
+    with pytest.raises(RegistrationSecretMismatch):
+        service.issue_credential(DID, OTHER_SECRET)
+    assert repo.get(DID).device_token_hash is None
+
+
 # ---- 거절 ----
 def test_unregistered_device_raises_not_registered(service, conn):
     with pytest.raises(DeviceNotRegistered):
