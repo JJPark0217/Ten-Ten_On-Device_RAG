@@ -257,6 +257,12 @@ class ConnectionMonitor:
             elif error.code is ErrorCode.TOKEN_INVALID:
                 self._failed(error, logging.ERROR, _TOKEN_REJECTED_NOTE)
                 return
+            elif error.status == 503:
+                # 서버가 DB 잠금 때문에 잠시 못 받았다(서버 I-04: 본문은 {detail}뿐이라 code가 없다). 서버가 꺼진
+                # 것처럼 흔한 일시 장애라 DEBUG로 남긴다. 연속 실패 수·끊김 판정은 그대로 센다. 500 같은 다른 5xx는
+                # 서버 문제를 가리지 않도록 WARNING이다.
+                self._failed(error, logging.DEBUG)
+                return
             else:
                 self._failed(error, logging.WARNING)
                 return
