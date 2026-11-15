@@ -1113,3 +1113,27 @@ def test_main_logs_unexpected_errors(monkeypatch, caplog):
     assert m.main([]) == 1
     (record,) = [r for r in caplog.records if "예기치 않게 멈췄습니다" in r.getMessage()]
     assert record.exc_info[0] is RuntimeError
+
+
+# ---- single_file (고정 인증서 폴더에서 파일 고르기. 변이 시험 보강)
+
+
+def test_single_file_ignores_subdirectories_named_like_certificates(tmp_path):
+    (tmp_path / "dir.pem").mkdir()
+    only = tmp_path / "server.pem"
+    only.write_text("x", encoding="utf-8")
+    assert m.single_file(tmp_path, (".pem", ".crt"), "고정 인증서") == only
+    only.unlink()
+    with pytest.raises(ValueError, match="0개"):          # 하위 폴더만 있으면 인증서가 없는 것이다
+        m.single_file(tmp_path, (".pem", ".crt"), "고정 인증서")
+
+
+def test_single_file_matches_suffix_case_insensitively(tmp_path):
+    upper = tmp_path / "SERVER.PEM"
+    upper.write_text("x", encoding="utf-8")
+    assert m.single_file(tmp_path, (".pem", ".crt"), "고정 인증서") == upper
+
+
+def test_single_file_missing_path_message(tmp_path):
+    with pytest.raises(FileNotFoundError, match="경로가 없습니다"):
+        m.single_file(tmp_path / "none", (".pem",), "고정 인증서")
