@@ -54,9 +54,11 @@ from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
 logger = logging.getLogger(__name__)
 
-# 토큰 복구 요청의 제한 시간(초). 서버는 다른 쓰기로 바쁘면 DB 쓰기 잠금을 최대 10초(server/main.py의
-# connect_database timeout) 기다린 뒤 새 토큰을 저장한다. 단말기가 그보다 먼저 끊으면 서버만 새 토큰을
-# 저장하고 단말기는 그 토큰을 잃어 token_rejected가 이어지므로(PR #32 검토 2번) 서버 대기보다 길게 둔다.
+# 토큰 복구 요청의 제한 시간(초). 서버가 토큰을 저장한 뒤 단말기가 먼저 끊으면 단말기는 그 토큰을 잃어
+# token_rejected가 이어진다(PR #32 검토 2번). 그래서 서버의 DB 쓰기 잠금 대기보다 제한 시간이 길어야 한다.
+# 서버의 대기는 라우트마다 다르다: 토큰 수령(/credential, I-03)은 0.5초(device_routes.CREDENTIAL_DB_WAIT_S)라
+# 이 제한 시간보다 한참 짧고, 등록(/register)은 server/main.py의 connect_database 기본 10초다. 아래 값은
+# 가장 긴 10초 기준을 그대로 둔 여유 있는 값이다(일반 수령의 제한 시간은 ServerApiClient.TIMEOUT_DEFAULT 10초).
 # 토큰 읽기(token)는 잠금을 쓰지 않아 질문 처리는 막히지 않는다. 확인 스레드는 daemon이라 stop()은
 # 3초 안에 끝나지 않으면 경고만 남긴다.
 SERVER_DB_LOCK_WAIT_S = 10.0
