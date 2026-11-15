@@ -1,8 +1,9 @@
 """단말기용 API (상세설계서 8.1절·8.2절).
 
-지금은 내부망 질의 3개만 있다(체크리스트 I-05~I-07). 등록·heartbeat·동기화·오프라인 이력 API(I-02~I-04, I-08~I-11)는
-각 담당이 같은 router에 더한다.
+지금은 단말기 등록 요청 1개(I-02)와 내부망 질의 3개(I-05~I-07)가 있다. 토큰 수령·heartbeat·동기화·오프라인 이력
+API(I-03·I-04, I-08~I-11)는 각 담당이 같은 router에 더한다.
 
+- POST   /api/v1/devices/register  등록 요청 → 200 {status}                       (I-02, 토큰 인증 없음)
 - POST   /api/v1/queries           질문 제출 → 202 {job_id}                       (I-05)
 - GET    /api/v1/queries/{job_id}  진행 단계와 결과 → {status, stage, result}     (I-06)
 - DELETE /api/v1/queries/{job_id}  작업 취소 → 204                              (I-07)
@@ -20,6 +21,10 @@
 작업은 낸 단말기만 조회·취소할 수 있다. 다른 단말기의 job_id는 없는 작업과 같게 404 NOT_FOUND로 답한다.
 조회할 때 단말기의 현재 등급이 검색 등급보다 낮으면 FAILED로 답한다(QueryJobBoard 문서).
 
+등록 요청(I-02): 인증이 없다. 본문(RegisterRequest) 오류와 서비스의 입력 오류는 422 INVALID_INPUT, 같은 device_id에 다른
+reg_secret이면 401 TOKEN_INVALID(message "등록 비밀값이 일치하지 않습니다."로 토큰 거절과 구분, 8.1절). DB 잠금 대기가 끝나면
+{"detail": …} 503, 그 밖의 DB 오류는 500이다. 요청마다 새 연결을 열고 닫는다. reg_secret·해시·이름은 로그에 남기지 않는다.
+
 요청 본문은 인증한 뒤에 검사한다(토큰 없는 요청은 본문과 상관없이 401). 본문 오류는 {code, message} 형식의
 422 INVALID_INPUT이다. 다만 JSON으로 읽을 수 없는 본문은 FastAPI가 먼저 기본 형식 422로 거절한다.
 
@@ -29,6 +34,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
@@ -41,9 +47,12 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     QueryResultBody,
     QuerySubmitRequest,
     QuerySubmitResponse,
+    RegisterRequest,
+    RegisterResponse,
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
 from ondevice_rag.server.api.device_auth import authenticate_device, error_response
+from ondevice_rag.server.devices.device_registry_service import DeviceRegistryService, RegistrationSecretMismatch
 from ondevice_rag.server.devices.device_token_verifier import DeviceEndpoint
 from ondevice_rag.server.query.query_job_board import InvalidQuery, TooManyQueries
 
@@ -63,6 +72,51 @@ def _body_error(exc: ValidationError) -> str:
     first = exc.errors()[0] if exc.errors() else {}
     where = ".".join(str(part) for part in first.get("loc", ())) or "본문"
     return f"요청 본문이 올바르지 않습니다: {where}: {first.get('msg', '형식 오류')}"
+
+
+_SQLITE_BUSY, _SQLITE_LOCKED = 5, 6   # 확장 코드(517 등)는 & 0xFF로 이 값이 된다
+_REGISTER_SECRET_MISMATCH = "등록 비밀값이 일치하지 않습니다."
+_NOT_ENCODABLE = "UTF-8로 나타낼 수 없는 문자가 있습니다."
+
+
+def _is_db_busy(exc: sqlite3.OperationalError) -> bool:
+    """다른 쓰기가 잠금을 쥐어 기다리다 포기한 오류인지(BUSY·LOCKED)."""
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED)
+
+
+@router.post(api_paths.DEVICE_REGISTER, response_model=RegisterResponse)
+def register_device(request: Request, body: Any = Body(None)) -> Any:
+    """등록 요청(I-02). 토큰이 없는 라우트라 인증하지 않는다. 같은 device_id·reg_secret의 재요청은 현재 상태를 돌려준다."""
+    connect = getattr(request.app.state, "db_connection", None)
+    if connect is None:
+        raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
+    try:
+        payload = RegisterRequest.model_validate(body)
+    except ValidationError as exc:
+        return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
+    connection = None
+    try:
+        connection = connect()
+        status = DeviceRegistryService(connection).request_registration(
+            payload.device_id, payload.device_name, payload.reg_secret
+        )
+    except RegistrationSecretMismatch:
+        logger.warning("단말기 등록 요청 거절(등록 비밀값 불일치): device_id=%s", payload.device_id)
+        return error_response(401, ErrorCode.TOKEN_INVALID, _REGISTER_SECRET_MISMATCH)
+    except UnicodeError:               # ValueError의 하위. stdlib 문구에 비밀값 위치·문자가 실리므로 고정 문구를 쓴다
+        return error_response(422, ErrorCode.INVALID_INPUT, _NOT_ENCODABLE)
+    except ValueError as exc:          # 서비스가 직접 만든 입력 오류 문구(입력값 자체는 없다)
+        return error_response(422, ErrorCode.INVALID_INPUT, str(exc))
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.warning("단말기 등록 요청을 DB 잠금 때문에 처리하지 못했습니다")
+        raise HTTPException(status_code=503, detail="서버가 바빠 등록을 처리하지 못했습니다.") from None
+    finally:
+        if connection is not None:
+            connection.close()
+    logger.info("단말기 등록 요청: device_id=%s status=%s", payload.device_id, status.value)
+    return RegisterResponse(status=status)
 
 
 @router.post(api_paths.QUERIES, status_code=202, response_model=QuerySubmitResponse)
