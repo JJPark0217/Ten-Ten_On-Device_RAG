@@ -103,3 +103,14 @@ def test_real_native_errors_reach_logging(caplog):
     errors = [r.getMessage() for r in caplog.records if r.name == NATIVE_LOGGER and r.levelno == logging.ERROR]
     assert any("invalid token" in message for message in errors), errors
     assert engine.generate(PROMPT, OPTIONS).text  # 오류 뒤에도 계속 쓸 수 있다
+
+
+def test_real_count_tokens_matches_library_tokenizer():
+    # C-30 count_tokens(ISS-161): 실제 토크나이저와 같은 수를 돌려주고, BOS를 세지 않는다
+    engine = _load()
+    bos = engine._llama.token_bos()
+    for text in (PROMPT, "압력 100 kPa를 넘으면 경보"):
+        with_bos = engine._llama.tokenize(text.encode("utf-8"), add_bos=True, special=False)
+        expected = len(with_bos) - (1 if with_bos and with_bos[0] == bos else 0)   # BOS만 뺀 수
+        assert engine.count_tokens(text) == expected > 0
+    assert engine.count_tokens("") == 0

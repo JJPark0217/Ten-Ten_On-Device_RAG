@@ -612,3 +612,46 @@ def test_from_path_logs_load_summary_at_info(tmp_path, fake_llama_cpp, caplog):
     [summary] = [r for r in caplog.records if r.name == engine_module.__name__ and r.levelno == logging.INFO]
     assert "qwen2.5-1.5b-instruct-q4_k_m.gguf" in summary.getMessage()
     assert "스레드 3" in summary.getMessage()
+
+
+# ---------------------------------------------------------------- C-30 토큰 세기 (ISS-161)
+
+class _TokenizingLlama(_FakeLlama):
+    """llama_cpp.Llama.tokenize 흉내: UTF-8 바이트 하나를 토큰 하나로 센다. 받은 인자를 기록한다."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.tokenize_calls: list[tuple[bytes, bool, bool]] = []
+
+    def tokenize(self, text: bytes, add_bos: bool = True, special: bool = False) -> list[int]:
+        self.tokenize_calls.append((text, add_bos, special))
+        return list(text) + ([1] if add_bos else [])
+
+
+def test_count_tokens_uses_model_tokenizer_without_bos_or_special():
+    llama = _TokenizingLlama()
+    engine = _engine(llama)
+    assert engine.count_tokens("압력") == len("압력".encode("utf-8"))      # BOS를 세지 않는다
+    assert llama.tokenize_calls == [("압력".encode("utf-8"), False, False)]
+
+
+def test_count_tokens_empty_text_is_zero_without_calling_tokenizer():
+    llama = _TokenizingLlama()
+    assert _engine(llama).count_tokens("") == 0
+    assert llama.tokenize_calls == []
+
+
+def test_count_tokens_rejects_non_text():
+    with pytest.raises(TypeError):
+        _engine(_TokenizingLlama()).count_tokens(b"bytes")
+
+
+def test_count_tokens_does_not_wait_for_generation_lock():
+    # 생성 잠금을 잡고 있는 동안에도 토큰 세기는 막히지 않는다(어휘만 읽는다)
+    engine = _engine(_TokenizingLlama())
+    with engine._lock:
+        result: list[int] = []
+        worker = threading.Thread(target=lambda: result.append(engine.count_tokens("abc")))
+        worker.start()
+        worker.join(timeout=2)
+        assert not worker.is_alive() and result == [3]     # 잠금을 쥔 채로 끝났는지 본다
