@@ -1,11 +1,12 @@
 """단말기용 API (상세설계서 8.1절·8.2절).
 
-지금은 단말기 등록 요청(I-02)·토큰 수령(I-03)·heartbeat(I-04)와 내부망 질의 3개(I-05~I-07)가 있다. 동기화·오프라인 이력
-API(I-08~I-11)는 각 담당이 같은 router에 더한다.
+지금은 단말기 등록 요청(I-02)·토큰 수령(I-03)·heartbeat(I-04)·동기화 완료 보고(I-11)와 내부망 질의 3개(I-05~I-07)가
+있다. 동기화 계획·내려받기·오프라인 이력 API(I-08~I-10)는 각 담당이 같은 router에 더한다.
 
 - POST   /api/v1/devices/register  등록 요청 → 200 {status}                       (I-02, 토큰 인증 없음)
 - POST   /api/v1/devices/{device_id}/credential  토큰 수령 → 200 {status, device_token}  (I-03, 토큰 인증 없음)
 - GET    /api/v1/devices/me/heartbeat  연결 확인 → 200 HeartbeatReply                    (I-04)
+- POST   /api/v1/sync/complete     동기화·전체 삭제 완료 보고 → 204                      (I-11)
 - POST   /api/v1/queries           질문 제출 → 202 {job_id}                       (I-05)
 - GET    /api/v1/queries/{job_id}  진행 단계와 결과 → {status, stage, result}     (I-06)
 - DELETE /api/v1/queries/{job_id}  작업 취소 → 204                              (I-07)
@@ -38,9 +39,13 @@ INVALID_INPUT이다. 인증 뒤에 단말기가 없어졌으면(DeviceNotRegiste
 요청마다 새 연결을 열고 닫으며(연결·읽기 대기는 HEARTBEAT_DB_WAIT_S, 단말기 제한 시간 2초보다 짧게) 응답에 Cache-Control: no-store를
 붙인다. DB 잠금 대기가 끝나면 503({"detail": …}, code 없음. 503은 모든 단말기 라우트가 같은 형식이다).
 
+동기화 완료 보고(I-11): endpoint는 본문의 wiped로 정한다(true면 WIPE_REPORT, SUSPENDED도 허용. false면 SYNC_REPORT). 그래서 이
+라우트만 **본문을 먼저 검사하고 인증한다**(토큰·본문이 둘 다 틀리면 422). 기록했든 무시했든 204이고, 본문 오류와 서비스의
+입력 오류는 422 INVALID_INPUT, DB 잠금 대기(10초)가 끝나면 {"detail": …} 503이다. 요청마다 새 연결을 열고 닫는다.
+
 두 인증 없는 라우트(I-02·I-03)는 본문이 MAX_OPEN_BODY_BYTES(16KiB)를 넘으면 읽지 않고 413 INVALID_INPUT으로 거절한다.
 
-요청 본문은 인증한 뒤에 검사한다(토큰 없는 요청은 본문과 상관없이 401). 본문 오류는 {code, message} 형식의
+요청 본문은 인증한 뒤에 검사한다(토큰 없는 요청은 본문과 상관없이 401. 동기화 완료 보고 I-11만 예외). 본문 오류는 {code, message} 형식의
 422 INVALID_INPUT이다. 다만 JSON으로 읽을 수 없는 본문은 FastAPI가 먼저 기본 형식 422로 거절한다.
 
 {code, message} 형식이 아닌 응답(ErrorCode에 해당 코드가 없음): 인증기나 질의 작업판이 조립되지 않았거나(S-40 전)
@@ -71,6 +76,7 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     QuerySubmitResponse,
     RegisterRequest,
     RegisterResponse,
+    SyncCompleteRequest,
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
 from ondevice_rag.server.api.device_auth import authenticate_device, error_response, token_invalid_response
@@ -91,6 +97,8 @@ MAX_OPEN_BODY_BYTES = 16 * 1024
 CREDENTIAL_DB_WAIT_S = 0.5
 # heartbeat의 연결·읽기 단계 DB 대기. 단말기 heartbeat 제한 시간(2초)보다 짧아야 하고, 쓰기 단계는 서비스가 따로 1초로 줄인다.
 HEARTBEAT_DB_WAIT_S = 0.5
+# 동기화 완료 보고(I-11)의 DB 대기. 기본값(10초)과 같다. 보고는 멱등이라 단말기가 먼저 끊어도 다시 보내면 되므로 줄이지 않는다.
+SYNC_REPORT_DB_WAIT_S = 10.0
 
 
 class _BoundedBodyRoute(APIRoute):
@@ -299,6 +307,64 @@ def device_heartbeat(request: Request) -> Any:
         if connection is not None:
             connection.close()
     return JSONResponse(reply.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+
+@router.post(
+    api_paths.SYNC_COMPLETE,
+    status_code=204,
+    responses={
+        401: {"model": ErrorResponse, "description": "단말기 토큰 거절(TOKEN_INVALID)"},
+        403: {"model": ErrorResponse, "description": "사용 중지 단말기의 동기화 보고(DEVICE_SUSPENDED)"},
+        422: {"model": ErrorResponse, "description": "본문 형식 오류(INVALID_INPUT)"},
+        503: {"description": "DB 잠금 대기 초과 또는 서버 조립 전. {detail}"},
+    },
+)
+def report_sync_complete(request: Request, body: Any = Body(None)) -> Response:
+    """동기화 완료 보고(I-11). wiped=true면 사용 중지 단말기의 전체 삭제 완료 보고다.
+
+    endpoint(WIPE_REPORT/SYNC_REPORT)가 본문의 wiped에 달려 있어 본문을 먼저 검사하고 인증한다. 그래서 토큰도 틀리고
+    본문도 틀린 요청은 401이 아니라 422가 먼저 나간다(의도된 한계. device_auth.py 머리말). 기록 여부(낡은·중복·삭제
+    지시 중·사용 중지·없는 단말기의 보고는 무시)는 DeviceRegistryService.record_sync_complete가 정하고, 어느 쪽이든
+    204다(멱등). doc_count는 저장하지 않아 버린다. 요청마다 새 연결을 열고 닫으며 성공 로그는 서비스가 남긴다.
+
+    알려진 한계: 순서 번호가 없어 늦게 온 옛 보고가 최신 기록을 덮을 수 있다(서비스 문서). 무시된 보고도 204라 단말기는
+    성공으로 안다(삭제는 heartbeat의 wipe_required로 이어진다). DB 잠금은 기본 대기(10초)만큼 기다린다: 보고는 멱등이고
+    못 보내면 단말기가 다시 보낸다(wiped=false는 보류 보고 재전송, wiped=true는 heartbeat의 삭제 지시로 다시 지우고 보고).
+    """
+    try:
+        payload = SyncCompleteRequest.model_validate(body)
+    except ValidationError as exc:
+        return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
+    device = authenticate_device(
+        request, DeviceEndpoint.WIPE_REPORT if payload.wiped else DeviceEndpoint.SYNC_REPORT
+    )
+    if isinstance(device, JSONResponse):
+        return device
+    db_path = getattr(request.app.state, "database_path", None)
+    if db_path is None:
+        raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
+    connection = None
+    try:
+        # 연결을 여는 중의 BUSY도 아래 503 판정을 거치도록 try 안에서 연다.
+        connection = connect_database(db_path, timeout=SYNC_REPORT_DB_WAIT_S, check_same_thread=False)
+        DeviceRegistryService(connection).record_sync_complete(
+            device.device_id,
+            db_version=payload.db_version,
+            applied_level=payload.applied_level,
+            wiped=payload.wiped,
+            wipe_seq=payload.wipe_seq,
+        )
+    except ValueError as exc:          # 서비스가 만든 입력 오류 문구(범위 밖 db_version·applied_level·wipe_seq)
+        return error_response(422, ErrorCode.INVALID_INPUT, str(exc))
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.warning("동기화 완료 보고를 DB 잠금 때문에 처리하지 못했습니다: device_id=%s", device.device_id)
+        raise HTTPException(status_code=503, detail="서버가 바빠 동기화 완료 보고를 처리하지 못했습니다.") from None
+    finally:
+        if connection is not None:
+            connection.close()
+    return Response(status_code=204)
 
 
 @router.post(api_paths.QUERIES, status_code=202, response_model=QuerySubmitResponse)
