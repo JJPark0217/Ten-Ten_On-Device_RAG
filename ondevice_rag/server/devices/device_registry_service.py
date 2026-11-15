@@ -1,4 +1,4 @@
-"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v4.1 5.5절). 지금은 S-21 request_registration, S-22 approve, S-23 issue_credential, S-24 change_access_level, 토큰 재설정 reset_credential, S-25 suspend가 있다.
+"""단말기 등록·승인·토큰 발급 서비스 (상세설계서 v4.1 5.5절). 지금은 S-21 request_registration, S-22 approve, S-23 issue_credential, S-24 change_access_level, 토큰 재설정 reset_credential, S-25 suspend, S-26 record_heartbeat, S-27 record_sync_complete가 있다.
 
 규칙
 - 인스턴스는 요청 하나가 쓰는 연결 하나에 묶인다(요청마다 새로 만든다). 연결은
@@ -6,6 +6,10 @@
 - 공개 메서드 하나가 트랜잭션 하나다. 성공하면 commit, 예외면 rollback한 상태로 돌아온다.
   같은 연결에 다른 쓰기를 이어 붙이려면 이 점을 전제로 해야 한다. 열린 트랜잭션이 있는 연결로 부르면
   호출자의 미커밋 쓰기까지 지우게 되므로 RuntimeError로 거부한다.
+  예외: record_heartbeat는 읽기 트랜잭션(직접 BEGIN, rollback으로 닫음)과 last_seen_at 쓰기 트랜잭션 두 개를
+  차례로 쓴다. 쓰기는 busy_timeout을 짧게 두고, 잠금 대기 실패(SQLITE_BUSY)는 기록만 건너뛰고 응답을 돌려준다.
+  어느 경로든 돌아올 때 열린 트랜잭션은 없고 busy_timeout은 원래 값이다. 읽기 트랜잭션을 연 채 쓰면 SQLite가
+  기다리지 않고 바로 BUSY를 내므로 반드시 닫는다.
 - 비밀값 원문과 해시는 로그·예외 메시지에 넣지 않는다.
 """
 from __future__ import annotations
@@ -18,12 +22,20 @@ import sqlite3
 import uuid
 from typing import Protocol
 
-from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse
+from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse, HeartbeatQuery, HeartbeatReply
 from ondevice_rag.ragcore.domain.enums import DeviceStatus
 from ondevice_rag.server.devices.credential_hash import hash_credential
+from ondevice_rag.server.devices.device_token_verifier import DeviceIdentity
 from ondevice_rag.server.storage.device_repository import DeviceRepository
+from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
+from ondevice_rag.server.sync.db_version_ledger import DbVersionLedger
 
 logger = logging.getLogger(__name__)
+
+HEARTBEAT_LAST_SEEN_WAIT_MS = 1000   # last_seen_at 쓰기가 잠금을 기다리는 최대 시간. 단말기 heartbeat 제한 시간(2초)보다 짧게
+STALE_WARNING_DAYS_DEFAULT = 7       # 설계서 6.7절 초기값. 단말기 presenter 기본값과 같다
+STALE_WARNING_DAYS_MAX = 36500
+_SQLITE_BUSY = 5                     # 확장 코드(BUSY_SNAPSHOT=517 등)는 & 0xFF로 이 값이 된다
 
 REG_SECRET_MIN_LENGTH = 32     # 단말기는 secrets.token_hex(32) = 64자를 보낸다. 솔트 없는 해시의 전제를 지키는 하한
 REG_SECRET_MAX_LENGTH = 512
@@ -92,6 +104,23 @@ def _check_access_level(access_level: object) -> int:
     if access_level not in (1, 2, 3):
         raise ValueError("access_level은 1, 2, 3 중 하나여야 합니다.")
     return access_level
+
+
+def _stale_warning_days(raw: object) -> int:
+    """server_settings 값을 일수로. 행이 없으면(None, 설정을 쓰는 코드가 없어 기본 상태) 초기값, int()로 읽히지
+    않거나 1~36500 밖이면 초기값이다(깨진 값은 debug 로그만). int()가 받는 표기(" 14 ", "+14", "1_4", 전각
+    숫자)는 그대로 읽는다. 설정을 쓰는 코드가 없어 엄격하게 거르지 않았고, 설정 API가 생기면 저장 시점에 검증한다."""
+    if raw is None:
+        return STALE_WARNING_DAYS_DEFAULT
+    try:
+        days = int(raw)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        logger.debug("stale_warning_days 설정이 정수가 아니라 초기값을 씀")
+        return STALE_WARNING_DAYS_DEFAULT
+    if not 1 <= days <= STALE_WARNING_DAYS_MAX:
+        logger.debug("stale_warning_days 설정이 범위 밖이라 초기값을 씀")
+        return STALE_WARNING_DAYS_DEFAULT
+    return days
 
 
 _SQLITE_INT_MAX = 2**63 - 1   # 넘으면 sqlite3 바인딩이 OverflowError(라우트에서 500)가 된다
@@ -438,6 +467,101 @@ class DeviceRegistryService:
         else:
             logger.debug("무시한 동기화 완료 보고 device_id=%s wiped=%s", device_id, wiped)
         return recorded
+
+    def record_heartbeat(self, device: DeviceIdentity, report: HeartbeatQuery) -> HeartbeatReply:
+        """heartbeat를 처리한다(GET /devices/me/heartbeat, S-26). 단말기 토큰으로 인증된 내부 호출이라 관리자
+        암호는 받지 않는다. 마지막 연결 시각을 기록하고 응답(동기화 필요·삭제 지시·결과 대기)을 계산한다.
+
+        - device: S-28이 돌려준 DeviceIdentity. device_id만 쓴다(나머지는 인증 시점의 스냅샷이라 읽기 단계에서
+          레코드를 다시 읽는다). report: 단말기가 보고한 db_version·applied_level.
+        - sync_required: 레코드가 ACTIVE이고 wipe_required=0일 때만, 보고한 db_version이 서버 DB 버전과 다르거나
+          **보고한** applied_level이 access_level과 다르면 참이다. 서버가 기록한 applied_level이나
+          DeviceIdentity.applied_level을 쓰지 않는다(완료 보고가 유실돼 기록과 실제가 달라도 권한 하향이 동기화되게).
+          SUSPENDED·삭제 지시 중에는 거짓이다. 그 동안의 동기화 완료 보고는 기록되지 않으며(record_sync_complete),
+          삭제 완료 보고 뒤 단말기가 applied_level·db_version을 비우므로 다음 heartbeat에서 참이 되어 동기화가
+          바로 시작된다. 설계서 5.5절 문구("값이 다르면 참")보다 좁은 규칙이다(팀 확인 필요).
+        - wipe_required·wipe_seq: 레코드 값 그대로다. wipe_seq를 싣지 않으면 단말기가 삭제 완료 보고를 인정받지
+          못한다.
+        - stale_warning_days: server_settings 값이 1~36500의 정수면 그 값, 없거나 깨졌으면 7이다(깨진 값은 debug
+          로그만 남긴다. 5초마다 단말기 수만큼 오므로 warning으로 쌓지 않는다).
+        - results_ready: **P-08(판정 결과 전달)이 구현되기 전까지 항상 False다.** 서버에 단말기별 전달 대기 결과를
+          계산할 근거가 없다. P-08에서 '이 단말기에 아직 전달하지 않은 판정 결과가 있는가'로 계산하도록 바꿀 때
+          heartbeat에는 커서가 없으므로 전달 기록(post_verifications.delivered_at)으로만 계산해야 하고,
+          delivered_at을 찍는 시점을 정해야 하며(응답 시점이면 응답이 유실된 결과는 다음 재연결·수동 수신 때까지
+          늦어진다), 전달 뒤에는 False로 돌아가야 하고, 전달 대상에서 빠지는 결과는 세지 않아야 한다(안 그러면
+          단말기가 30초마다 수신을 반복한다). 단말기 쪽 PostVerificationInbox 연결과 함께 확인한다.
+
+        흐름(모듈 독스트링의 트랜잭션 예외): ① 입력 검사 → 열린 트랜잭션 검사 ② 읽기 단계: 직접 BEGIN으로 같은
+        스냅샷에서 레코드·DB 버전·설정을 읽고 응답을 계산한 뒤 rollback으로 닫는다 ③ 쓰기 단계: busy_timeout을
+        HEARTBEAT_LAST_SEEN_WAIT_MS로 줄여 last_seen_at을 기록하고 commit하며, 끝나면 원래 값으로 되돌린다.
+        쓰기가 잠금 대기로 실패하면(다른 쓰기가 오래 잠금을 쥔 경우) 기록만 건너뛰고 응답은 돌려준다. 단말기는
+        heartbeat 제한 시간(2초)을 넘기면 연결 실패로 세기 때문이다. 잠금이 아닌 실패(읽기 전용 DB, commit 실패
+        등)는 그대로 올라온다. 응답은 last_seen_at 기록보다 조금 앞선 시점의 상태이며, 그 사이에 커밋된 사용 중지·
+        삭제 완료 보고는 다음 heartbeat에 반영된다. 라우트는 요청마다 새 연결로 불러야 한다.
+        없는 단말기는 DeviceNotRegistered(heartbeat 라우트는 401 TOKEN_INVALID로 바꾼다. 단말기가 토큰 복구·재등록
+        경로로 가게 하려는 것이다), 형식 오류는 ValueError(DB 무변경).
+        토큰·해시는 다루지 않고, 정상 경로는 debug 로그만 남긴다.
+        """
+        device_id = _check_device_id(device.device_id)
+        version = _check_db_version(report.db_version)
+        applied = None if report.applied_level is None else _check_applied_level(report.applied_level)
+        self._require_clean_connection()
+        reply = self._read_heartbeat_reply(device_id, version, applied)
+        self._touch_last_seen(device_id)
+        return reply
+
+    def _read_heartbeat_reply(self, device_id: str, reported_version: int, reported_level: int | None) -> HeartbeatReply:
+        try:
+            # 이 연결 설정(DEFERRED)에서는 SELECT가 트랜잭션을 열지 않아 세 읽기 사이에 다른 연결의 커밋이 보인다.
+            # 직접 BEGIN을 실행해 같은 스냅샷에서 읽는다.
+            self._connection.execute("BEGIN")
+            record = self._devices.get(device_id)
+            if record is None:
+                raise DeviceNotRegistered(f"device_id {device_id}는 등록되어 있지 않습니다.")
+            server_version = DbVersionLedger.current_version(self._connection)
+            raw_days = ServerSettingsRepository(self._connection).get("stale_warning_days")
+        finally:
+            # 읽기 트랜잭션을 연 채 쓰면 SQLite가 기다리지 않고 BUSY를 낸다. 성공·실패 모두 여기서 닫는다.
+            self._connection.rollback()
+        status = DeviceStatus(record.status)
+        sync_required = (
+            status is DeviceStatus.ACTIVE
+            and not record.wipe_required
+            and (reported_version != server_version or reported_level != record.access_level)
+        )
+        return HeartbeatReply(
+            device_status=status,
+            access_level=record.access_level,
+            server_db_version=server_version,
+            sync_required=sync_required,
+            wipe_required=record.wipe_required,
+            wipe_seq=record.wipe_seq,
+            stale_warning_days=_stale_warning_days(raw_days),
+            results_ready=False,   # P-08 전까지 고정(위 독스트링)
+        )
+
+    def _touch_last_seen(self, device_id: str) -> None:
+        """last_seen_at을 기록한다. 잠금 대기로 실패하면 기록만 건너뛴다. busy_timeout은 항상 원래 값으로 돌린다."""
+        previous = int(self._connection.execute("PRAGMA busy_timeout").fetchone()[0])
+        try:
+            self._connection.execute(f"PRAGMA busy_timeout = {HEARTBEAT_LAST_SEEN_WAIT_MS}")
+            try:
+                touched = self._devices.touch_last_seen(device_id)
+                self._connection.commit()
+            except BaseException as error:
+                self._connection.rollback()
+                code = getattr(error, "sqlite_errorcode", None)
+                if isinstance(error, sqlite3.OperationalError) and code is not None and code & 0xFF == _SQLITE_BUSY:
+                    logger.debug("last_seen_at 기록을 건너뜀(쓰기 잠금 대기 초과) device_id=%s", device_id)
+                    return
+                raise
+            if not touched:
+                logger.debug("last_seen_at을 기록하려 했으나 단말기가 없음 device_id=%s", device_id)
+        finally:
+            try:
+                self._connection.execute(f"PRAGMA busy_timeout = {previous}")
+            except sqlite3.Error:
+                logger.debug("busy_timeout 복원 실패", exc_info=True)
 
     def _check_admin_request(self, device_id: str, admin_password: str) -> str:
         """관리자 암호가 필요한 메서드의 공통 앞부분. 입력 검사 → 확인기 존재 → 열린 트랜잭션 → 암호 확인.
