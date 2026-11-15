@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -23,8 +24,8 @@ from ondevice_rag.device.remote.server_api_client import ServerApiClient  # noqa
 from ondevice_rag.ragcore.database import connect_database  # noqa: E402
 from ondevice_rag.ragcore.domain import api_paths  # noqa: E402
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode  # noqa: E402
-from ondevice_rag.server.api import device_auth  # noqa: E402
-from ondevice_rag.server.api.device_routes import router  # noqa: E402
+from ondevice_rag.server.api import device_auth, device_routes  # noqa: E402
+from ondevice_rag.server.api.device_routes import HEARTBEAT_DB_WAIT_S, router  # noqa: E402
 from ondevice_rag.server.devices.device_registry_service import DeviceRegistryService  # noqa: E402
 from ondevice_rag.server.devices.device_token_verifier import (  # noqa: E402
     DeviceIdentity,
@@ -56,6 +57,7 @@ class SpyConnection:
     def __init__(self, inner, fail_on_begin=None):
         self._inner, self._fail_on_begin = inner, fail_on_begin
         self.closed = False
+        self.busy_timeout_ms_at_close = None
 
     def execute(self, sql, *args):
         if self._fail_on_begin is not None and sql.strip().upper() == "BEGIN":
@@ -64,6 +66,7 @@ class SpyConnection:
 
     def close(self):
         self.closed = True
+        self.busy_timeout_ms_at_close = self._inner.execute("PRAGMA busy_timeout").fetchone()[0]
         self._inner.close()
 
     def __getattr__(self, name):
@@ -71,21 +74,28 @@ class SpyConnection:
 
 
 class Env:
-    def __init__(self, db_path):
+    def __init__(self, db_path, monkeypatch):
         self.db_path = db_path
         self.opened: list[SpyConnection] = []     # 라우트가 연 연결(인증기의 연결은 세지 않는다)
+        self.timeouts: list[float] = []           # 라우트가 연결을 열 때 요청한 timeout
         self.fail_on_begin = None
+        self.fail_on_connect = None
+        monkeypatch.setattr(device_routes, "connect_database", self._route_connect)
         self.app = FastAPI()
         self.app.include_router(router)
-        self.app.state.db_connection = self._route_connect
+        self.app.state.database_path = db_path
         self.app.state.device_token_verifier = PerRequestDeviceTokenVerifier(self._raw_connect)
         self.client = TestClient(self.app, raise_server_exceptions=False)
 
     def _raw_connect(self):
         return connect_database(self.db_path, timeout=10.0, check_same_thread=False)
 
-    def _route_connect(self):
-        spy = SpyConnection(self._raw_connect(), self.fail_on_begin)
+    def _route_connect(self, database_path, *, timeout, check_same_thread):
+        if self.fail_on_connect is not None:
+            raise self.fail_on_connect
+        self.timeouts.append(timeout)
+        spy = SpyConnection(connect_database(database_path, timeout=timeout, check_same_thread=check_same_thread),
+                            self.fail_on_begin)
         self.opened.append(spy)
         return spy
 
@@ -137,12 +147,12 @@ class Env:
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
     db_path = tmp_path / "server.sqlite3"
     conn = connect_database(db_path)
     conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
     conn.close()
-    return Env(db_path)
+    return Env(db_path, monkeypatch)
 
 
 def _assert_error(response, status, code):
@@ -313,6 +323,42 @@ def test_each_request_opens_and_closes_its_own_connection(env):
     assert all(c.closed for c in env.opened)
 
 
+def test_route_connects_with_short_wait_below_device_timeout(env):
+    token = env.active()
+    assert env.heartbeat(token).status_code == 200
+    assert env.timeouts == [HEARTBEAT_DB_WAIT_S] and HEARTBEAT_DB_WAIT_S < 2.0
+    # 연결 뒤에 대기를 다시 늘리지 않았고 서비스가 쓰기 단계 뒤 원래 값으로 되돌렸는지(닫기 직전 값)
+    assert [c.busy_timeout_ms_at_close for c in env.opened] == [int(HEARTBEAT_DB_WAIT_S * 1000)]
+
+
+def test_busy_while_opening_the_connection_is_503(env):
+    token = env.active()
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    env.fail_on_connect = error
+    response = env.heartbeat(token)
+    assert response.status_code == 503 and response.json()["detail"]
+    env.fail_on_connect = sqlite3.OperationalError("unable to open database file")
+    assert env.heartbeat(token).status_code == 500
+
+
+def test_write_lock_held_elsewhere_still_answers_quickly_and_skips_last_seen(env):
+    token = env.active(level=2)
+    version = env.server_version()
+    holder = sqlite3.connect(str(env.db_path), isolation_level=None, timeout=0, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        started = time.monotonic()
+        response = env.heartbeat(token, f"db_version={version}&applied_level=2")
+        elapsed = time.monotonic() - started
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert response.status_code == 200 and response.json()["sync_required"] is False
+    assert elapsed < 2.0
+    assert env.row()["last_seen_at"] is None
+
+
 def test_connection_is_closed_after_errors_too(env):
     token = env.active()
     env.fail_on_begin = sqlite3.OperationalError("boom")
@@ -322,9 +368,9 @@ def test_connection_is_closed_after_errors_too(env):
     assert len(env.opened) == 2 and all(c.closed for c in env.opened)
 
 
-def test_missing_db_connection_and_verifier_are_503(env):
+def test_missing_database_path_and_verifier_are_503(env):
     token = env.active()
-    env.app.state.db_connection = None
+    env.app.state.database_path = None
     response = env.heartbeat(token)
     assert response.status_code == 503 and response.json()["detail"]
     env.app.state.device_token_verifier = None

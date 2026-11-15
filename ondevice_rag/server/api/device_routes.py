@@ -35,7 +35,8 @@ DeviceRegistryService.issue_credential이 정하고 여기서는 다시 판정�
 
 heartbeat(I-04): endpoint는 DeviceEndpoint.HEARTBEAT(SUSPENDED도 허용). 쿼리(HeartbeatQuery)는 인증한 뒤 검사하고 오류는 422
 INVALID_INPUT이다. 인증 뒤에 단말기가 없어졌으면(DeviceNotRegistered) 404가 아니라 401 TOKEN_INVALID(토큰 거절 문구)다.
-요청마다 새 연결을 열고 닫으며 응답에 Cache-Control: no-store를 붙인다. DB 잠금 대기가 끝나면 503({"detail": …}).
+요청마다 새 연결을 열고 닫으며(연결·읽기 대기는 HEARTBEAT_DB_WAIT_S, 단말기 제한 시간 2초보다 짧게) 응답에 Cache-Control: no-store를
+붙인다. DB 잠금 대기가 끝나면 503({"detail": …}, code 없음. 503은 모든 단말기 라우트가 같은 형식이다).
 
 두 인증 없는 라우트(I-02·I-03)는 본문이 MAX_OPEN_BODY_BYTES(16KiB)를 넘으면 읽지 않고 413 INVALID_INPUT으로 거절한다.
 
@@ -88,6 +89,8 @@ logger = logging.getLogger(__name__)
 MAX_OPEN_BODY_BYTES = 16 * 1024
 # 토큰 수령의 DB 쓰기 잠금 대기. 단말기 일반 수령 제한 시간(10초)·복구(12초)보다 한참 짧아야 한다(모듈 머리말).
 CREDENTIAL_DB_WAIT_S = 0.5
+# heartbeat의 연결·읽기 단계 DB 대기. 단말기 heartbeat 제한 시간(2초)보다 짧아야 하고, 쓰기 단계는 서비스가 따로 1초로 줄인다.
+HEARTBEAT_DB_WAIT_S = 0.5
 
 
 class _BoundedBodyRoute(APIRoute):
@@ -271,8 +274,8 @@ def device_heartbeat(request: Request) -> Any:
     device = authenticate_device(request, DeviceEndpoint.HEARTBEAT)
     if isinstance(device, JSONResponse):
         return device
-    connect = getattr(request.app.state, "db_connection", None)
-    if connect is None:
+    db_path = getattr(request.app.state, "database_path", None)
+    if db_path is None:
         raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
     try:
         report = HeartbeatQuery.model_validate(dict(request.query_params))
@@ -280,7 +283,8 @@ def device_heartbeat(request: Request) -> Any:
         return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
     connection = None
     try:
-        connection = connect()
+        # 연결을 여는 중의 BUSY도 아래 503 판정을 거치도록 try 안에서 연다. 기본 연결(10초)이 아니라 짧게 기다린다.
+        connection = connect_database(db_path, timeout=HEARTBEAT_DB_WAIT_S, check_same_thread=False)
         reply = DeviceRegistryService(connection).record_heartbeat(device, report)
     except DeviceNotRegistered:
         return token_invalid_response()
