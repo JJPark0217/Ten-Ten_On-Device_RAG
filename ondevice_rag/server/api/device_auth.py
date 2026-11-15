@@ -59,6 +59,11 @@ def _auth_error(code: ErrorCode, message: str | None = None) -> JSONResponse:
     return error_response(ERROR_HTTP_STATUS[code], code, message or _AUTH_ERROR_MESSAGES[code])
 
 
+def token_invalid_response() -> JSONResponse:
+    """인증 뒤에 단말기가 없어졌음을 알릴 때 쓰는 401 TOKEN_INVALID(토큰 거절과 같은 문구). heartbeat 라우트가 쓴다."""
+    return _auth_error(ErrorCode.TOKEN_INVALID)
+
+
 def bearer_token(request: Request) -> str | None:
     """Authorization 헤더에서 토큰을 꺼낸다. 헤더가 없거나 scheme이 Bearer가 아니거나 토큰이 비면 None."""
     header = request.headers.get("authorization")

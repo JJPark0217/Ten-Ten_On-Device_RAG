@@ -1,10 +1,11 @@
 """단말기용 API (상세설계서 8.1절·8.2절).
 
-지금은 단말기 등록 요청(I-02)·토큰 수령(I-03)과 내부망 질의 3개(I-05~I-07)가 있다. heartbeat·동기화·오프라인 이력
-API(I-04, I-08~I-11)는 각 담당이 같은 router에 더한다.
+지금은 단말기 등록 요청(I-02)·토큰 수령(I-03)·heartbeat(I-04)와 내부망 질의 3개(I-05~I-07)가 있다. 동기화·오프라인 이력
+API(I-08~I-11)는 각 담당이 같은 router에 더한다.
 
 - POST   /api/v1/devices/register  등록 요청 → 200 {status}                       (I-02, 토큰 인증 없음)
 - POST   /api/v1/devices/{device_id}/credential  토큰 수령 → 200 {status, device_token}  (I-03, 토큰 인증 없음)
+- GET    /api/v1/devices/me/heartbeat  연결 확인 → 200 HeartbeatReply                    (I-04)
 - POST   /api/v1/queries           질문 제출 → 202 {job_id}                       (I-05)
 - GET    /api/v1/queries/{job_id}  진행 단계와 결과 → {status, stage, result}     (I-06)
 - DELETE /api/v1/queries/{job_id}  작업 취소 → 204                              (I-07)
@@ -32,6 +33,10 @@ DeviceRegistryService.issue_credential이 정하고 여기서는 다시 판정�
 기다린다(단말기의 일반 수령 제한 시간 10초·복구 12초보다 한참 짧게. 서버가 늦게 토큰을 저장하면 단말기는 이미 끊어 토큰을 잃는다).
 응답에는 Cache-Control: no-store를 붙이고, 토큰·reg_secret·해시는 로그에 남기지 않는다.
 
+heartbeat(I-04): endpoint는 DeviceEndpoint.HEARTBEAT(SUSPENDED도 허용). 쿼리(HeartbeatQuery)는 인증한 뒤 검사하고 오류는 422
+INVALID_INPUT이다. 인증 뒤에 단말기가 없어졌으면(DeviceNotRegistered) 404가 아니라 401 TOKEN_INVALID(토큰 거절 문구)다.
+요청마다 새 연결을 열고 닫으며 응답에 Cache-Control: no-store를 붙인다. DB 잠금 대기가 끝나면 503({"detail": …}).
+
 두 인증 없는 라우트(I-02·I-03)는 본문이 MAX_OPEN_BODY_BYTES(16KiB)를 넘으면 읽지 않고 413 INVALID_INPUT으로 거절한다.
 
 요청 본문은 인증한 뒤에 검사한다(토큰 없는 요청은 본문과 상관없이 401). 본문 오류는 {code, message} 형식의
@@ -57,6 +62,8 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     CredentialRequest,
     CredentialResponse,
     ErrorResponse,
+    HeartbeatQuery,
+    HeartbeatReply,
     QueryJobResponse,
     QueryResultBody,
     QuerySubmitRequest,
@@ -65,7 +72,7 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     RegisterResponse,
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
-from ondevice_rag.server.api.device_auth import authenticate_device, error_response
+from ondevice_rag.server.api.device_auth import authenticate_device, error_response, token_invalid_response
 from ondevice_rag.server.devices.device_registry_service import (
     DeviceNotRegistered,
     DeviceRegistryService,
@@ -241,6 +248,52 @@ def pickup_credential(device_id: str, request: Request, body: Any = Body(None)) 
     logger.info(
         "토큰 수령: device_id=%s status=%s token_issued=%s", device_id, reply.status.value, reply.device_token is not None
     )
+    return JSONResponse(reply.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+
+@router.get(
+    api_paths.DEVICE_HEARTBEAT,
+    response_model=HeartbeatReply,
+    responses={
+        401: {"model": ErrorResponse, "description": "단말기 토큰 거절 또는 단말기 없음(TOKEN_INVALID)"},
+        422: {"model": ErrorResponse, "description": "쿼리 형식 오류(INVALID_INPUT)"},
+        503: {"description": "DB 잠금 대기 초과 또는 서버 조립 전. {detail}"},
+    },
+)
+def device_heartbeat(request: Request) -> Any:
+    """연결 확인(I-04). 단말기가 가진 db_version·applied_level을 받아 상태·동기화 필요·삭제 지시를 돌려준다.
+
+    사용 중지(SUSPENDED) 단말기도 부를 수 있다(삭제 지시를 받아야 한다). 쿼리는 인증한 뒤에 검사한다. 응답은 계산·기록
+    모두 DeviceRegistryService.record_heartbeat가 하며(last_seen_at 기록이 잠금으로 밀리면 서비스가 건너뛴다), 여기서는
+    다시 판정하지 않는다. 인증 뒤에 단말기 레코드가 사라졌으면 404가 아니라 401 TOKEN_INVALID다. 단말기는 heartbeat의
+    401에서 토큰 복구 → /credential 404 → 재등록으로 간다. 5초마다 오므로 성공 로그를 남기지 않는다.
+    """
+    device = authenticate_device(request, DeviceEndpoint.HEARTBEAT)
+    if isinstance(device, JSONResponse):
+        return device
+    connect = getattr(request.app.state, "db_connection", None)
+    if connect is None:
+        raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
+    try:
+        report = HeartbeatQuery.model_validate(dict(request.query_params))
+    except ValidationError as exc:
+        return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
+    connection = None
+    try:
+        connection = connect()
+        reply = DeviceRegistryService(connection).record_heartbeat(device, report)
+    except DeviceNotRegistered:
+        return token_invalid_response()
+    except ValueError as exc:          # 서비스가 만든 입력 오류 문구(범위 밖 db_version·applied_level)
+        return error_response(422, ErrorCode.INVALID_INPUT, str(exc))
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.debug("heartbeat를 DB 잠금 때문에 처리하지 못했습니다: device_id=%s", device.device_id)
+        raise HTTPException(status_code=503, detail="서버가 바빠 연결 확인을 처리하지 못했습니다.") from None
+    finally:
+        if connection is not None:
+            connection.close()
     return JSONResponse(reply.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
 
