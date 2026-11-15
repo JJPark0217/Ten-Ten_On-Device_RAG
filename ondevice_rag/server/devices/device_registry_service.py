@@ -64,7 +64,9 @@ class DeviceNotActive(Exception):
 
 
 class DeviceNotRegistered(Exception):
-    """등록되지 않은 device_id. 라우트가 404 NOT_FOUND로 바꾼다."""
+    """등록되지 않은 device_id. 라우트가 404 NOT_FOUND로 바꾼다.
+    예외: heartbeat 라우트는 record_heartbeat가 이 예외를 올리면 401 TOKEN_INVALID로 바꾼다(단말기 토큰 거절 문구).
+    단말기는 heartbeat의 401에서 토큰 복구·재등록 경로로 가고, 404를 받으면 실패만 세기 때문이다."""
 
 
 class DeviceAlreadyActive(Exception):
