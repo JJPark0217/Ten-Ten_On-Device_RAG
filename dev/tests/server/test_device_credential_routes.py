@@ -296,6 +296,57 @@ def test_body_just_under_limit_is_read_normally(env):
     assert response.status_code == 200 and response.json()["device_token"]
 
 
+def _asgi_post(app, path, headers, body):
+    """TestClient는 헤더를 UTF-8로 다시 인코딩해 원시 바이트(b"\xb2")를 보낼 수 없으므로 ASGI를 직접 부른다.
+    앱이 예외를 올리면(ValueError→500) 그대로 시험에 올라온다."""
+    import asyncio
+
+    sent = []
+
+    async def run():
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+            "path": path, "raw_path": path.encode(), "query_string": b"", "headers": headers,
+            "server": ("test", 80), "client": ("127.0.0.1", 1),
+        }
+        state = {"done": False}
+
+        async def receive():
+            if not state["done"]:
+                state["done"] = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        await app(scope, receive, send)
+
+    asyncio.run(run())
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    payload = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return status, payload
+
+
+# 실서버(h11·httptools)는 이런 Content-Length를 먼저 400으로 거절한다. 여기서는 앱이 500을 만들지 않는지만 본다.
+@pytest.mark.parametrize("declared", [b"\xb2", b"1" * 5000, b"9" * 20])
+def test_malformed_content_length_does_not_become_a_500(env, declared):
+    env.register(approve=True)
+    path = api_paths.DEVICE_CREDENTIAL.format(device_id=DEVICE_ID)
+    body = b'{"reg_secret": "' + SECRET.encode() + b'"}'
+    headers = [(b"content-type", b"application/json"), (b"content-length", declared)]
+    status, payload = _asgi_post(env.app, path, headers, body)
+    assert status == 200 and b"device_token" in payload          # 사전 비교를 건너뛰고 읽은 바이트로 판단한다
+
+
+@pytest.mark.parametrize("declared", [b"\xb2", b"1" * 5000])
+def test_malformed_content_length_still_enforces_the_stream_limit(env, declared):
+    path = api_paths.DEVICE_CREDENTIAL.format(device_id=DEVICE_ID)
+    headers = [(b"content-type", b"application/json"), (b"content-length", declared)]
+    status, payload = _asgi_post(env.app, path, headers, _oversize())
+    assert status == 413 and b"INVALID_INPUT" in payload
+
+
 def test_query_route_is_not_limited_by_open_body_cap(env):
     # 질의 제출은 인증 없는 라우트가 아니다. 긴 질문은 413이 아니라 인증 단계(토큰 없음 401)까지 간다.
     response = env.client.post(api_paths.QUERIES, content=_oversize(), headers={"content-type": "application/json"})

@@ -152,7 +152,11 @@ class _BoundedBodyRoute(APIRoute):
                 413, ErrorCode.INVALID_INPUT, f"요청 본문이 너무 큽니다(최대 {MAX_OPEN_BODY_BYTES}바이트)."
             )
             declared = request.headers.get("content-length")
-            if declared is not None and declared.isdigit() and int(declared) > MAX_OPEN_BODY_BYTES:
+            # 정상 헤더(ASCII 숫자 19자리 이하)만 미리 비교한다. 그 밖의 값(비 ASCII 숫자 '²' 등은 isdigit()가 참이어도
+            # int()가 못 읽고, 4300자리를 넘는 숫자열은 int()가 ValueError를 낸다)은 건너뛰고 아래 스트림 읽기가 상한을 지킨다.
+            # 실서버(h11·httptools)는 이런 헤더를 먼저 400으로 거절하므로 직접 ASGI 호출·시험용 방어다.
+            if (declared is not None and declared.isascii() and declared.isdigit() and len(declared) <= 19
+                    and int(declared) > MAX_OPEN_BODY_BYTES):
                 return too_large
             chunks: list[bytes] = []
             total = 0
@@ -167,11 +171,22 @@ class _BoundedBodyRoute(APIRoute):
         return handler
 
 
+def _canonical_id(text: str) -> int | None:
+    """정규형 십진 정수(ASCII 숫자만, 부호·공백·선행 0 없음)를 1 이상 _MAX_DOC_ID 이하로 읽는다. 아니면 None.
+
+    길이를 int() 전에 막는다: 4300자리를 넘는 숫자열은 int()가 ValueError를 내 422가 아니라 500이 된다.
+    """
+    if not 1 <= len(text) <= 19 or not (text.isascii() and text.isdigit()) or text[0] == "0":
+        return None
+    value = int(text)
+    return value if value <= _MAX_DOC_ID else None
+
+
 class _ChunkQuery(BaseModel):
     """chunk 내려받기 쿼리. 둘 다 필수다(단말기는 항상 보낸다). limit 상한은 오류가 아니라 S-34가 줄인다."""
 
     model_config = ConfigDict(extra="forbid")
-    offset: int = Field(ge=0)
+    offset: int = Field(ge=0, le=_MAX_DOC_ID)    # 상한을 넘는 offset은 어차피 total을 넘어 빈 페이지이고, SQL 바인딩 OverflowError를 막는다
     limit: int = Field(ge=1)
 
 
@@ -436,13 +451,13 @@ def download_chunks(doc_id: str, request: Request) -> Any:
     if vector_store is None:
         logger.warning("chunk 내려받기: vector_store가 조립되지 않았습니다")
         raise HTTPException(status_code=503, detail="서버 chunk 저장소가 준비되지 않았습니다.")
-    if not (doc_id.isascii() and doc_id.isdigit()) or not 1 <= int(doc_id) <= _MAX_DOC_ID:
+    doc = _canonical_id(doc_id)
+    if doc is None:
         return error_response(422, ErrorCode.INVALID_INPUT, "doc_id는 1 이상의 정수여야 합니다.")
     try:
         query = _ChunkQuery.model_validate(dict(request.query_params))
     except ValidationError as exc:
         return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
-    doc = int(doc_id)
     connection = None
     try:
         # 연결을 여는 중과 export_page 안의 BEGIN에서 나는 BUSY도 아래 503 판정을 거친다.

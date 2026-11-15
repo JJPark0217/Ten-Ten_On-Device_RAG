@@ -263,13 +263,44 @@ def test_oversized_limit_is_cut_not_rejected(env):
 
 # ---------------------------------------------------------------- 입력 검사
 
-@pytest.mark.parametrize("doc_id", ["0", "-1", "abc", str(2**63), "１２", "+5", "1_000", "%2012", "1.5"])
+@pytest.mark.parametrize("doc_id", [
+    "0", "-1", "abc", str(2**63), "１２", "+5", "1_000", "%2012", "1.5",
+    "1" * 5000,                       # int()의 4300자리 한도가 ValueError→500이 되지 않는다
+    "0" * 5000, "9" * 20,             # 길이 상한 밖
+    "007", "0" * 19 + "7", "0" * 20 + "7",   # 선행 0은 길이와 무관하게 모두 거절(정규형만)
+    "²",                              # isdigit()는 참이지만 ASCII 숫자가 아니다
+])
 def test_bad_doc_id_is_422_without_touching_anything(env, doc_id):
     token = env.active()
     env.doc(level=1)
     response = env.chunks(token, doc_id, 0, 10)
     _assert_error(response, 422, ErrorCode.INVALID_INPUT)
     assert env.opened == [] and env.store.calls == []
+
+
+def test_doc_id_upper_bound_is_a_valid_form_and_a_missing_document_is_404(env):
+    # 정규형 상한(2**63-1)은 형식 검사를 통과한다. 없는 문서라 404(422가 아님).
+    token = env.active()
+    _assert_error(env.chunks(token, str(2**63 - 1), 0, 10), 404, ErrorCode.NOT_FOUND)
+
+
+@pytest.mark.parametrize("query", [
+    f"offset={2**63}&limit=10", "offset=" + "9" * 5000 + "&limit=10", "offset=0&limit=" + "9" * 5000,
+])
+def test_huge_numbers_in_query_are_422_without_touching_anything(env, query):
+    token = env.active()
+    d = env.doc(level=1)
+    _assert_error(env.chunks(token, d, query=query), 422, ErrorCode.INVALID_INPUT)
+    assert env.opened == [] and env.store.calls == []
+
+
+def test_offset_upper_bound_gives_an_empty_page_and_a_huge_limit_is_clipped(env):
+    token = env.active()
+    d = env.doc(level=1, chunks=3)
+    page = env.chunks(token, d, query=f"offset={2**63 - 1}&limit=10")
+    assert page.status_code == 200 and page.json()["items"] == [] and page.json()["total"] == 3
+    clipped = env.chunks(token, d, query=f"offset=0&limit={2**63}")
+    assert clipped.status_code == 200 and len(clipped.json()["items"]) == 3
 
 
 @pytest.mark.parametrize("query", [
