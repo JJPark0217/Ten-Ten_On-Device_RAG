@@ -56,6 +56,7 @@ import logging.handlers
 import math
 import numbers
 import os
+import signal
 import sqlite3
 import ssl
 import sys
@@ -833,9 +834,30 @@ def load_web_server() -> Any:
             from error
 
 
+@contextmanager
+def sigterm_as_keyboard_interrupt() -> Iterator[None]:
+    """이 안에서는 SIGTERM(systemctl stop·재부팅, R-13)을 SIGINT(Ctrl+C)처럼 KeyboardInterrupt로 받는다.
+
+    uvicorn(0.29부터)은 신호를 받아 화면 서버를 정상 종료한 뒤, 받았던 신호를 원래 처리기로 되돌려 다시 낸다
+    (signal.raise_signal). Python의 SIGTERM 기본 동작은 즉시 종료라서, 그대로 두면 run()의 finally(DeviceApp.stop)에
+    닿지 못하고 질문 취소·동기화 워커 정지·역순 종료(R-06)가 모두 빠진다. KeyboardInterrupt는 uvicorn.run이 받아
+    정상 반환하므로 이어서 App을 거꾸로 멈출 수 있다. 신호 처리기는 주 스레드에서만 바꿀 수 있으므로 다른 스레드에서는
+    아무것도 하지 않는다. 나올 때 원래 처리기로 되돌린다."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
 def run(argv: list[str] | None = None) -> int:
     """단말기 App을 시작하고 127.0.0.1:device.ui_port에 화면을 연다(R-05). 끝나면 거꾸로 멈춘다.
 
+    SIGINT·SIGTERM을 받으면 화면 서버를 닫고 App을 거꾸로 멈춘 뒤 0으로 끝난다(sigterm_as_keyboard_interrupt).
+    모델 적재 등 시작 중(app.start)에 받은 SIGTERM은 기본 동작대로 바로 끝낸다.
     상대 경로는 프로그램 폴더(PROJECT_ROOT) 기준이다. --config-dir로 설정 폴더만 따로 둘 수 있다."""
     parser = argparse.ArgumentParser(prog="python -m ondevice_rag.device.main", description="On-Device RAG 단말기 App")
     parser.add_argument("--config-dir", type=Path, default=CONFIG_DIR, help="config.yaml이 있는 폴더")
@@ -858,7 +880,10 @@ def run(argv: list[str] | None = None) -> int:
     app = DeviceApp(config, allow_missing_core=args.allow_missing_core, allow_insecure_http=args.allow_insecure_http)
     app.start()
     try:
-        uvicorn.run(create_web_app(app), host=UI_HOST, port=config.ui_port, log_config=None, access_log=False)
+        with sigterm_as_keyboard_interrupt():
+            uvicorn.run(create_web_app(app), host=UI_HOST, port=config.ui_port, log_config=None, access_log=False)
+    except KeyboardInterrupt:   # 종료 신호가 uvicorn 밖(화면 서버를 열기 직전·닫은 직후)에서 온 경우
+        pass
     finally:
         app.stop()
     return 0
