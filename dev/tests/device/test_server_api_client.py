@@ -709,3 +709,99 @@ def test_재시도_도중_토큰이_사라지면_보내지_않고_TOKEN_INVALID(
     with pytest.raises(ServerApiError) as e:
         get_heartbeat(client, retry=RETRY_IDEMPOTENT)
     assert e.value.code is ErrorCode.TOKEN_INVALID and len(calls) == 1
+
+
+# ---------------------------------------------------------------- 재시도 보강 (변이 시험에서 살아남은 구멍)
+
+
+def test_질의_제출_정책_값():
+    assert RETRY_QUERY_SUBMIT.delays == (1.0, 2.0)
+    assert RETRY_QUERY_SUBMIT.on_any_transport is True and RETRY_QUERY_SUBMIT.retry_timeouts is False
+
+
+def test_업로드_정책_값():
+    assert RETRY_UPLOAD.delays == (2.0, 4.0)
+    assert RETRY_UPLOAD.on_any_transport is True and RETRY_UPLOAD.retry_timeouts is True
+
+
+def test_질의_제출_재시도_간격():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ConnectError("refused")
+
+    sleeps = []
+    with pytest.raises(ServerUnreachable):
+        make_client(handler, sleeps=sleeps).submit_query("질문", "cid-1")
+    assert sleeps == [1.0, 2.0] and len(calls) == 3
+
+
+@pytest.mark.parametrize("status", [500, 502, 503])
+def test_5xx는_오류로_올라오고_재시도하지_않는다(status):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json={"code": "TOKEN_INVALID", "message": "x"})
+
+    with pytest.raises(ServerApiError) as e:
+        make_client(handler).download_rule_bundle(1)   # RETRY_IDEMPOTENT 를 쓰는 API
+    # code 가 있어야 오류 응답 본문에서 온 것이다(5xx 를 성공으로 잘못 넘기면 본문 해석 실패로 code=None 이 된다)
+    assert e.value.status == status and e.value.code is ErrorCode.TOKEN_INVALID and len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.heartbeat(db_version=1),
+        lambda c: c.poll_query("j"),
+        lambda c: c.cancel_query("j"),
+        lambda c: c.register_device("d", "n", "secret-secret"),
+        lambda c: c.pickup_credential("d", "secret-secret"),
+    ],
+)
+@pytest.mark.parametrize("exc", [httpx.ConnectError("refused"), httpx.ReadTimeout("slow"), httpx.ReadError("cut")])
+def test_재시도_없는_API는_어떤_전송_실패에도_한_번만_보낸다(call, exc):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise exc
+
+    with pytest.raises((ServerUnreachable, ServerTimeout)):
+        call(make_client(handler))
+    assert len(calls) == 1
+
+
+def test_close가_닫힘_표시를_켠다():
+    client = make_client(lambda req: httpx.Response(200, json=HEARTBEAT_JSON))
+    assert not client._closing.is_set()
+    client.close()
+    assert client._closing.is_set()
+
+
+def test_이미_닫히는_중이면_첫_실패_뒤_대기하지_않고_올린다():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ConnectError("refused")
+
+    sleeps = []
+    client = make_client(handler, sleeps=sleeps)
+    client._closing.set()
+    with pytest.raises(ServerUnreachable):
+        get_heartbeat(client, retry=RETRY_IDEMPOTENT)
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_기본_대기는_close로_깨울_수_있다():
+    import time
+
+    client = ServerApiClient("https://server.test", token_provider=lambda: "tok",
+                             transport=httpx.MockTransport(lambda req: httpx.Response(200)))
+    client._closing.set()
+    start = time.monotonic()
+    client._sleep(30)   # 이미 켜져 있으면 바로 돌아온다(기본 대기가 time.sleep 이면 30초를 잔다)
+    assert time.monotonic() - start < 1

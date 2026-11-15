@@ -16,7 +16,7 @@ E4 무결성 시험(등록·삭제·동기화 도중 강제 종료 → 재시작
                       불일치로 세지 않는다. 기본은 끄기(엄격)다: 재시작 뒤 복구가 끝났으면 이런 상태가 남아 있으면 안 된다.
     --json            결과를 JSON으로 낸다.
 
-M9에 세는 것(문서 하나를 한 번만 센다)
+M9에 세는 것(문서 단위: 같은 doc_id 는 컬렉션이 여러 곳이어도 한 번만 센다. doc_id 를 알 수 없는 chunk 는 컬렉션마다 한 건)
     서버
         REGISTERED 문서의 documents.chunk_count 와 Vector DB의 chunk 수가 다르다.
         PROCESSING·DELETING 이 남아 있다(엄격). 그 문서에 chunk가 남아 있으면 같이 적는다.
@@ -26,8 +26,15 @@ M9에 세는 것(문서 하나를 한 번만 센다)
         곳에 있어도 불일치다.
         STAGED·REMOVING 이 남아 있다(엄격). 재시작 때 discard_staged_changes·purge_removed 가 지웠어야 한다.
         활성 컬렉션에 ACTIVE 행이 없는 doc_id 의 chunk 가 있다(고아 chunk).
-        어떤 행도 가리키지 않고 활성도 아닌 컬렉션에 든 문서(이전 컬렉션 잔여물).
-세지 않고 경고만 하는 것: 비어 있는 잔여 컬렉션, 데이터 폴더·파일이 없는 경우(그 쪽은 문서 0개로 본다).
+        어떤 행도 가리키지 않고 활성도 아닌 chunks_ 컬렉션에 든 문서(이전 컬렉션 잔여물). 앱이 만들지 않은 이름(chunks_ 로 시작하지
+        않음)은 앱이 지우지 않으므로 세지 않고 경고만 한다(설계서 6.5절).
+세지 않고 경고만 하는 것: 비어 있는 잔여 컬렉션, 접두어 없는 컬렉션, 알 수 없는 상태, chunk 0개인 REGISTERED 문서(등록 워커가
+NO_TEXT 로 막으므로 정상 경로에서는 없다), 데이터 폴더·파일이 없는 경우(그 쪽은 문서 0개로 본다).
+
+E4 에서 쓰는 절차(엄격 검사는 "복구가 모두 끝난" 상태를 본다)
+    서버: 재시작 → 시작 때 복구(PROCESSING 문서의 재등록은 등록 워커가 한다)가 끝나 PROCESSING 이 없어질 때까지 기다린 뒤 검사.
+    단말기: 시작 직후 동기화 워커가 새 STAGED 를 만들 수 있으므로 서버를 끊거나 오프라인 고정을 켠 채 재시작한 뒤 검사.
+    실행 중인 시스템을 그대로 볼 때는 --allow-inflight.
 
 종료 코드: 0 = M9가 0건, 1 = 불일치가 있음, 2 = 사용 오류 또는 저장소를 읽지 못함.
 """
@@ -42,6 +49,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 SERVER_COLLECTION = "manual_chunks"
+APP_COLLECTION_PREFIX = "chunks_"   # 단말기 앱이 만드는 컬렉션 이름(LocalIndexSwitcher.new_collection_name)
 SERVER_DB = "server.sqlite3"
 DEVICE_DB = "device.sqlite3"
 _PAGE = 5000   # Chroma get() 한 번에 읽는 chunk 수
@@ -89,6 +97,8 @@ def compare_server(
             if actual != expected:
                 report.mismatches.append(Mismatch(
                     doc_id, "count_mismatch", f"REGISTERED: chunk_count={expected}, Vector DB={actual}"))
+            elif expected == 0:
+                report.warnings.append(f"문서 {doc_id}: REGISTERED 인데 chunk 가 0개입니다(정상 경로에서는 생기지 않음)")
         elif status in SERVER_INFLIGHT:
             if not allow_inflight:
                 report.mismatches.append(Mismatch(
@@ -110,12 +120,13 @@ def compare_device(
     """rows: local_documents 의 {doc_id, collection, status, chunk_count}.
     collection_counts: Vector DB 컬렉션 이름 → {doc_id → chunk 수}. 활성 컬렉션이 비어 있으면(문서 0개) 키가 없어도 된다."""
     report = Report("device", documents_checked=len(rows))
-    reported: set[tuple[int | None, str]] = set()   # 문서·컬렉션 한 쌍을 한 번만 센다
+    reported: set[tuple[int | None, str | None]] = set()   # 문서(doc_id)를 한 번만 센다. doc_id 를 모르면 컬렉션마다 한 건
 
     def add(doc_id: int | None, collection: str, kind: str, detail: str) -> None:
-        if (doc_id, collection) in reported:
+        key = (doc_id, None if doc_id is not None else collection)
+        if key in reported:
             return
-        reported.add((doc_id, collection))
+        reported.add(key)
         report.mismatches.append(Mismatch(doc_id, kind, f"[{collection or '-'}] {detail}"))
 
     referenced = {row["collection"] for row in rows}
@@ -146,6 +157,9 @@ def compare_device(
                     if not in_flight:
                         add(doc_id, coll, "orphan_chunks", f"ACTIVE 행이 없는 문서의 chunk {count}개")
         elif coll not in referenced:
+            if not coll.startswith(APP_COLLECTION_PREFIX):
+                report.warnings.append(f"앱이 만들지 않은 컬렉션(chunks_ 로 시작하지 않음)이라 세지 않습니다: {coll}")
+                continue
             if not counts:
                 report.warnings.append(f"비어 있는 잔여 컬렉션: {coll}")
             for doc_id, count in sorted(counts.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
