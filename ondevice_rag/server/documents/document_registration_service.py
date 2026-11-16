@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Iterable
 
-from ondevice_rag.server.models import UploadBatchResponse, UploadFileProgress
+from ondevice_rag.server.models import DocKey, UploadBatchResponse, UploadFileProgress
 
 _FILENAME = re.compile(r"^(.+)_v(\d+(?:\.\d+)*)\.pdf$", re.IGNORECASE)
 
@@ -71,13 +71,13 @@ class DocumentRegistrationService:
         self._intake_lock = threading.RLock()
 
     @staticmethod
-    def parse_doc_key(filename: str) -> tuple[str, str]:
+    def parse_doc_key(filename: str) -> DocKey:
         if PathLike_has_separator(filename):
             raise ValueError("파일명에 경로 문자를 사용할 수 없습니다.")
         match = _FILENAME.fullmatch(filename)
         if not match or not match.group(1).strip():
             raise ValueError("파일명은 '문서명_v버전.pdf' 형식이어야 합니다.")
-        return match.group(1).strip(), match.group(2)
+        return DocKey(match.group(1).strip(), match.group(2))
 
     def accept_uploads(self, files: Iterable[tuple[str, bytes]], access_level: int) -> str:
         if access_level not in (1, 2, 3):
