@@ -2,6 +2,7 @@
 기본 규칙으로 계속 답하고 깨진 값을 조건부로 지우는지, 실제 QueryPipeline에 규칙이 반영되는지 본다. 설계: docs/D-21_규칙_적재_구현_설계.md."""
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import threading
@@ -417,3 +418,93 @@ def test_an_unusable_packaged_file_falls_back_to_builtin(rules_dir, packaged, ca
     assert pipeline.current_source == SOURCE_BUILTIN and build.calls == [None]
     assert ask(pipeline) == (None, "질문")
 
+
+
+# ---- 선택 인자 전달: DeviceQueryCoordinator가 run의 서명을 보고 넘기는 값(운용 모드·전환 여부·질문 시각·진행 단계·취소 확인)
+RUN_ARGS = ("operating_mode", "switched_to_offline", "asked_at", "on_stage", "cancel_requested")
+
+
+class RecordingBuild:
+    """run이 받은 위치·키워드 인자를 그대로 적어 두는 파이프라인을 만든다."""
+
+    def __init__(self):
+        self.received: list[tuple] = []
+
+    def __call__(self, bundle):
+        key = None if bundle is None else bundle["version"]
+
+        def run(*args, **kwargs):
+            self.received.append((key, args, kwargs))
+            return key
+        return SimpleNamespace(run=run)
+
+
+def _sent():
+    return {"operating_mode": "OFFLINE", "switched_to_offline": True, "asked_at": object(),
+            "on_stage": lambda stage: None, "cancel_requested": lambda: False}
+
+
+def test_keyword_arguments_reach_the_inner_run_unchanged(rules_dir, packaged):
+    # 포장이 받지 않으면 단말기에서 처리한 질문이 로그에 INTERNAL·전환 아님으로 남고 진행 단계·취소 확인이 끊긴다
+    build, sent = RecordingBuild(), _sent()
+    pipeline = RuleAwarePipeline(build, DeviceRuleStore(rules_dir, packaged_path=packaged), FakeSetting())
+    assert pipeline.run("질문", "범위", "자원", **sent) == 1
+    (key, args, kwargs), = build.received
+    assert (key, args) == (1, ("질문", "범위", "자원"))
+    assert set(kwargs) == set(RUN_ARGS) and all(kwargs[name] is sent[name] for name in RUN_ARGS)
+
+
+def test_without_keyword_arguments_the_inner_run_gets_only_the_three_positionals(rules_dir, packaged):
+    build = RecordingBuild()
+    pipeline = RuleAwarePipeline(build, DeviceRuleStore(rules_dir, packaged_path=packaged), FakeSetting())
+    pipeline.run("질문", "범위", "자원")
+    assert build.received == [(1, ("질문", "범위", "자원"), {})]
+
+
+def test_keyword_arguments_go_to_the_pipeline_built_for_the_new_rules(rules_dir, packaged):
+    deploy(rules_dir, flat(3))
+    build, setting, sent = RecordingBuild(), FakeSetting(), _sent()
+    pipeline = RuleAwarePipeline(build, DeviceRuleStore(rules_dir, packaged_path=packaged), setting)
+    pipeline.run("첫 질문", None, None, **sent)
+    setting.raw = "3"
+    pipeline.run("둘째 질문", None, None, **sent)
+    assert [(key, args[0]) for key, args, _ in build.received] == [(1, "첫 질문"), (3, "둘째 질문")]
+    assert all(kwargs[name] is sent[name] for _, _, kwargs in build.received for name in RUN_ARGS)
+
+
+def test_a_name_the_inner_run_does_not_take_is_not_hidden(rules_dir, packaged):
+    # 포장이 인자를 걸러 버리면 조립이 어긋난 것을 아무도 모른다. 안쪽 run의 TypeError가 그대로 올라와야 한다
+    pipeline, _, _ = make(rules_dir, packaged)             # FakeBuild의 run은 세 자리만 받는다
+    with pytest.raises(TypeError):
+        pipeline.run("질문", None, None, operating_mode="OFFLINE")
+
+
+def test_run_signature_lets_the_coordinator_pass_every_optional_argument(rules_dir, packaged):
+    # coordinator는 run이 **kwargs를 받으면 선택 인자를 모두 넘기고, 앞의 세 자리에 놓인 이름은 넘기지 않는다
+    pipeline, _, _ = make(rules_dir, packaged)
+    params = list(inspect.signature(pipeline.run).parameters.values())
+    assert [p.name for p in params[:3]] == ["question", "scope", "resource"]
+    assert [p.kind for p in params[3:]] == [inspect.Parameter.VAR_KEYWORD]
+    # 그렇게 넘어온 값을 실제 QueryPipeline.run이 모두 받는다(이름이 바뀌면 이 시험이 알려 준다)
+    inspect.signature(QueryPipeline.run).bind(object(), "질문", None, None, **dict.fromkeys(RUN_ARGS))
+
+
+def test_the_real_pipeline_logs_a_switched_question_as_offline_through_the_wrapper(rules_dir, packaged):
+    # 실제 QueryPipeline을 포장해 끝까지 본다. 포장이 인자를 버리면 run의 기본값(INTERNAL·서버 처리·전환 아님)으로 로그가 남는다
+    from datetime import datetime, timezone
+
+    from ondevice_rag.ragcore.domain.enums import OperatingMode, ProcessedBy
+    logged, stages = [], []
+
+    def build(bundle):          # 임베더가 가짜라 embed 단계에서 실패하지만, 그 실패도 처리 로그 한 줄로 남는다
+        return QueryPipeline(embedder=object(), vector_store=object(), engine=object(),
+                             log_writer=SimpleNamespace(write=logged.append), rule_bundle=bundle)
+    pipeline = RuleAwarePipeline(build, DeviceRuleStore(rules_dir, packaged_path=packaged), FakeSetting())
+    scope = SimpleNamespace(access_level=1, db_version=7, collection="chunks_x", doc_ids=frozenset({1}))
+    asked_at = datetime(2026, 11, 16, 9, 0, tzinfo=timezone.utc)
+    result = pipeline.run("질문", scope, None, operating_mode=OperatingMode.OFFLINE, switched_to_offline=True,
+                          asked_at=asked_at, on_stage=stages.append, cancel_requested=lambda: False)
+    ctx, = logged
+    assert (ctx.operating_mode, ctx.switched_to_offline, ctx.asked_at) == (OperatingMode.OFFLINE, True, asked_at)
+    assert (result.operating_mode, result.processed_by) == (OperatingMode.OFFLINE, ProcessedBy.DEVICE)
+    assert result.query_id.startswith("dev-") and stages[:1] == ["analyze"]

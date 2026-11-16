@@ -1,7 +1,8 @@
 """질문 앞에서 동기화로 받은 규칙의 버전이 바뀌었는지 확인해 질의 파이프라인의 규칙을 바꿔 끼우는 포장 (D-21 규칙 적재).
 설계: docs/D-21_규칙_적재_구현_설계.md.
 
-DeviceQueryCoordinator가 쓰는 파이프라인(run(question, scope, resource))을 그대로 만족한다. 규칙을 고르는 우선순위:
+DeviceQueryCoordinator가 쓰는 파이프라인(run(question, scope, resource, **선택 인자))을 그대로 만족한다. 선택 인자는 안쪽
+파이프라인에 그대로 넘긴다. 규칙을 고르는 우선순위:
     ① device_settings.rules_version이 정상이고 그 파일(rules/<버전>.json)이 정상 → 동기화로 받은 규칙(source "synced")
     ② 그 밖(없음·깨짐·파일 없음·검증 실패) → 같이 설치된 기본 규칙 파일(rules/v1.json, "packaged")
     ③ 그것도 없거나 깨졌으면 build(None) = QueryPipeline의 내장 기본 키워드("builtin", warning)
@@ -94,9 +95,15 @@ class RuleAwarePipeline:
     def current_version(self) -> int | None:
         return self._version
 
-    def run(self, question: str, scope: Any, resource: Any) -> Any:
+    def run(self, question: str, scope: Any, resource: Any, **kwargs: Any) -> Any:
+        """지금 규칙의 파이프라인으로 질문을 처리한다. 키워드 인자는 고르거나 바꾸지 않고 안쪽 run에 그대로 넘긴다.
+
+        DeviceQueryCoordinator는 run의 서명을 보고 선택 인자(operating_mode·switched_to_offline·asked_at·on_stage·
+        cancel_requested)를 넘길지 정한다. 이 포장이 받지 않으면 그 값이 조용히 버려져, 단말기에서 처리한 질문이 처리 로그에
+        INTERNAL·전환 아님으로 남고(4.10절, M11) 진행 단계 표시와 단계 사이 취소가 끊긴다. 안쪽 run이 받지 않는 이름이면
+        TypeError가 그대로 올라온다(조립 결함을 숨기지 않는다)."""
         pipeline = self._current_pipeline()
-        return pipeline.run(question, scope, resource)
+        return pipeline.run(question, scope, resource, **kwargs)
 
     # ------------------------------------------------------------ 내부
 
