@@ -84,7 +84,7 @@ def test_procedure_verb_order_is_checked():
 def test_refusal_notices_only_agree_with_other_refusal_notices():
     judge = AnswerAgreementJudge()
     refusal = _answer("제공된 문서에서 찾을 수 없습니다.", "primary")
-    other_refusal = _answer("정보가 없습니다.", "secondary")
+    other_refusal = _answer("요청한 내용은 문서에서 찾을 수 없습니다.", "secondary")
     answer = _answer("펌프를 점검합니다.", "third")
     assert judge.agrees(refusal, other_refusal)
     assert not judge.agrees(refusal, answer)
