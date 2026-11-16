@@ -14,6 +14,10 @@
     파이프라인의 run이 on_stage·cancel_requested 키워드 인자를 받으면 넘기고(ISS-125 제안), 받지 않으면 넘기지
     않는다. 어느 쪽이든 실행 전에 첫 단계(analyze)를 알리므로, 파이프라인이 단계를 알리지 않으면 작업의
     단계는 처음부터 끝까지 analyze(단말기 화면 '검색 중')다.
+
+device_id (ISS-162):
+    run이 device_id를 받으면 질문한 단말기의 device_id를 넘겨 서버 처리 로그(4.10절)에 남긴다. 사후 검증처럼 단말기 없이
+    등급만으로 실행하면 넘기지 않는다.
 """
 from __future__ import annotations
 
@@ -32,18 +36,18 @@ from ondevice_rag.server.query.query_job_board import STAGE_KEYS, CancelCheck, Q
 logger = logging.getLogger(__name__)
 
 FIRST_STAGE = STAGE_KEYS[0]       # analyze
-_OPTIONAL_RUN_ARGS = ("on_stage", "cancel_requested")
+_OPTIONAL_RUN_ARGS = ("on_stage", "cancel_requested", "device_id")
 _VALID_LEVELS = (1, 2, 3)
 
 
 class QueryPipelineLike(Protocol):
-    """공통 코어(C-20). run(question, scope, resource) -> QueryResult. on_stage·cancel_requested는 선택."""
+    """공통 코어(C-20). run(question, scope, resource) -> QueryResult. on_stage·cancel_requested·device_id는 선택."""
 
     def run(self, question: str, scope: SearchScope, resource: Any, **kwargs: Any) -> QueryResult: ...
 
 
 def _supported_run_args(run: Callable[..., Any]) -> frozenset[str]:
-    """run이 받는 선택 키워드 인자(on_stage, cancel_requested). 서명을 읽지 못하면 넘기지 않는다."""
+    """run이 받는 선택 키워드 인자(on_stage, cancel_requested, device_id). 서명을 읽지 못하면 넘기지 않는다."""
     try:
         params = inspect.signature(run).parameters
     except (TypeError, ValueError):
@@ -88,8 +92,9 @@ class ServerQueryService:
         access_level = getattr(device, "access_level", None)
         if access_level is None:
             raise ValueError(f"단말기 {getattr(device, 'device_id', '?')}에 권한 등급이 없습니다")
-        return self.answer_with_level(question, access_level,
-                                      on_stage=on_stage, cancel_requested=cancel_requested)
+        device_id = getattr(device, "device_id", None)
+        return self.answer_with_level(question, access_level, on_stage=on_stage, cancel_requested=cancel_requested,
+                                      device_id=device_id if isinstance(device_id, str) and device_id else None)
 
     def answer_with_level(
         self,
@@ -98,8 +103,9 @@ class ServerQueryService:
         *,
         on_stage: StageReporter | None = None,
         cancel_requested: CancelCheck | None = None,
+        device_id: str | None = None,
     ) -> QueryResult:
-        """정한 등급으로 공통 코어를 실행한다(사후 검증 7.6절도 쓴다)."""
+        """정한 등급으로 공통 코어를 실행한다(사후 검증 7.6절도 쓴다). device_id는 처리 로그용(ISS-162)."""
         level = _check_level(access_level)
         if not isinstance(question, str) or not question.strip():
             raise ValueError("빈 질문은 처리하지 않습니다")
@@ -111,6 +117,8 @@ class ServerQueryService:
             kwargs["on_stage"] = on_stage
         if cancel_requested is not None and "cancel_requested" in self._run_args:
             kwargs["cancel_requested"] = cancel_requested
+        if device_id is not None and "device_id" in self._run_args:
+            kwargs["device_id"] = device_id
         result = self._pipeline.run(question, scope, None, **kwargs)
         if not isinstance(result, QueryResult):
             raise TypeError(f"QueryPipeline.run이 QueryResult가 아닌 값을 돌려주었습니다: {type(result).__name__}")

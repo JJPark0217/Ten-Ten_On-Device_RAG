@@ -270,6 +270,25 @@ def test_kwargs_pipeline_receives_both_callbacks(db):
     assert pipeline.kwargs == {"on_stage": stages.append, "cancel_requested": cancel}
 
 
+def test_device_id_reaches_pipeline_for_device_questions_only(db):
+    """ISS-162: 내부망 질의는 질문한 단말기의 device_id를 처리 로그에 남긴다. 사후 검증(등급만으로 실행)은 넘기지 않는다."""
+    pipeline = KwargsPipeline()
+    service = ServerQueryService(pipeline, db.connect)
+    service.answer_for_device(SimpleNamespace(device_id="dev-a", access_level=2), "질문")
+    assert pipeline.kwargs == {"device_id": "dev-a"}
+    service.answer_with_level("질문", 2)
+    assert pipeline.kwargs == {}
+    service.answer_for_device(SimpleNamespace(device_id="", access_level=2), "질문")   # 빈 값은 넘기지 않는다
+    assert pipeline.kwargs == {}
+
+
+def test_device_id_is_not_passed_to_run_without_it(db):
+    pipeline = OnlyStagePipeline()
+    ServerQueryService(pipeline, db.connect).answer_for_device(SimpleNamespace(device_id="dev-a", access_level=2),
+                                                               "질문")
+    assert pipeline.kwargs == {"on_stage": None}     # device_id를 받지 않는 run에는 넘기지 않는다(TypeError 없음)
+
+
 def test_only_supported_callbacks_are_passed(db):
     pipeline = OnlyStagePipeline()
     stages = []
