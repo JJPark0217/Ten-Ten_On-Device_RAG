@@ -1,0 +1,41 @@
+"""Regressions for PR31 review N1/N2/N4/N5/N13."""
+import pytest
+from ondevice_rag.ragcore.safe.numeric_fact_extractor import NumericFactExtractor
+from ondevice_rag.ragcore.pipeline.query_pipeline import QueryPipeline
+from ondevice_rag.ragcore.analysis.query_metadata_extractor import QueryMetadataExtractor
+
+@pytest.mark.parametrize('text,expected', [
+    ('경보 설정 압력 150 kPa', '경보값'),
+    ('경보 기준 압력 150 kPa', '경보값'),
+    ('정상 압력 100 kPa', '운전값'),
+    ('운전 압력 100~120 kPa', '운전값/범위'),
+    ('경보 압력 150~160 kPa', '경보값/범위'),
+])
+def test_qualifier_and_range_context(text, expected):
+    assert {fact.context for fact in NumericFactExtractor().extract_facts(text, ('압력',))} == {expected}
+
+@pytest.mark.parametrize('text,value', [
+    ('운전 압력 0.5 MPa', 500),
+    ('운전 압력 1 kgf/cm²', 98.0665),
+    ('운전 압력 1 kgf/cm2', 98.0665),
+])
+def test_pressure_units(text, value):
+    facts = NumericFactExtractor().extract_facts(text, ('압력',))
+    assert len(facts) == 1
+    assert facts[0].unit == 'kPa'
+    assert facts[0].value == pytest.approx(value)
+
+@pytest.mark.parametrize('code,evidence', [
+    ('RS485', 'RS-485 통신 설정'),
+    ('AL05', 'AL-05 알람'),
+    ('SUS304', 'SUS 304 소재'),
+    ('DN50', 'DN 50 규격'),
+    ('CH1', 'CH.1 채널'),
+    ('IEC 61010', 'IEC 61010-1 규격'),
+])
+def test_equivalent_unknown_codes(code, evidence):
+    assert QueryPipeline._code_in_chunks(code, [type('Hit', (), {'text': evidence})()])
+
+@pytest.mark.parametrize('question', ['LED 3번 깜빡임', 'STEP 3 실행', 'kPa 150 압력'])
+def test_common_words_not_unknown_codes(question):
+    assert not QueryMetadataExtractor().extract(question).unknown_codes
