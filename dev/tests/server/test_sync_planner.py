@@ -1,4 +1,4 @@
-"""SyncPlanner.plan_for 시험(S-33). 실제 schema.sql을 쓴다. 설계: docs/S-33_plan_for_구현_설계.md."""
+"""SyncPlanner.plan_for 시험(S-33). 실제 schema.sql을 쓴다."""
 from __future__ import annotations
 
 import logging

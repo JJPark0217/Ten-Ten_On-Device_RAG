@@ -2,7 +2,6 @@
 
 파일 DB에 실제 schema.sql을 적용하고, 라우터만 올린 앱에 실제 PerRequestDeviceTokenVerifier를 붙여 인증·본문 검사·
 오류 변환·연결 관리를 본다. 계획 계산 자체(S-33)는 test_sync_planner.py가 맡고 여기서는 라우트가 정하는 것만 본다.
-설계: docs/I-08_sync_plan_라우트_구현_설계.md.
 """
 from __future__ import annotations
 

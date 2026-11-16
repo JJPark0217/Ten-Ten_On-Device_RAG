@@ -1,5 +1,4 @@
 """규칙 묶음(위험 키워드·동의어·장비·측정 항목 사전) 배포 서비스 (상세설계서 v4.1 5.7절, S-32).
-설계: docs/S-32_RuleBundleService_구현_설계.md.
 
 저장
 - 원본(저장소): rules/v<버전>.json. 평평한 객체(version과 사전들이 같은 최상위). 구조는 ragcore.analysis.rule_loader.load_rules가

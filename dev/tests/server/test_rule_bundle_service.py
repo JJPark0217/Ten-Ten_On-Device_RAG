@@ -1,4 +1,4 @@
-"""RuleBundleService 시험(S-32). 파일 DB + 실제 schema.sql + 임시 data_root. 설계: docs/S-32_RuleBundleService_구현_설계.md.
+"""RuleBundleService 시험(S-32). 파일 DB + 실제 schema.sql + 임시 data_root.
 
 원본은 tmp_path에 만든 평평한 JSON(한글 사전 포함)이다. 판정(상태 불변)은 설정·ledger·배포 폴더 전체를 비교한다.
 """
