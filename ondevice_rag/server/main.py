@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -25,6 +26,24 @@ from ondevice_rag.server.documents.original_file_store import OriginalFileStore
 from ondevice_rag.server.query.query_job_board import DEFAULT_WORKERS, QueryJobBoard
 from ondevice_rag.server.query.server_query_service import ServerQueryService
 from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
+
+logger = logging.getLogger(__name__)
+
+
+def _requeue_interrupted_post_verifications(db_connect) -> int:
+    """R-03 startup step 4: make interrupted verification work available again."""
+    connection = db_connect()
+    try:
+        cursor = connection.execute(
+            "UPDATE offline_records SET verify_status = 'QUEUED' WHERE verify_status = 'RUNNING'"
+        )
+        connection.commit()
+        return max(0, int(cursor.rowcount))
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def _session_idle_seconds(config: dict) -> int:
@@ -108,6 +127,8 @@ def create_app(
     async def lifespan(app: FastAPI):
         # R-03 시작 순서: 문서 복구(③) 다음에 워커 시작(④). 복구가 다시 큐에 넣은 작업을 워커가 시작하기 전에 확정해 둔다.
         app.state.recovery_report = recovery.recover_unfinished_documents()
+        app.state.requeued_post_verifications = _requeue_interrupted_post_verifications(db_connect)
+        logger.info("복구한 사후 검증 작업: %s건", app.state.requeued_post_verifications)
         worker.start()
         try:
             yield
