@@ -515,28 +515,305 @@ def test_default_core_reports_missing_modules(tmp_path, monkeypatch):
 
 def test_default_core_checks_constructor_assumption(tmp_path, monkeypatch):
     class OtherStore:
-        def __init__(self, path):            # D-40은 persist_dir로 넘긴다
-            self.path = path
+        def __init__(self, persist_dir):     # D-40은 path로 넘긴다(ChromaVectorStore(path, collection_name, client))
+            self.persist_dir = persist_dir
 
     class Module:
         ChromaVectorStore = OtherStore
 
     monkeypatch.setattr(m.importlib, "import_module", lambda name: Module)
-    with pytest.raises(MissingComponent, match="persist_dir"):
+    with pytest.raises(MissingComponent, match="path"):
         DefaultDeviceCore().vector_store(config_for(tmp_path))
 
 
-def test_default_core_builds_store_with_persist_dir(tmp_path, monkeypatch):
+def test_default_core_builds_store_with_path(tmp_path, monkeypatch):
     class Store:
-        def __init__(self, persist_dir):
-            self.persist_dir = persist_dir
+        def __init__(self, path, collection_name="manual_chunks", client=None):
+            self.path = path
 
     class Module:
         ChromaVectorStore = Store
 
     monkeypatch.setattr(m.importlib, "import_module", lambda name: Module)
     cfg = config_for(tmp_path)
-    assert DefaultDeviceCore().vector_store(cfg).persist_dir == cfg.paths.chroma
+    assert DefaultDeviceCore().vector_store(cfg).path == cfg.paths.chroma
+
+
+def test_default_core_vector_store_matches_real_chroma_constructor():
+    """실제 ChromaVectorStore(C-26~C-29)의 생성자가 D-40이 넘기는 path를 받는다(chromadb 없이 서명만 본다)."""
+    import inspect
+    from ondevice_rag.ragcore.adapters.chroma_vector_store import ChromaVectorStore
+    inspect.signature(ChromaVectorStore).bind(path="var/chroma")
+
+
+# ---------------------------------------------------------------- 공통 코어 연결 (D-40 pipeline, 실제 QueryPipeline)
+
+class _CoreEmbedder:
+    model_id = "test-embedder"
+    dimension = 2
+
+    def embed_texts(self, texts):
+        import numpy as np
+        return np.array([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+
+class _CoreStore:
+    """정해 둔 chunk 하나를 돌려주고, 검색한 컬렉션 이름을 남긴다."""
+
+    def __init__(self):
+        self.collections: list = []
+
+    def search_similar(self, vector, k, where, collection=None):
+        import numpy as np
+        from ondevice_rag.ragcore.domain.objects import RetrievedChunk
+        self.collections.append(collection)
+        return [RetrievedChunk("1-00001", 1, "매뉴얼1", "1", 5, "점검", 1, "공통", "펌프 점검 안내", 0.9,
+                               np.array([1.0, 0.0], dtype=np.float32))][:k]
+
+
+class _CoreEngine:
+    model_id = "test-llm"
+
+    def generate(self, prompt, options):
+        from ondevice_rag.ragcore.domain.objects import LlmOutput
+        return LlmOutput("문서에서 찾았습니다 [1]", None, 0.1)
+
+
+DEVICE_UUID = "6f1c2d3e-4b5a-4c7d-9e8f-0a1b2c3d4e5f"
+
+
+class _CoreChecker:
+    def check(self, ctx, answer):
+        raise AssertionError("시험에서는 부르지 않는다")
+
+
+class _CoreClassifier:
+    def predict_level(self, query_vector):
+        raise AssertionError("시험에서는 부르지 않는다")
+
+
+def _core_parts(cfg, *, connect=None, store=None, classifier=None, checker=None):
+    return CoreParts(cfg, _CoreEngine(), _CoreEmbedder(), store or _CoreStore(), checker, classifier, connect=connect)
+
+
+def _log_rows(cfg) -> list[dict]:
+    import json
+    return [json.loads(line) for path in sorted(cfg.paths.logs.glob("query-*.jsonl"))
+            for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _device_db(cfg):
+    m.open_device_database(cfg.paths)
+    return m.SqliteConnector(cfg.paths.db)
+
+
+def test_default_core_pipeline_builds_query_pipeline_for_device(tmp_path):
+    """D-40: 실제 QueryPipeline에 부품(검증기·분류기 포함)·처리 주체 DEVICE·설정 원본·데이터 기준 폴더를 넘긴다."""
+    import dataclasses
+    from ondevice_rag.ragcore.pipeline.query_pipeline import QueryPipeline
+    base = config_for(tmp_path)
+    cfg = dataclasses.replace(base, raw={**base.raw, "mode": {"k": {"NORMAL": 3}}})
+    parts = _core_parts(cfg, classifier=_CoreClassifier(), checker=_CoreChecker())
+    pipeline = DefaultDeviceCore().pipeline(parts)      # DB 연결이 없으면 규칙 적재 포장 없이 만든다
+    assert isinstance(pipeline, QueryPipeline)
+    assert pipeline.processed_by is ProcessedBy.DEVICE
+    assert pipeline.engine is parts.engine and pipeline.embedder is parts.embedder
+    assert pipeline.retriever.store is parts.vector_store
+    assert pipeline.answer_checker is parts.answer_checker
+    assert pipeline.risk_assessor.classifier is parts.risk_classifier   # 분류기를 빠뜨리면 위험도 판정이 약해진다
+    assert pipeline.log_writer.folder == cfg.paths.logs            # 내부망 질의 요약 줄(D-39)과 같은 폴더
+    assert pipeline.answer_generator.k_by_mode["NORMAL"] == 3      # 설정 원본(mode.k)이 들어간다
+
+
+@pytest.mark.parametrize("method, library", [
+    ("vector_store", "chromadb"),
+    ("embedder", "sentence_transformers"),
+])
+def test_default_core_reports_missing_library_as_missing_part(tmp_path, monkeypatch, method, library):
+    """생성자 안에서 불러오는 라이브러리가 없으면 빠진 부품이다(--allow-missing-core로 시작할 수 있게). 다른 모듈이
+    없어서 난 오류는 진짜 결함이라 그대로 올린다."""
+    import dataclasses
+    for name, expected in ((library, MissingComponent), ("other_module", ModuleNotFoundError)):
+        class NeedsLibrary:
+            def __init__(self, **kw):
+                raise ModuleNotFoundError(f"No module named '{name}'", name=name)
+
+        module = type("Module", (), {"ChromaVectorStore": NeedsLibrary, "SentenceTransformerEmbedder": NeedsLibrary})
+        monkeypatch.setattr(m.importlib, "import_module", lambda n, module=module: module)
+        cfg = config_for(tmp_path)
+        if method == "embedder":
+            cfg = dataclasses.replace(cfg, embedding_path=tmp_path / "e5")
+        with pytest.raises(expected) as raised:
+            getattr(DefaultDeviceCore(), method)(cfg)
+        if expected is MissingComponent:
+            assert library in str(raised.value)
+
+
+def test_default_core_pipeline_reports_constructor_mismatch(tmp_path, monkeypatch):
+    class OldPipeline:
+        def __init__(self, *, embedder, vector_store, engine):      # D-40이 넘기는 인자를 받지 않는 모양
+            pass
+
+    monkeypatch.setattr(m.importlib, "import_module", lambda name: type("Module", (), {"QueryPipeline": OldPipeline}))
+    with pytest.raises(MissingComponent, match="C-20"):
+        DefaultDeviceCore().pipeline(_core_parts(config_for(tmp_path)))
+
+
+def test_default_core_pipeline_answers_offline_with_synced_rules(tmp_path):
+    """규칙 적재 포장(D-21)으로 감싼 실제 파이프라인이 동기화로 받은 규칙을 쓰고, 단말기 컬렉션에서 검색하며,
+    처리 중 전환한 질문을 단말기 처리 로그에 전체 형식으로 남긴다(D-39, ISS-162)."""
+    import json
+    from datetime import datetime, timezone
+    from ondevice_rag.device.query.rule_aware_pipeline import RuleAwarePipeline
+    from ondevice_rag.ragcore.domain.objects import SearchScope
+
+    cfg = config_for(tmp_path)
+    connect = _device_db(cfg)
+    flat = json.loads((m.PROJECT_ROOT / "rules" / "v1.json").read_text(encoding="utf-8"))
+    dictionaries = {key: value for key, value in flat.items() if key != "version"}
+    # 동기화 규칙에만 있는 HIGH 키워드: 이 규칙이 실제로 쓰였는지 위험도로 확인한다
+    dictionaries["risk_keywords"] = {**dictionaries["risk_keywords"],
+                                     "HIGH": [*dictionaries["risk_keywords"]["HIGH"], "시험전용위험어"]}
+    bundle = {"version": 7, "dictionaries": dictionaries}
+    (cfg.paths.rules / "7.json").write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+    with connect() as conn:
+        conn.execute("INSERT INTO device_settings (key, value) VALUES ('rules_version', '7')")
+
+    store = _CoreStore()
+    pipeline = DefaultDeviceCore().pipeline(_core_parts(cfg, connect=connect, store=store))
+    assert isinstance(pipeline, RuleAwarePipeline)
+    assert (pipeline.current_source, pipeline.current_version) == ("synced", 7)
+
+    scope = SearchScope(2, frozenset({1}), frozenset({1}), "chunks_7_test", 7, doc_versions={1: "1"})
+    asked_at = datetime(2026, 11, 16, 9, 30, tzinfo=timezone.utc)
+    result = pipeline.run("펌프 점검 방법은?", scope, None, operating_mode=OperatingMode.OFFLINE,
+                          switched_to_offline=True, asked_at=asked_at, device_id=DEVICE_UUID)
+    assert result.status is QueryStatus.ANSWERED and result.processed_by is ProcessedBy.DEVICE
+    assert store.collections and set(store.collections) == {"chunks_7_test"}
+
+    rows = _log_rows(cfg)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["query_id"].startswith("dev-")
+    assert (row["processed_by"], row["operating_mode"], row["switched_to_offline"], row["device_id"]) == \
+           ("DEVICE", "OFFLINE", True, DEVICE_UUID)
+
+    pipeline.run("시험전용위험어 조치 방법은?", scope, None, operating_mode=OperatingMode.OFFLINE, asked_at=asked_at)
+    assert _log_rows(cfg)[-1]["risk"]["keyword_level"] == "HIGH"
+
+
+def test_default_core_pipeline_starts_with_builtin_rules_when_packaged_file_is_broken(tmp_path, monkeypatch):
+    """함께 설치된 rules/v1.json이 깨졌고 동기화 규칙도 없으면(첫 부팅) 내장 기본 키워드로 시작한다. QueryPipeline이 그
+    파일을 다시 읽어 시작이 멈추면 안 된다."""
+    from ondevice_rag.device.sync import device_rule_store
+    from ondevice_rag.ragcore.pipeline import query_pipeline
+    broken = tmp_path / "broken_v1.json"
+    broken.write_text("{깨진 JSON", encoding="utf-8")
+    monkeypatch.setattr(device_rule_store, "default_rules_path", lambda: broken)
+    monkeypatch.setattr(query_pipeline, "default_rules_path", lambda: broken)
+
+    cfg = config_for(tmp_path)
+    pipeline = DefaultDeviceCore().pipeline(_core_parts(cfg, connect=_device_db(cfg)))
+    assert pipeline.current_source == "builtin"
+    from ondevice_rag.ragcore.domain.objects import SearchScope
+    scope = SearchScope(2, frozenset({1}), frozenset({1}), "chunks_1_test", 1, doc_versions={1: "1"})
+    assert pipeline.run("펌프 점검 방법은?", scope, None).status is QueryStatus.ANSWERED
+    from ondevice_rag.ragcore.analysis.keyword_risk_rule import KeywordRiskRule
+    keywords = m.builtin_rule_bundle()["risk_keywords"]                  # QueryPipeline의 규칙 없는 기본값과 같다
+    assert (tuple(keywords["HIGH"]), tuple(keywords["MEDIUM"])) == \
+           (KeywordRiskRule.HIGH_KEYWORDS, KeywordRiskRule.MEDIUM_KEYWORDS)
+
+
+class _CoreStoreWithIndex(_CoreStore):
+    """시작 정리(LocalIndexSwitcher)가 부르는 메서드도 갖춘 가짜 Vector DB."""
+
+    def list_collections(self):
+        return ["chunks_1_test"]
+
+    def delete_chunks_of_document(self, doc_id, collection=None):
+        return 0
+
+
+class _FakeModelsCore(DefaultDeviceCore):
+    """모델과 Vector DB만 가짜이고, 질의 파이프라인 조립(pipeline())은 실제 D-40 코드를 쓴다."""
+
+    def vector_store(self, config):
+        return _CoreStoreWithIndex()
+
+    def embedder(self, config):
+        return _CoreEmbedder()
+
+    def risk_classifier(self, config):
+        return None
+
+    def engine(self, config, *, cancel_requested, on_generation_end):
+        return _CoreEngine()
+
+
+def test_app_query_logs_end_to_end(app_factory):
+    """D-39 끝까지: 조립한 App에서 coordinator → 규칙 적재 포장 → 실제 QueryPipeline → 처리 로그.
+    처리 중 전환한 질문은 전체 형식 줄 하나(OFFLINE·전환 true·DEVICE·dev-·신원 저장소의 device_id),
+    서버가 답한 질문은 요약 줄 하나, 처음부터 오프라인인 질문은 전체 형식 줄 하나(전환 false)."""
+    from ondevice_rag.device.models import ServerUnreachable
+    from ondevice_rag.ragcore.domain.api_schemas import QueryJobResponse, QueryResultBody, QuerySubmitResponse
+    from ondevice_rag.ragcore.domain.enums import QueryJobStatus
+
+    app = app_factory(_FakeModelsCore())
+    app.start()
+    app.connection_monitor.stop()
+    cfg = app.config
+    with app.connect() as conn:
+        for key, value in (("device_status", "ACTIVE"), ("active_collection", "chunks_1_test"),
+                           ("applied_level", "2"), ("db_version", "7")):
+            conn.execute("INSERT INTO device_settings (key, value) VALUES (?, ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+        conn.execute("INSERT INTO local_documents (doc_id, collection, doc_name, version, access_level, equipment, "
+                     "chunk_count, status, activated_at) VALUES (1, 'chunks_1_test', '매뉴얼1', '1', 1, '공통', 1, "
+                     "'ACTIVE', '2026-11-16T00:00:00+00:00')")
+    mode = {"value": OperatingMode.INTERNAL}
+    app.runtime.decide_operating_mode = lambda: mode["value"]
+
+    def unreachable(question, client_query_id):
+        raise ServerUnreachable("서버 꺼짐")
+
+    app.api.submit_query = unreachable
+
+    # 1) 처리 중 전환(서버 연결 실패)
+    result = app.coordinator.ask("펌프 점검 방법은?")
+    assert result.status is QueryStatus.ANSWERED and result.processed_by is ProcessedBy.DEVICE
+    rows = _log_rows(cfg)
+    assert len(rows) == 1 and "retrieval" in rows[0]                    # 전체 형식 줄
+    row = rows[0]
+    assert row["query_id"].startswith("dev-") and row["query_id"] == result.query_id
+    assert (row["processed_by"], row["operating_mode"], row["switched_to_offline"]) == ("DEVICE", "OFFLINE", True)
+    assert row["device_id"] == app.identity.device_id and row["device_id"]
+
+    # 2) 서버가 답함(DONE): 요약 줄만
+    body = QueryResultBody(query_id="srv-20261116-abc", status=QueryStatus.ANSWERED, processed_by=ProcessedBy.SERVER,
+                           operating_mode=OperatingMode.INTERNAL, db_version=7,
+                           processing_mode=FinalProcessingMode.NORMAL, answer="서버 답")
+    app.api.submit_query = lambda question, client_query_id: QuerySubmitResponse(job_id="j1")
+    app.api.poll_query = lambda job_id: QueryJobResponse(status=QueryJobStatus.DONE, stage="answer_check", result=body)
+    assert app.coordinator.ask("두 번째 질문").processed_by is ProcessedBy.SERVER
+    new = _log_rows(cfg)[1:]
+    assert len(new) == 1 and "retrieval" not in new[0] and new[0]["query_id"] == "srv-20261116-abc"
+
+    # 3) 처음부터 오프라인
+    mode["value"] = OperatingMode.OFFLINE
+    assert app.coordinator.ask("세 번째 질문").processed_by is ProcessedBy.DEVICE
+    new = _log_rows(cfg)[2:]
+    assert len(new) == 1 and "retrieval" in new[0]
+    assert (new[0]["operating_mode"], new[0]["switched_to_offline"], new[0]["device_id"]) == \
+           ("OFFLINE", False, app.identity.device_id)
+
+
+def test_app_wires_db_connection_and_device_id(app_factory):
+    """조립: 규칙 적재가 쓸 DB 연결을 넘기고, coordinator는 신원 저장소의 device_id를 처리 로그에 넘긴다(ISS-162)."""
+    core = FakeCore()
+    app = app_factory(core)
+    app.start()
+    assert core.pipeline_obj.parts.connect is app.connect
+    assert app.identity.device_id and app.coordinator._current_device_id() == app.identity.device_id
 
 
 def test_default_core_engine_passes_model_id_and_callbacks(tmp_path, monkeypatch):
@@ -892,11 +1169,11 @@ def test_broken_sensor_stops_at_step_4(app_factory):
 
 def test_construct_keeps_real_errors_inside_constructor(tmp_path, monkeypatch):
     class Buggy:
-        def __init__(self, persist_dir):
+        def __init__(self, path):
             len(None)                           # 생성자 안의 진짜 결함
 
     class Missing:
-        def __init__(self, persist_dir):
+        def __init__(self, path):
             raise FileNotFoundError("chroma.sqlite3")
 
     for cls, expected in ((Buggy, TypeError), (Missing, MissingComponent)):
@@ -1246,7 +1523,7 @@ def test_construct_builds_classes_without_signature(tmp_path, monkeypatch):
 
     monkeypatch.setattr(m.importlib, "import_module", lambda name: type("Module", (), {"ChromaVectorStore": FromDict}))
     made = DefaultDeviceCore().vector_store(config_for(tmp_path))
-    assert isinstance(made, FromDict) and made["persist_dir"] == config_for(tmp_path).paths.chroma
+    assert isinstance(made, FromDict) and made["path"] == config_for(tmp_path).paths.chroma
 
 
 def test_load_web_server_checks_jinja2(monkeypatch):

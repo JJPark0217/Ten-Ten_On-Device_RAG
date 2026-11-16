@@ -225,7 +225,7 @@ class FakeClock:
 
 
 def make(connect, *, mode=OperatingMode.OFFLINE, settings=None, server=None, index=None, pipeline=None,
-         clock=None, poll=0.001, timeout=30.0, progress=None, runtime=None):
+         clock=None, poll=0.001, timeout=30.0, progress=None, runtime=None, device_id=None):
     index = index or FakeIndex()
     pipeline = pipeline or FakePipeline(index)
     runtime = runtime or FakeRuntime(mode)
@@ -234,7 +234,7 @@ def make(connect, *, mode=OperatingMode.OFFLINE, settings=None, server=None, ind
         settings=settings or FakeSettings(), runtime=runtime, server=server or FakeServer(),
         index=index, pipeline=pipeline, history=OfflineHistoryRepository(), connect=connect,
         progress=progress, server_timeout_s=timeout, poll_interval_s=poll, clock=clock or FakeClock(),
-        now=lambda: ASKED,
+        now=lambda: ASKED, device_id=device_id,
     )
     return c, index, pipeline
 
@@ -1144,7 +1144,43 @@ def test_kwargs로_받으면_모두_넘긴다(connect):
     index = FakeIndex()
     c, _, _ = make(connect, index=index, pipeline=Loose(index))
     c.ask("질문")
+    # device_id 제공 함수를 주지 않았으면 device_id는 넘기지 않는다
     assert set(seen) == {"operating_mode", "switched_to_offline", "asked_at", "on_stage", "cancel_requested"}
+
+
+@pytest.mark.parametrize("provider, expected", [
+    (lambda: "6f1c2d3e-4b5a-4c7d-9e8f-0a1b2c3d4e5f", "6f1c2d3e-4b5a-4c7d-9e8f-0a1b2c3d4e5f"),
+    (lambda: None, None),                         # 아직 신원이 없으면 null
+    (lambda: "", None),                           # 빈 값도 null
+    (lambda: 1 / 0, None),                        # 읽기가 실패해도 질문은 처리한다
+], ids=["값", "없음", "빈_값", "읽기_실패"])
+def test_device_id를_받으면_신원_저장소의_값을_넘긴다(connect, provider, expected):
+    """ISS-162: 처리 로그(C-24)의 device_id. 질문마다 제공 함수를 다시 읽는다(신원 재생성 뒤의 값)."""
+    seen = {}
+
+    class Loose(FakePipeline):
+        def run(self, question, scope_, resource, **kwargs):
+            seen.update(kwargs)
+            return super().run(question, scope_, resource)
+
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=Loose(index), device_id=provider)
+    assert c.ask("질문").status is QueryStatus.ANSWERED
+    assert "device_id" in seen and seen["device_id"] == expected
+
+
+def test_device_id를_받지_않는_파이프라인에는_넘기지_않는다(connect):
+    seen = {}
+
+    class Partial(FakePipeline):
+        def run(self, question, scope_, resource, *, operating_mode=None):
+            seen["mode"] = operating_mode
+            return super().run(question, scope_, resource)
+
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=Partial(index), device_id=lambda: "6f1c2d3e-4b5a-4c7d-9e8f-0a1b2c3d4e5f")
+    assert c.ask("질문").status is QueryStatus.ANSWERED          # TypeError 없이
+    assert seen == {"mode": OperatingMode.OFFLINE}
 
 
 def test_supported_run_args_서명을_읽지_못하면_넘기지_않는다():
@@ -1154,7 +1190,7 @@ def test_supported_run_args_서명을_읽지_못하면_넘기지_않는다():
     # 선택 인자 이름이 위치 인자 세 자리 안에 있으면 위치로 이미 채워지므로 넘기지 않는다
     assert supported_run_args(lambda q, s, on_stage=None, resource=None: None) == frozenset()
     assert supported_run_args(lambda q, s, r, **kw: None) == {"operating_mode", "switched_to_offline", "asked_at",
-                                                              "on_stage", "cancel_requested"}
+                                                              "on_stage", "cancel_requested", "device_id"}
     assert "on_stage" not in supported_run_args(lambda q, on_stage, r, **kw: None)
 
     class Unreadable:
