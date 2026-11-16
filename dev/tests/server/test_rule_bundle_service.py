@@ -872,13 +872,14 @@ def test_bundle_json_round_trips_as_the_device_stores_it(service, src):
     assert RuleBundle.model_validate_json(bundle.model_dump_json()) == bundle
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError,
-                   reason="알려진 불일치: 단말기가 저장하는 {version, dictionaries} 파일을 load_rules(평평한 형식)가 읽지 못한다. "
-                          "단말기 적재 코드(D-21/D-40)가 {**dictionaries, 'version': v}로 펴서 넘기면 해결된다")
-def test_deployed_file_cannot_be_read_by_load_rules_directly(service, src, rules_dir):
+def test_deployed_file_is_not_flat_so_load_rules_rejects_it_and_the_device_flattens_it_first(service, src, rules_dir):
+    # 서버가 배포하는 {version, dictionaries}는 load_rules가 읽는 평평한 형태가 아니다. 단말기 적재 코드(DeviceRuleStore)가
+    # {**dictionaries, "version": N}로 펴서 validate_rules에 넘긴다(D-21). 이 계약이 바뀌면 이 시험이 알려 준다
+    from ondevice_rag.device.sync.device_rule_store import DeviceRuleStore
     service.publish(src(flat(3)))
-    load_rules(rules_dir / "3.json")
-    # 해결되면 XPASS(strict)가 실패로 알려 준다. 그때 이 시험을 평평하게 편 파일을 읽는 시험으로 바꾼다
+    with pytest.raises(ValueError):
+        load_rules(rules_dir / "3.json")
+    assert DeviceRuleStore(rules_dir).load(3) == flat(3)
 
 
 def test_flattened_deployed_bundle_is_accepted_by_load_rules(service, src, tmp_path):
@@ -987,15 +988,49 @@ def test_publish_with_a_broken_rules_version_logs_one_warning(service, src, db_p
     assert [r.levelno for r in caplog.records] == [logging.WARNING]
 
 
-def test_the_validated_bytes_are_the_deployed_bytes(service, src, rules_dir, monkeypatch):
-    # 원본을 두 번 읽지 않는다: load_rules는 원본이 아니라 읽은 바이트의 사본을 본다
+def test_the_validated_object_is_the_deployed_object(service, src, rules_dir, monkeypatch):
+    # 원본을 두 번 읽지 않는다: validate_rules가 받은 파싱 결과와 배포 파일의 내용이 같은 객체에서 나온다
     from ondevice_rag.ragcore.analysis import rule_loader
-    real, seen = rule_loader.load_rules, []
+    real, seen = rule_loader.validate_rules, []
 
-    def spy(path):
-        seen.append((Path(path), Path(path).read_bytes()))
-        return real(path)
-    monkeypatch.setattr(rule_loader, "load_rules", spy)
-    path = src(flat(3))
+    def spy(data):
+        seen.append(json.loads(json.dumps(data)))            # 호출 순간의 값을 복사해 둔다
+        return real(data)
+    monkeypatch.setattr(rule_loader, "validate_rules", spy)
+    source = flat(3, thresholds={"a": 1e-7})
+    service.publish(src(source))
+    assert seen == [source]
+    deployed = json.loads((rules_dir / "3.json").read_text(encoding="utf-8"))
+    assert deployed == {"version": 3, "dictionaries": {k: v for k, v in source.items() if k != "version"}}
+
+
+@pytest.mark.parametrize("bad", [
+    flat(3, risk_keywords={"HIGH": [""], "MEDIUM": []}),          # 빈 키워드(모든 질문을 HIGH로 만든다)
+    flat(3, risk_keywords={"HIGH": [" "], "MEDIUM": []}),
+    flat(3, measured_terms=["압력", 3]),
+    flat(3, synonyms={"": ["x"]}),
+    flat(3, equipment={"MEP-803A": ["803A", ""]}),
+])
+def test_publish_rejects_blank_or_mistyped_words(service, src, db_path, rules_dir, bad):
+    before = snapshot(db_path, rules_dir)
+    with pytest.raises(ValueError):
+        service.publish(src(bad))
+    assert snapshot(db_path, rules_dir) == before and not rules_dir.exists()
+
+
+def test_publish_deploys_exactly_what_was_validated_even_if_the_source_changes(service, src, rules_dir, monkeypatch):
+    # 검증 직후 원본이 바뀌어도(원본을 다시 읽는 구현이면) 검증한 내용이 아닌 것이 배포된다
+    from ondevice_rag.ragcore.analysis import rule_loader
+    real = rule_loader.validate_rules
+    source = flat(3)
+    path = src(source)
+
+    def spy(data):
+        result = real(data)
+        path.write_text(json.dumps(flat(3, risk_keywords={"HIGH": ["바뀐단어"], "MEDIUM": []}), ensure_ascii=False),
+                        encoding="utf-8")
+        return result
+    monkeypatch.setattr(rule_loader, "validate_rules", spy)
     service.publish(path)
-    assert len(seen) == 1 and seen[0][0] != path and seen[0][1] == path.read_bytes()
+    deployed = json.loads((rules_dir / "3.json").read_text(encoding="utf-8"))
+    assert deployed["dictionaries"] == {k: v for k, v in source.items() if k != "version"}
