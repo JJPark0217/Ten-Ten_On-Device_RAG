@@ -1,25 +1,33 @@
 [Unit]
 Description=Ten-Ten On-Device RAG management server
-After=network-online.target ollama.service
-Wants=network-online.target
+After=ollama.service
 Requires=ollama.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=ondevice-rag
 Group=ondevice-rag
-WorkingDirectory=/opt/ten-ten
-Environment=PYTHONPATH=/opt/ten-ten
+WorkingDirectory=/opt/ondevice-rag
+Environment=PYTHONPATH=/opt/ondevice-rag
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/ten-ten/.venv/bin/python -m ondevice_rag.server.run
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=ANONYMIZED_TELEMETRY=False
+CacheDirectory=ondevice-rag
+Environment=XDG_CACHE_HOME=%C/ondevice-rag
+ExecStart=/opt/ondevice-rag/.venv/bin/python -m ondevice_rag.server.run
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=30
+SyslogIdentifier=ondevice-rag-server
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/ten-ten/var
+ReadWritePaths=/opt/ondevice-rag/var
 
 [Install]
 WantedBy=multi-user.target

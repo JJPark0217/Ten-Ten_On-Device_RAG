@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -9,13 +10,17 @@ from ondevice_rag.ragcore.adapters.chroma_vector_store import ChromaVectorStore
 from ondevice_rag.ragcore.adapters.ollama_engine import OllamaEngine
 from ondevice_rag.ragcore.adapters.pymupdf_text_extractor import PyMuPdfTextExtractor
 from ondevice_rag.ragcore.adapters.sentence_transformer_embedder import SentenceTransformerEmbedder
+from ondevice_rag.ragcore.adapters.sklearn_risk_classifier import SklearnRiskClassifier
+from ondevice_rag.ragcore.analysis.rule_loader import load_rules
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database_initializer import initialize_database
 from ondevice_rag.ragcore.domain.enums import AnswerCheckMethod, ProcessedBy
 from ondevice_rag.ragcore.pipeline.query_pipeline import QueryPipeline
+from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
 from ondevice_rag.ragcore.verification.pass_through_answer_checker import PassThroughAnswerChecker
 from ondevice_rag.server.main import create_app
 from ondevice_rag.server.storage.data_layout import ensure_data_layout
+from ondevice_rag.server.sync.rule_bundle_service import RuleBundleService
 from ondevice_rag.server.verification.ensemble_answer_verifier import EnsembleAnswerVerifier
 
 logger = logging.getLogger("ondevice_rag.server.run")
@@ -48,6 +53,53 @@ def _cuda_available() -> bool:
         return False
 
 
+def _latest_rule_source(root: Path) -> Path:
+    candidates = []
+    for path in (root / "rules").glob("v*.json"):
+        match = re.fullmatch(r"v(\d+)\.json", path.name)
+        if match:
+            candidates.append((int(match.group(1)), path))
+    if not candidates:
+        raise FileNotFoundError("No versioned rule source found under rules/v<version>.json")
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def _equipment_resolver(equipment_dictionary: dict[str, Any]):
+    patterns: list[tuple[str, re.Pattern[str]]] = []
+    for official, entry in equipment_dictionary.items():
+        aliases = entry.get("aliases", []) if isinstance(entry, dict) else entry
+        if aliases is None:
+            aliases = []
+        if isinstance(aliases, str):
+            aliases = [aliases]
+        for alias in (str(official), *(str(item) for item in aliases)):
+            if not alias:
+                continue
+            if re.search(r"[A-Za-z0-9]", alias):
+                expression = (
+                    r"(?<![A-Za-z0-9_-])" + re.escape(alias) +
+                    r"(?![A-Za-z0-9_-])"
+                )
+            else:
+                expression = re.escape(alias)
+            patterns.append((str(official), re.compile(expression, re.IGNORECASE)))
+
+    def resolve(document_name, pages) -> str:
+        parts = [str(document_name)]
+        for page in pages:
+            if isinstance(page, str):
+                parts.append(page)
+            elif isinstance(page, dict):
+                parts.append(str(page.get("text") or ""))
+            else:
+                parts.append(str(getattr(page, "text", "") or ""))
+        combined = "\n".join(parts)
+        found = {official for official, pattern in patterns if pattern.search(combined)}
+        return next(iter(found)) if len(found) == 1 else "공통"
+
+    return resolve
+
+
 def build_runtime_app(config_dir: str | Path | None = None):
     """Load local models/adapters before app startup; no network model downloads are performed."""
     root = Path(__file__).resolve().parents[2]
@@ -58,9 +110,20 @@ def build_runtime_app(config_dir: str | Path | None = None):
     schema_path = Path(__file__).with_name("storage") / "schema.sql"
     initialize_database(database_path, schema_path)
 
+    # Publish the repository's latest versioned rule source before the API opens.
+    rule_source = _latest_rule_source(root)
+    rule_bundle = load_rules(rule_source)
+    rule_bundle_service = RuleBundleService(database_path, data_root)
+    rule_bundle_service.publish(rule_source)
+
     models = config.get("models") or {}
     server_config = config.get("server") or {}
-    server_model = models.get("server_llm", "qwen2.5:7b")
+    ensemble_config = config.get("ensemble") or {}
+    server_model = str(
+        ensemble_config.get("primary")
+        or models.get("server_llm")
+        or "qwen2.5:7b"
+    )
     embedding_id = models.get("embedding", "multilingual-e5-small")
     embedding_path = models.get("embedding_path")
     if not embedding_path:
@@ -87,42 +150,66 @@ def build_runtime_app(config_dir: str | Path | None = None):
     engines = [primary]
     checker = None
     try:
-        # R-03 step 2: check the preloaded model and force its first load before opening API.
         primary.ensure_ready()
         answer_check_mode = str((config.get("answer_check") or {}).get("server", "NONE")).upper()
         if answer_check_mode == AnswerCheckMethod.NONE.value:
             checker = PassThroughAnswerChecker()
         elif answer_check_mode == AnswerCheckMethod.ENSEMBLE.value:
-            ensemble_config = config.get("ensemble") or {}
-            secondary_models = ensemble_config.get("secondary_models") or []
-            if not secondary_models:
-                raise RuntimeError(
-                    "answer_check.server=ENSEMBLE requires ensemble.secondary_models; "
-                    "confirm model availability and licence before enabling it"
-                )
+            configured_models = ensemble_config.get("models") or []
+            if not isinstance(configured_models, list) or not all(
+                isinstance(model_id, str) and model_id.strip() for model_id in configured_models
+            ):
+                raise ValueError("ensemble.models must be a list of non-empty model identifiers")
+            model_ids = list(dict.fromkeys(model_id.strip() for model_id in configured_models))
+            if server_model not in model_ids:
+                raise RuntimeError("ensemble.primary must be included in ensemble.models")
+            secondary_model_ids = [model_id for model_id in model_ids if model_id != server_model]
+            if not secondary_model_ids:
+                raise RuntimeError("answer_check.server=ENSEMBLE requires secondary models in ensemble.models")
+
             secondary_engines = []
-            for model_id in secondary_models:
+            for model_id in secondary_model_ids:
                 engine = OllamaEngine(
-                    model_id=str(model_id),
+                    model_id=model_id,
                     base_url=ollama_url,
                     timeout_s=float(server_config.get("ollama_timeout_s", 60)),
                 )
                 engine.ensure_ready()
                 secondary_engines.append(engine)
                 engines.append(engine)
+
+            agreement_config = config.get("agreement") or {}
+            judge = AnswerAgreementJudge(
+                numeric_tolerance=float(agreement_config.get("numeric_tolerance", 0.01)),
+                step_order_min=float(agreement_config.get("step_order_min", 0.8)),
+                semantic_min=float(agreement_config.get("semantic_min", 0.85)),
+                embedder=embedder,
+                equipment_dictionary=rule_bundle.get("equipment"),
+                measured_terms=rule_bundle.get("measured_terms"),
+                qualifier_groups=rule_bundle.get("numeric_qualifier_groups"),
+            )
             checker = EnsembleAnswerVerifier(
                 secondary_engines,
                 timeout_s=float(ensemble_config.get("timeout_s", 20)),
                 max_tokens_by_mode=(config.get("mode") or {}).get("max_tokens"),
+                judge=judge,
             )
         else:
             raise ValueError(f"Unsupported answer_check.server setting: {answer_check_mode}")
 
+        risk_classifier_path = models.get("risk_classifier_path")
+        classifier = SklearnRiskClassifier(
+            _resolve(root, risk_classifier_path) if risk_classifier_path else None,
+            expected_dimension=getattr(embedder, "dimension", None),
+            expected_embedding_model_id=embedding_id,
+        )
         pipeline = QueryPipeline(
             embedder=embedder,
             vector_store=vector_store,
             engine=primary,
             answer_checker=checker,
+            classifier=classifier,
+            rule_bundle=rule_bundle,
             config=config,
             processed_by=ProcessedBy.SERVER,
             data_root=data_root,
@@ -135,7 +222,9 @@ def build_runtime_app(config_dir: str | Path | None = None):
             embedder=embedder,
             pdf_extractor=pdf_extractor,
             tokenizer=tokenizer,
+            equipment_resolver=_equipment_resolver(rule_bundle.get("equipment") or {}),
             query_pipeline=pipeline,
+            rule_bundle_service=rule_bundle_service,
         )
         app.state.runtime_engines = engines
         app.state.runtime_answer_checker = checker

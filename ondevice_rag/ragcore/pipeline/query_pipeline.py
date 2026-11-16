@@ -1,6 +1,7 @@
 """Shared server/device question-processing pipeline (design sections 4.4-4.10)."""
 from __future__ import annotations
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 import logging
 import re
@@ -239,13 +240,20 @@ class QueryPipeline:
     def _finish(self, ctx):
         is_abstain = ctx.abstain is not None
         ctx.processing_mode = (FinalProcessingMode.ABSTAIN if is_abstain else FinalProcessingMode(ctx.decided_mode.value))
+        if not is_abstain and ctx.answer is not None and ctx.answer_check is not None:
+            chosen_text = ctx.answer_check.chosen_answer
+            if chosen_text is not None:
+                changes = {"text": chosen_text}
+                if ctx.answer_check.chosen_model_id is not None:
+                    changes["model_id"] = ctx.answer_check.chosen_model_id
+                    changes["token_logprobs"] = ctx.answer_check.chosen_token_logprobs
+                ctx.answer = replace(ctx.answer, **changes)
+        # Keep the chosen model metadata in the JSONL log as well as the returned answer.
         self._write_log(ctx)
         if is_abstain:
             return QueryResult(ctx.query_id, QueryStatus.ABSTAINED, ctx.processing_mode,
                                ctx.processed_by, ctx.operating_mode, ctx.db_version, abstain=ctx.abstain,
                                answer_check=ctx.answer_check)
-        chosen = ctx.answer_check.chosen_answer if ctx.answer_check else None
-        answer = getattr(chosen, "text", chosen) if chosen else ctx.answer.text
         return QueryResult(ctx.query_id, QueryStatus.ANSWERED, ctx.processing_mode,
-                           ctx.processed_by, ctx.operating_mode, ctx.db_version, answer=answer,
+                           ctx.processed_by, ctx.operating_mode, ctx.db_version, answer=ctx.answer.text,
                            sources=ctx.answer.sources, answer_check=ctx.answer_check)

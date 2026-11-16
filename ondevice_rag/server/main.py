@@ -26,6 +26,7 @@ from ondevice_rag.server.documents.original_file_store import OriginalFileStore
 from ondevice_rag.server.query.query_job_board import DEFAULT_WORKERS, QueryJobBoard
 from ondevice_rag.server.query.server_query_service import ServerQueryService
 from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
+from ondevice_rag.server.sync.rule_bundle_service import RuleBundleService
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ def create_app(
     query_pipeline=None,
     device_token_verifier=None,
     post_verification_worker=None,
+    rule_bundle_service: RuleBundleService | None = None,
 ) -> FastAPI:
     """Build the app; adapters are injected so missing team adapters fail explicitly.
 
@@ -174,6 +176,7 @@ def create_app(
     app.state.query_jobs = query_jobs
     app.state.device_token_verifier = device_token_verifier
     app.state.post_verification_worker = post_verification_worker
+    app.state.rule_bundle_service = rule_bundle_service
     app.state.runtime_engines = []
     app.state.runtime_answer_checker = None
     app.include_router(admin_router)

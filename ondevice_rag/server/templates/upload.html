@@ -19,6 +19,7 @@
 {% block scripts %}<script>
 const form=document.getElementById("upload-form"),fileInput=document.getElementById("upload-files");
 const dropZone=document.getElementById("drop-zone"),selected=document.getElementById("selected-files");
+const failureMessages={FILENAME_INVALID:"파일명 규칙에 맞지 않습니다.",DELETING_IN_PROGRESS:"삭제 진행 중인 문서입니다.",ENCRYPTED:"암호화된 문서입니다.",CORRUPTED:"손상된 파일입니다.",NO_TEXT:"텍스트를 추출할 수 없습니다.",INDEXING_ERROR:"문서 등록 중 오류가 발생했습니다.",DUPLICATE:"이미 등록된 문서입니다."};
 function showSelectedFiles(){selected.textContent=fileInput.files.length?Array.from(fileInput.files).map(f=>f.name).join(", "):"선택된 파일이 없습니다.";}
 dropZone.addEventListener("click",e=>{if(e.target!==fileInput)fileInput.click();});
 dropZone.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();fileInput.click();}});
@@ -46,7 +47,7 @@ async function poll(id){
  (b.files||[]).forEach(file=>{
   const item=document.createElement("div");item.className="progress-item";
   const label=document.createElement("strong");label.textContent=file.file_name+" — "+file.status;
-  const reason=document.createElement("span");reason.className="muted";reason.textContent=[file.reason,file.result].filter(Boolean).join(" · ");
+  const reason=document.createElement("span");reason.className="muted";reason.textContent=failureMessages[file.reason]||file.result||"";
   const progress=document.createElement("progress");progress.max=100;progress.value=Number(file.progress_percent)||0;
   item.append(label,reason,progress);list.append(item);
  });

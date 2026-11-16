@@ -82,6 +82,8 @@ class EnsembleAnswerVerifier:
                 total=1,
                 timed_out=timed_out,
                 chosen_answer=primary.text,
+                chosen_model_id=primary.model_id,
+                chosen_token_logprobs=primary.token_logprobs,
             )
         majority = self.judge.find_majority(answers)
         return AnswerCheck(
@@ -91,6 +93,8 @@ class EnsembleAnswerVerifier:
             total=len(answers),
             timed_out=timed_out,
             chosen_answer=majority.representative.text,
+            chosen_model_id=majority.representative.model_id,
+            chosen_token_logprobs=majority.representative.token_logprobs,
             fail_reason=None if majority.passed else AbstainReason.ENSEMBLE_DISAGREE,
         )
 

@@ -7,10 +7,37 @@
 <tbody id="device-rows"><tr><td colspan="8">불러오는 중...</td></tr></tbody>
 </table></div>
 <p id="message" class="message" role="status"></p>
+<dialog id="admin-password-dialog">
+ <form id="admin-password-form">
+  <label for="admin-password-input">관리자 암호</label>
+  <input id="admin-password-input" type="password" autocomplete="current-password" required>
+  <div class="actions"><button type="button" id="admin-password-cancel">취소</button><button type="submit" class="primary">확인</button></div>
+ </form>
+</dialog>
 </section>
 {% endblock %}
 {% block scripts %}<script>
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function requestAdminPassword(){
+ const dialog=document.getElementById("admin-password-dialog");
+ const form=document.getElementById("admin-password-form");
+ const input=document.getElementById("admin-password-input");
+ return new Promise(resolve=>{
+  let settled=false;
+  const finish=value=>{
+   if(settled)return;
+   settled=true;
+   dialog.close();
+   input.value="";
+   resolve(value);
+  };
+  form.onsubmit=e=>{e.preventDefault();finish(input.value);};
+  document.getElementById("admin-password-cancel").onclick=()=>finish(null);
+  dialog.oncancel=e=>{e.preventDefault();finish(null);};
+  dialog.showModal();
+  input.focus();
+ });
+}
 async function loadDevices(){
  const message=document.getElementById("message");
  const r=await fetch("/admin/api/devices");
@@ -35,16 +62,16 @@ document.getElementById("device-rows").addEventListener("click",async e=>{
   const name=window.prompt("승인할 단말기 이름을 입력하세요.");if(name===null||!name.trim())return;
   const level=window.prompt("권한 등급을 입력하세요 (1 일반 / 2 제한 / 3 기밀).","1");
   if(!["1","2","3"].includes(level))return;
-  const password=window.prompt("관리자 암호를 다시 입력하세요.");if(password===null)return;
+  const password=await requestAdminPassword();if(password===null)return;
   endpoint+="/approve";body={device_name:name.trim(),access_level:Number(level),admin_password:password};
  }else if(action==="level"){
   const level=window.prompt("새 권한 등급을 입력하세요 (1 일반 / 2 제한 / 3 기밀).");
   if(!["1","2","3"].includes(level))return;
-  const password=window.prompt("관리자 암호를 다시 입력하세요.");if(password===null)return;
+  const password=await requestAdminPassword();if(password===null)return;
   endpoint+="/access-level";body={access_level:Number(level),admin_password:password};
  }else{
   if(!window.confirm("이 단말기를 사용 중지할까요?"))return;
-  const password=window.prompt("관리자 암호를 다시 입력하세요.");if(password===null)return;
+  const password=await requestAdminPassword();if(password===null)return;
   endpoint+="/suspend";body={admin_password:password};
  }
  const response=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
