@@ -129,6 +129,7 @@ class ErrorCode(_StrEnum):
     NOT_FOUND = "NOT_FOUND"                                 # 404
     DOC_DELETING = "DOC_DELETING"                           # 409 삭제 중인 문서
     INVALID_INPUT = "INVALID_INPUT"                         # 422
+    INTERNAL_ERROR = "INTERNAL_ERROR"                       # 500 서버 내부 오류
 
 
 class DeviceStatus(_StrEnum):

@@ -26,7 +26,9 @@ admin:                            # T-17 (7.5절)
   session_idle_min: 10            # 관리 화면 세션 무조작 만료 시간, 분. AdminSessionStore(S-04)
 
 server:                           # T-17 (7.5절)
+  num_ctx: 4096                   # Ollama context window; matches EvidencePromptBuilder's production budget
   query_workers: 4                # 내부망 질의 처리 풀 스레드 수. QueryJobBoard(S-29, NFR-18)
+  cookie_secure: true
 
 # Search confidence thresholds and weights (T-10).
 confidence:
@@ -54,3 +56,15 @@ chunk:
 answer_check:
   server: NONE
   device: NONE
+
+# Answer agreement thresholds (detailed design §7.5).
+agreement:
+  numeric_tolerance: 0.01
+  step_order_min: 0.8
+  semantic_min: 0.85
+
+# The primary generator is included in ensemble.models.
+ensemble:
+  models: [qwen2.5:7b, exaone3.5:7.8b, gemma2:9b]
+  primary: qwen2.5:7b
+  timeout_s: 20

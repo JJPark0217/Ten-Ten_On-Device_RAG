@@ -52,6 +52,7 @@ ERROR_HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.NOT_FOUND: 404,
     ErrorCode.DOC_DELETING: 409,
     ErrorCode.INVALID_INPUT: 422,
+    ErrorCode.INTERNAL_ERROR: 500,
 }
 
 

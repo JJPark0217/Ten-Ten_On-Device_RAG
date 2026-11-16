@@ -83,6 +83,15 @@ class QueryMeta:
     unknown_codes: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class PageText:
+    """One-based PDF page text with distinct font sizes in points (C-33/C-37)."""
+
+    page_number: int
+    text: str
+    font_sizes: tuple[float, ...] = ()
+
+
 # ---------------------------------------------------------------- 검색 결과
 
 @dataclass(frozen=True)
@@ -240,7 +249,9 @@ class AnswerCheck:
     timed_out: int = 0                  # 시간 초과·오류로 답하지 못한 모델 수
     answer_confidence: float | None = None
     regenerations: int = 0              # 설계서(v3): 0이면 재생성 없음(부록 A). 저장할 테이블 열도 NULL 허용하지 않음(7.2절, 7.3절)
-    chosen_answer: str | None = None    # V-19(대표 답변 출력)를 구현할 때 “chosen_answer가 None이면 첫 답변을 쓴다”는 처리 필요
+    chosen_answer: str | None = None
+    chosen_model_id: str | None = None
+    chosen_token_logprobs: tuple[float, ...] | None = None
     fail_reason: AbstainReason | None = None
 
 
