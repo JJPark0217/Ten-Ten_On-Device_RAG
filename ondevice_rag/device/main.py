@@ -54,7 +54,9 @@ import inspect
 import logging
 import logging.handlers
 import math
+import numbers
 import os
+import signal
 import sqlite3
 import ssl
 import sys
@@ -368,6 +370,23 @@ class DeviceCore(Protocol):
     def pipeline(self, parts: CoreParts) -> _Pipeline: ...
 
 
+def _accepts_keyword(cls: Any, name: str) -> bool:
+    """생성자가 name 키워드(또는 **kwargs)를 받는지. 모양을 알 수 없으면 거짓(넘기지 않는 쪽이 안전하다)."""
+    try:
+        parameters = inspect.signature(cls).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) or p.kind is p.VAR_KEYWORD
+               for p in parameters)
+
+
+def _as_int(value: Any) -> int | None:
+    """정수면 int, 아니면 None(bool·None·실수는 차원으로 보지 않는다). numpy 정수도 받는다."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        return None
+    return int(value)
+
+
 def _load_class(module: str, name: str, component: str) -> Any:
     try:
         return getattr(importlib.import_module(module), name)
@@ -380,7 +399,11 @@ class DefaultDeviceCore:
 
         ChromaVectorStore(persist_dir)            단말기 컬렉션 이름은 호출마다 넘긴다(vector_store 포트 문서)
         SentenceTransformerEmbedder(model_path, model_id)
-        SklearnRiskClassifier(model_path)         models.risk_classifier_path(파일, 또는 .joblib·.pkl 하나가 든 폴더)
+        SklearnRiskClassifier(model_path)         models.risk_classifier_path(파일, 또는 .joblib·.pkl 하나가 든 폴더).
+                                                  생성자가 expected_embedding_model_id를 받으면 models.embedding을 넘겨
+                                                  다른 임베딩 모델로 학습한 분류기를 거르게 한다(C-11). 학습 때 준
+                                                  임베딩 모델 ID가 models.embedding과 철자까지 같아야 하고, ID가 없는
+                                                  모델 파일은 거부될 수 있다. 거부되면 키워드 규칙만 쓴다(WARNING)
         LlamaCppEngine.from_path(model_path, model_id=models.device_llm, cancel_requested=…, on_generation_end=…)
         PassThroughAnswerChecker()                answer_check.device = NONE
         OfflineAnswerRechecker                    answer_check.device = RECHECK(검증 확장). 생성 방법은 그때 정한다
@@ -409,11 +432,14 @@ class DefaultDeviceCore:
             raise MissingComponent("SklearnRiskClassifier", str(error)) from error
         cls = _load_class("ondevice_rag.ragcore.adapters.sklearn_risk_classifier", "SklearnRiskClassifier",
                           "SklearnRiskClassifier")
+        kwargs: dict[str, Any] = {"model_path": str(model_file)}
+        if _accepts_keyword(cls, "expected_embedding_model_id"):   # 받지 않는 분류기에 넘기면 생성 방법이 달라 빠진다
+            kwargs["expected_embedding_model_id"] = config.embedding_id
         try:
-            classifier = self._construct(cls, "SklearnRiskClassifier", model_path=str(model_file))
+            classifier = self._construct(cls, "SklearnRiskClassifier", **kwargs)
         except MissingComponent:
             raise
-        except Exception as error:   # 깨진 파일, 학습한 쪽과 다른 scikit-learn 버전 등
+        except Exception as error:   # 깨진 파일, 학습한 쪽과 다른 scikit-learn 버전, 다른 임베딩 모델로 학습 등
             raise MissingComponent("SklearnRiskClassifier", f"모델을 읽지 못했습니다: {model_file}: "
                                                             f"{type(error).__name__}: {error}") from error
         if getattr(classifier, "model", None) is None:   # 파일을 읽지 못하면 조용히 model=None으로 두는 클래스다
@@ -648,7 +674,10 @@ class DeviceApp:
 
     def _optional_classifier(self) -> Any | None:
         """위험도 분류기(선택 부품). 없거나 읽지 못하면 키워드 규칙만으로 판정하므로 어느 모드에서든 시작을 멈추지 않는다
-        (설계 4.5절: 모델 파일이 없으면 키워드 등급만 쓴다. 깨진 파일·scikit-learn 버전 차이도 같게 다룬다)."""
+        (설계 4.5절: 모델 파일이 없으면 키워드 등급만 쓴다. 깨진 파일·scikit-learn 버전 차이도 같게 다룬다).
+
+        분류기의 입력 차원(model.n_features_in_)이 임베딩 모델 차원(embedder.dimension)과 다르면 다른 임베딩 모델로
+        학습한 분류기라 질문마다 오류가 나므로, 시작할 때 '분류기 없음'으로 다룬다. 둘 중 하나라도 알 수 없으면 보지 않는다."""
         try:
             classifier = self._core.risk_classifier(self.config)
         except MissingComponent as error:
@@ -659,6 +688,17 @@ class DeviceApp:
             return None
         if classifier is None:
             logger.warning("위험도 분류기 모델(models.risk_classifier_path)이 없어 키워드 규칙만으로 판정합니다")
+            return None
+        try:      # property가 지연 적재 중 오류를 내도 시작은 멈추지 않는다. 그때는 검사를 건너뛴다
+            model_dim = _as_int(getattr(getattr(classifier, "model", None), "n_features_in_", None))
+            embed_dim = _as_int(getattr(self.embedder, "dimension", None))
+        except Exception:
+            logger.debug("위험도 분류기·임베딩 모델의 차원을 읽지 못해 차원 검사를 건너뜁니다", exc_info=True)
+            model_dim = embed_dim = None
+        if model_dim is not None and embed_dim is not None and model_dim != embed_dim:
+            logger.warning("위험도 분류기의 입력 차원(%d)이 임베딩 모델 차원(%d)과 달라(다른 임베딩 모델로 학습한 분류기) "
+                           "키워드 규칙만으로 위험도를 판정합니다", model_dim, embed_dim)
+            return None
         return classifier
 
     def _step3_cleanup(self) -> None:
@@ -794,9 +834,30 @@ def load_web_server() -> Any:
             from error
 
 
+@contextmanager
+def sigterm_as_keyboard_interrupt() -> Iterator[None]:
+    """이 안에서는 SIGTERM(systemctl stop·재부팅, R-13)을 SIGINT(Ctrl+C)처럼 KeyboardInterrupt로 받는다.
+
+    uvicorn(0.29부터)은 신호를 받아 화면 서버를 정상 종료한 뒤, 받았던 신호를 원래 처리기로 되돌려 다시 낸다
+    (signal.raise_signal). Python의 SIGTERM 기본 동작은 즉시 종료라서, 그대로 두면 run()의 finally(DeviceApp.stop)에
+    닿지 못하고 질문 취소·동기화 워커 정지·역순 종료(R-06)가 모두 빠진다. KeyboardInterrupt는 uvicorn.run이 받아
+    정상 반환하므로 이어서 App을 거꾸로 멈출 수 있다. 신호 처리기는 주 스레드에서만 바꿀 수 있으므로 다른 스레드에서는
+    아무것도 하지 않는다. 나올 때 원래 처리기로 되돌린다."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
 def run(argv: list[str] | None = None) -> int:
     """단말기 App을 시작하고 127.0.0.1:device.ui_port에 화면을 연다(R-05). 끝나면 거꾸로 멈춘다.
 
+    SIGINT·SIGTERM을 받으면 화면 서버를 닫고 App을 거꾸로 멈춘 뒤 0으로 끝난다(sigterm_as_keyboard_interrupt).
+    모델 적재 등 시작 중(app.start)에 받은 SIGTERM은 기본 동작대로 바로 끝낸다.
     상대 경로는 프로그램 폴더(PROJECT_ROOT) 기준이다. --config-dir로 설정 폴더만 따로 둘 수 있다."""
     parser = argparse.ArgumentParser(prog="python -m ondevice_rag.device.main", description="On-Device RAG 단말기 App")
     parser.add_argument("--config-dir", type=Path, default=CONFIG_DIR, help="config.yaml이 있는 폴더")
@@ -819,7 +880,10 @@ def run(argv: list[str] | None = None) -> int:
     app = DeviceApp(config, allow_missing_core=args.allow_missing_core, allow_insecure_http=args.allow_insecure_http)
     app.start()
     try:
-        uvicorn.run(create_web_app(app), host=UI_HOST, port=config.ui_port, log_config=None, access_log=False)
+        with sigterm_as_keyboard_interrupt():
+            uvicorn.run(create_web_app(app), host=UI_HOST, port=config.ui_port, log_config=None, access_log=False)
+    except KeyboardInterrupt:   # 종료 신호가 uvicorn 밖(화면 서버를 열기 직전·닫은 직후)에서 온 경우
+        pass
     finally:
         app.stop()
     return 0

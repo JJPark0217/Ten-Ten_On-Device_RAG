@@ -1,53 +1,35 @@
-
+"""Combine keyword and model predictions without lowering risk."""
+from __future__ import annotations
+import logging
 from ..domain.enums import RiskLevel
 from ..domain.objects import RiskAssessment
 from .keyword_risk_rule import KeywordRiskRule
 
+logger = logging.getLogger(__name__)
+_ORDER = {RiskLevel.LOW: 0, RiskLevel.MEDIUM: 1, RiskLevel.HIGH: 2}
+
 
 class RiskAssessor:
-    
-    def __init__(self, classifier=None):
-        self.keyword_rule = KeywordRiskRule()
+    def __init__(self, classifier=None, keyword_rule=None):
         self.classifier = classifier
+        self.keyword_rule = keyword_rule or KeywordRiskRule()
 
+    @staticmethod
+    def higher_level(left: RiskLevel, right: RiskLevel) -> RiskLevel:
+        return left if _ORDER[left] >= _ORDER[right] else right
 
-        
-    
-    
     def assess(self, question: str, query_vector=None) -> RiskAssessment:
-        keyword_level = self.keyword_rule.match_level(question)
-        classifier_level = None
-
-        if self.classifier is not None and query_vector is not None:
+        keyword = self.keyword_rule.match_level(question)
+        predicted = None
+        if (self.classifier is not None and query_vector is not None
+                and getattr(self.classifier, "model", True) is not None):
             try:
-                classifier_level = self.classifier.predict_level(query_vector)
-            except RuntimeError as error:
-                print(f"Classifier unavailable: {error}")
-
-        if classifier_level is not None:
-            final_level = self.higher_level(
-                keyword_level, classifier_level
-            )
-        else:
-            final_level = keyword_level
-
-        return RiskAssessment(
-            keyword_level=keyword_level,
-            classifier_level=classifier_level,
-            final_level=final_level,
-        )
-
-    
-    def higher_level(self, level1: RiskLevel, level2: RiskLevel) -> RiskLevel:
-        order = {
-            RiskLevel.LOW: 1,
-            RiskLevel.MEDIUM: 2,
-            RiskLevel.HIGH: 3,
-        }
-
-        if order[level1] >= order[level2]:
-            return level1
-
-        return level2
-
-
+                predicted = self.classifier.predict_level(query_vector)
+            except RuntimeError as exc:
+                # Missing model is expected; other model errors still need attention.
+                if getattr(self.classifier, "model", True) is not None:
+                    raise
+                logger.warning("Risk classifier not loaded: %s", exc)
+        if predicted is not None and not isinstance(predicted, RiskLevel):
+            raise TypeError("Risk classifier must return RiskLevel")
+        return RiskAssessment(keyword, predicted, self.higher_level(keyword, predicted) if predicted else keyword)

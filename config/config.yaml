@@ -27,3 +27,30 @@ admin:                            # T-17 (7.5절)
 
 server:                           # T-17 (7.5절)
   query_workers: 4                # 내부망 질의 처리 풀 스레드 수. QueryJobBoard(S-29, NFR-18)
+
+# Search confidence thresholds and weights (T-10).
+confidence:
+  weights: [0.5, 0.3, 0.2]
+  inner_weights: [0.7, 0.3]
+  bounds: [0.30, 0.55, 0.80]
+
+# Raspberry Pi resource limits (T-11).
+resource:
+  cpu_percent: [60, 85]
+  ram_percent: [70, 85]
+  cpu_temp_c: [65, 75]
+
+# Retrieval size and output token budget for each mode (T-12).
+mode:
+  k: {ECO: 3, NORMAL: 6, SAFE: 10}
+  max_tokens: {ECO: 256, NORMAL: 384, SAFE: 512}
+
+# Manual chunk lengths counted by the device tokenizer (T-13).
+chunk:
+  size_tokens: 256
+  overlap_tokens: 32
+
+# Basic release checks an answer once with no extra model (T-14).
+answer_check:
+  server: NONE
+  device: NONE

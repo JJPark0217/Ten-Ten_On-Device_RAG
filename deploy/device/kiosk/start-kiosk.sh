@@ -7,7 +7,7 @@
 # 꺼지면 다시 연다.
 #
 # 등록 예(labwc): ~/.config/labwc/autostart 에 한 줄
-#     /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >>/tmp/start-kiosk.log 2>&1 &
+#     ONDEVICE_RAG_PYTHON=/opt/ondevice-rag/.venv/bin/python /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >>/tmp/start-kiosk.log 2>&1 &
 # 자세한 절차는 deploy/device/pi-setup.md 3절.
 #
 # 환경 변수(모두 생략 가능):
