@@ -355,7 +355,8 @@ def _device_action_error(exc: Exception) -> JSONResponse:
         return _error(404, ErrorCode.NOT_FOUND, "등록된 단말기를 찾을 수 없습니다.")
     if isinstance(exc, (DeviceNotActive, DeviceAlreadyActive, ValueError)):
         return _error(422, ErrorCode.INVALID_INPUT, str(exc))
-    # Server-side/data-integrity failures are not client input errors (design §12.39).\n    return JSONResponse(status_code=500, content={"detail": "단말기 정보를 변경하지 못했습니다."})
+    # Server-side/data-integrity failures are not client input errors (design §12.39).
+    return JSONResponse(status_code=500, content={"detail": "단말기 정보를 변경하지 못했습니다."})
 
 
 def _run_device_admin_action(request: Request, action):
