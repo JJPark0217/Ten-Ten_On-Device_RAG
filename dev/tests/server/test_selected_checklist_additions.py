@@ -327,3 +327,113 @@ def test_server_query_service_uses_catalog_scope_and_resource_none(tmp_path):
     assert observed["question"] == "check the manual"
     assert observed["scope"].access_level == 2
     assert observed["resource"] is None
+
+
+def test_registration_batch_uses_upload_batch_and_filename_failure_code(tmp_path):
+    from ondevice_rag.ragcore.database_initializer import initialize_database
+    from ondevice_rag.ragcore.database import connect_database
+    from ondevice_rag.server.documents.document_registration_service import (
+        DocumentRegistrationService, UploadBatchStore,
+    )
+    from ondevice_rag.server.documents.original_file_store import OriginalFileStore
+
+    database_path = tmp_path / "var" / "db" / "server.sqlite3"
+    schema_path = Path(__file__).resolve().parents[3] / "ondevice_rag" / "server" / "storage" / "schema.sql"
+    initialize_database(database_path, schema_path)
+
+    def db_connect():
+        return connect_database(database_path)
+
+    class Worker:
+        def enqueue(self, *args, **kwargs):
+            raise AssertionError("invalid filename must not enqueue ingestion")
+
+    batches = UploadBatchStore()
+    service = DocumentRegistrationService(
+        db_connect=db_connect,
+        original_store=OriginalFileStore(tmp_path / "var"),
+        ingestion_worker=Worker(),
+        batch_store=batches,
+    )
+    batch_id = service.accept_uploads([("not-a-versioned-name.pdf", b"%PDF")], 1)
+    result = service.get_batch(batch_id)
+
+    assert result is not None
+    assert result.completed
+    assert result.failure_count == 1
+    assert result.files[0].status == "FAILED"
+    assert result.files[0].reason == "FILENAME_INVALID"
+
+
+def test_ingestion_failure_reports_pdf_reason_code(tmp_path):
+    from ondevice_rag.ragcore.database import connect_database
+    from ondevice_rag.ragcore.database_initializer import initialize_database
+    from ondevice_rag.ragcore.domain.enums import PdfFailReason
+    from ondevice_rag.ragcore.domain.exceptions import PdfExtractionError
+    from ondevice_rag.server.documents.ingestion_worker import IngestionWorker
+    from ondevice_rag.server.documents.original_file_store import OriginalFileStore
+    from ondevice_rag.server.documents.document_registration_service import UploadBatchStore
+    from ondevice_rag.server.models import UploadFileProgress
+
+    database_path = tmp_path / "var" / "db" / "server.sqlite3"
+    data_root = tmp_path / "var"
+    schema_path = Path(__file__).resolve().parents[3] / "ondevice_rag" / "server" / "storage" / "schema.sql"
+    initialize_database(database_path, schema_path)
+
+    def db_connect():
+        return connect_database(database_path)
+
+    original_store = OriginalFileStore(data_root)
+    original_path, file_hash = original_store.save_original(
+        "manual_v1.pdf", b"%PDF-1.4 test payload", 1
+    )
+    connection = db_connect()
+    try:
+        cursor = connection.execute(
+            """INSERT INTO documents(
+                   doc_name, version, access_level, equipment, status, chunk_count,
+                   original_path, file_hash, uploaded_at
+               ) VALUES (?, ?, ?, ?, 'PROCESSING', 0, ?, ?, CURRENT_TIMESTAMP)""",
+            ("manual", "1", 1, "공통", str(original_path), file_hash),
+        )
+        doc_id = int(cursor.lastrowid)
+        connection.commit()
+    finally:
+        connection.close()
+
+    batches = UploadBatchStore()
+    batch_id = batches.create([
+        UploadFileProgress(file_name="manual_v1.pdf", progress_percent=0.0, status="QUEUED")
+    ])
+
+    class Extractor:
+        def extract_pages(self, path):
+            raise PdfExtractionError(PdfFailReason.ENCRYPTED, "password required")
+
+    class VectorStore:
+        def delete_chunks_of_document(self, doc_id, collection=None):
+            return 0
+
+    worker = IngestionWorker(
+        db_connect=db_connect,
+        original_store=original_store,
+        vector_store=VectorStore(),
+        embedder=object(),
+        pdf_extractor=Extractor(),
+        batch_store=batches,
+    )
+    worker.enqueue(doc_id, original_path, batch_id, 0)
+    assert worker.process_next()
+
+    result = batches.get(batch_id)
+    assert result is not None
+    assert result.failure_count == 1
+    assert result.files[0].reason == "ENCRYPTED"
+    assert not original_path.exists()
+    connection = db_connect()
+    try:
+        assert connection.execute(
+            "SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)
+        ).fetchone() is None
+    finally:
+        connection.close()
