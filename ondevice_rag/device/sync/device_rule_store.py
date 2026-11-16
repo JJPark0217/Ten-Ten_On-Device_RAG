@@ -1,4 +1,4 @@
-"""동기화로 받아 저장한 규칙 묶음을 읽어 질의 파이프라인이 쓰는 평평한 dict로 돌려준다 (D-21 규칙 적재). 설계: docs/D-21_규칙_적재_구현_설계.md.
+"""동기화로 받아 저장한 규칙 묶음을 읽어 질의 파이프라인이 쓰는 평평한 dict로 돌려준다 (D-21 규칙 적재).
 
 단말기는 서버가 준 RuleBundle({"version": N, "dictionaries": {…}})을 rules_dir/<버전>.json으로 그대로 저장한다(DeviceSyncAgent._save_rules).
 규칙 로더(ragcore.analysis.rule_loader)는 최상위에 version과 사전이 함께 있는 평평한 형태를 검증한다. 이 모듈이 그 사이의 변환(펴기)과 검증을 맡는다:

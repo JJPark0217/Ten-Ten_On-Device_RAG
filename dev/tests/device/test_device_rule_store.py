@@ -1,5 +1,5 @@
 """DeviceRuleStore 시험(D-21 규칙 적재). 동기화로 받아 저장한 {version, dictionaries} 파일을 읽어 평평한 규칙 dict로 돌려주는지,
-서버 RuleBundleService가 만든 파일과 양방향으로 맞는지 본다. 설계: docs/D-21_규칙_적재_구현_설계.md."""
+서버 RuleBundleService가 만든 파일과 양방향으로 맞는지 본다."""
 from __future__ import annotations
 
 import json

@@ -1,5 +1,5 @@
 """RuleAwarePipeline·RulesVersionSetting 시험(D-21 규칙 적재). 질문 앞에서 rules_version을 읽어 규칙을 바꿔 끼우는지, 파일이 없거나 깨졌을 때
-기본 규칙으로 계속 답하고 깨진 값을 조건부로 지우는지, 실제 QueryPipeline에 규칙이 반영되는지 본다. 설계: docs/D-21_규칙_적재_구현_설계.md."""
+기본 규칙으로 계속 답하고 깨진 값을 조건부로 지우는지, 실제 QueryPipeline에 규칙이 반영되는지 본다."""
 from __future__ import annotations
 
 import inspect
