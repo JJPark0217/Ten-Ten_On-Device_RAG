@@ -26,7 +26,7 @@
 - ☐ Raspberry Pi Imager로 OS를 설치하고, 데스크톱 자동 로그인을 켭니다. 키오스크 화면이 로그인 없이 떠야 합니다.
 - ☐ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 설치합니다.
 - ☐ llama-cpp-python을 빌드합니다. 폐쇄망에 설치한다면 인터넷이 되는 곳에서 aarch64 wheel을 미리 만들어 옮깁니다(ISS-100).
-- ☐ 모델 파일을 `models/` 아래에 둡니다.
+- ☐ 모델 파일을 `models/` 아래에 둡니다(아래 1-2).
 - ☐ 시계: Pi 5의 RTC는 배터리가 없으면 전원을 끈 동안 멈춥니다. 내부망 NTP 서버나 RTC 배터리 중 하나를 정합니다(ISS-131). 오래된 DB 경고 기간 계산이 이 시계를 씁니다.
 - ☐ 단말기 App을 systemd 서비스로 등록합니다(아래 1-1).
 - ☐ 아래 R-18 → R-19 순서로 화면을 맞춘 뒤 E-26을 합니다.
@@ -91,6 +91,45 @@ App을 손으로 돌릴 때:
   - `edit`는 설정만 다시 읽고 돌고 있는 App을 다시 시작하지 않습니다. 저장한 뒤 `sudo systemctl reset-failed ondevice-rag-device`(다시 띄우기가 멈춘 경우)와 `sudo systemctl restart ondevice-rag-device`를 합니다.
   - 시연이 끝나면 덮어쓰기를 지우고 다시 시작합니다: `sudo systemctl revert ondevice-rag-device`, `sudo systemctl restart ondevice-rag-device`
 - 개발 PC 시험: `dev/tests/device/test_device_systemd_unit.py`가 서비스 파일의 실행 명령, 계정, 다시 띄우기 설정, 폐쇄망 설정, 주석 형식, 이 문서·키오스크 스크립트와의 경로 일치를 확인합니다. 실제 systemd에서 도는지는 Pi에서 위 4·5번으로 확인합니다.
+
+### 1-2. 단말기 모델 파일
+
+모델 파일은 저장소에 넣지 않습니다(`.gitignore`의 `models/`, GitHub는 100MB가 넘는 파일을 받지 않음). 아래 목록대로 받아 `/opt/ondevice-rag/models/` 아래에 둡니다. 위치는 `config/config.local.yaml`의 `models.*_path`가 가리킵니다(`config/config.local.example.yaml` 기본값과 같음).
+
+| 용도 | 받는 곳 | 둘 곳(`models.*_path`) | 크기 | 라이선스 |
+|---|---|---|---|---|
+| 단말기 sLLM(C-30) | Hugging Face `Qwen/Qwen2.5-1.5B-Instruct-GGUF`의 `qwen2.5-1.5b-instruct-q4_k_m.gguf` 한 파일 | `models/llm/` (`device_llm_path`. 폴더에는 `.gguf` 파일 하나만 둔다) | 1,117,320,736바이트(약 1.1GB) | Apache-2.0 |
+| 임베딩(C-25, 서버와 같은 모델) | Hugging Face `intfloat/multilingual-e5-small`의 아래 파일들 | `models/embedding/` (`embedding_path`) | 가중치 `model.safetensors` 470,641,600바이트, 나머지 약 22MB | MIT |
+| 위험도 분류기(C-34, 선택) | 받는 것이 아니라 학습해서 만든다(E-04, `dev/scripts/train_risk_classifier.py`) | `models/risk_classifier/` (`risk_classifier_path`) | — | — |
+
+- 확인한 판(revision): Qwen GGUF `91cad51170dc346986eccefdc2dd33a9da36ead9`, e5-small `614241f622f53c4eeff9890bdc4f31cfecc418b3`(11-17 기준). 같은 판을 받으면 아래 SHA-256과 같아야 합니다.
+  - `qwen2.5-1.5b-instruct-q4_k_m.gguf`: `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`
+  - e5-small `model.safetensors`: `1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477`
+- e5-small에서 받을 파일: `config.json`, `model.safetensors`, `modules.json`, `sentence_bert_config.json`, `1_Pooling/config.json`, `sentencepiece.bpe.model`, `special_tokens_map.json`, `tokenizer.json`, `tokenizer_config.json`. `onnx/`, `openvino/`, `pytorch_model.bin`(같은 가중치의 다른 형식)은 받지 않습니다.
+- 위험도 분류기 파일이 없으면 키워드 규칙만으로 위험도를 판정하고 시작은 멈추지 않습니다(설계 4.5절). 분류기는 위 임베딩 모델로 학습한 것이어야 합니다(다르면 시작할 때 '분류기 없음'으로 다룸).
+- 설정의 모델 이름(`config/config.yaml`의 `models.device_llm: qwen2.5-1.5b-instruct-q4_k_m`, `models.embedding: multilingual-e5-small`)은 바꾸지 않습니다. 임베딩 모델 이름은 서버와 같아야 동기화 계획이 맞습니다.
+- 서버의 Ollama 모델(주 모델·앙상블)은 서버 쪽 설치에서 다루며 이 문서의 범위가 아닙니다.
+
+받기(인터넷이 되는 곳에서. 가상 환경의 `huggingface_hub`는 sentence-transformers와 함께 설치됨):
+
+```sh
+cd /opt/ondevice-rag
+.venv/bin/python - <<'PY'
+from huggingface_hub import hf_hub_download, snapshot_download
+hf_hub_download("Qwen/Qwen2.5-1.5B-Instruct-GGUF", "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                revision="91cad51170dc346986eccefdc2dd33a9da36ead9", local_dir="models/llm")
+snapshot_download("intfloat/multilingual-e5-small", revision="614241f622f53c4eeff9890bdc4f31cfecc418b3",
+                  local_dir="models/embedding",
+                  allow_patterns=["config.json", "model.safetensors", "modules.json", "sentence_bert_config.json",
+                                  "1_Pooling/config.json", "sentencepiece.bpe.model", "special_tokens_map.json",
+                                  "tokenizer.json", "tokenizer_config.json"])
+PY
+sha256sum models/llm/qwen2.5-1.5b-instruct-q4_k_m.gguf models/embedding/model.safetensors
+```
+
+- ☐ 확인: 두 SHA-256이 위 값과 같습니다.
+- ☐ 확인: `models/llm/`에 `.gguf` 파일이 하나만 있고(내려받기가 남긴 `.cache/` 폴더는 지워도 됨), `models/embedding/`에 위 9개 파일이 있습니다.
+- 폐쇄망 설치(R-07)에서는 인터넷이 되는 곳에서 같은 명령으로 받은 `models/` 폴더를 그대로 옮깁니다.
 
 ## 2. R-18 화면·터치 세로 구성
 
