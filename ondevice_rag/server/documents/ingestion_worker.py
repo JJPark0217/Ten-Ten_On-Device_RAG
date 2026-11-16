@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from ondevice_rag.ragcore.domain.objects import ChunkRecord
+from ondevice_rag.ragcore.domain.exceptions import PdfExtractionError
 from ondevice_rag.server.documents.manual_chunker import ManualChunker
 from ondevice_rag.server.sync.db_version_ledger import DbVersionLedger
 
@@ -203,8 +204,14 @@ class IngestionWorker:
             self._set_file_status(job, "SUCCESS", None, 100.0)
         except Exception as exc:
             logger.exception("Document ingestion failed for doc_id=%s", job.doc_id)
+            if isinstance(exc, PdfExtractionError):
+                reason_code = str(getattr(exc.reason, "value", exc.reason))
+            elif "NO_TEXT" in str(exc):
+                reason_code = "NO_TEXT"
+            else:
+                reason_code = "INDEXING_ERROR"
             self._rollback_failed(job.doc_id, str(exc))
-            self._set_file_status(job, "FAILED", str(exc))
+            self._set_file_status(job, "FAILED", reason_code, 100.0)
 
     def _rollback_failed(self, doc_id: int, reason: str) -> None:
         """Remove partial vector chunks, row, then original file (design order)."""

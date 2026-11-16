@@ -7,33 +7,34 @@ import uuid
 from datetime import datetime, timezone
 from typing import Iterable
 
-from ondevice_rag.server.models import DocKey, UploadBatchResponse, UploadFileProgress
+from ondevice_rag.server.models import DocKey, UploadBatch, UploadBatchResponse, UploadFileProgress
 
 _FILENAME = re.compile(r"^(.+)_v(\d+(?:\.\d+)*)\.pdf$", re.IGNORECASE)
 
 
 class UploadBatchStore:
     def __init__(self) -> None:
-        self._batches: dict[str, dict] = {}
+        self._batches: dict[str, UploadBatch] = {}
         self._lock = threading.RLock()
 
     def create(self, entries: list[UploadFileProgress]) -> str:
         batch_id = uuid.uuid4().hex
         with self._lock:
-            self._batches[batch_id] = {
-                "files": entries,
-                "created_at": datetime.now(timezone.utc),
-            }
+            self._batches[batch_id] = UploadBatch(
+                batch_id=batch_id,
+                files=list(entries),
+                created_at=datetime.now(timezone.utc),
+            )
         return batch_id
 
     def update_file(self, batch_id: str, index: int, status: str,
                     reason: str | None, progress: float | None = None) -> None:
         with self._lock:
             batch = self._batches.get(batch_id)
-            if batch is None or index < 0 or index >= len(batch["files"]):
+            if batch is None or index < 0 or index >= len(batch.files):
                 return
-            old = batch["files"][index]
-            batch["files"][index] = old.model_copy(update={
+            old = batch.files[index]
+            batch.files[index] = old.model_copy(update={
                 "status": status,
                 "reason": reason,
                 "progress_percent": old.progress_percent if progress is None else progress,
@@ -45,7 +46,7 @@ class UploadBatchStore:
             batch = self._batches.get(batch_id)
             if batch is None:
                 return None
-            files = list(batch["files"])
+            files = list(batch.files)
         success = sum(x.status == "SUCCESS" for x in files)
         duplicate = sum(x.status == "DUPLICATE" for x in files)
         failure = sum(x.status == "FAILED" for x in files)
@@ -104,9 +105,14 @@ class DocumentRegistrationService:
                     finally:
                         connection.close()
                     if existing is not None:
-                        status = "DUPLICATE" if existing["status"] == "REGISTERED" else "FAILED"
-                        reason = "이미 등록된 문서입니다." if status == "DUPLICATE" else "동일한 문서가 처리 중이거나 삭제 중입니다."
-                        self.batch_store.update_file(batch_id, index, status, reason, 100.0)
+                        if existing["status"] == "REGISTERED":
+                            self.batch_store.update_file(
+                                batch_id, index, "DUPLICATE", None, 100.0
+                            )
+                        else:
+                            self.batch_store.update_file(
+                                batch_id, index, "FAILED", "DELETING_IN_PROGRESS", 100.0
+                            )
                         continue
     
                     original_path, digest = self.original_store.save_original(filename, content, access_level)
@@ -129,8 +135,11 @@ class DocumentRegistrationService:
                     finally:
                         connection.close()
                     self.worker.enqueue(doc_id, original_path, batch_id, index)
-                except Exception as exc:
-                    self.batch_store.update_file(batch_id, index, "FAILED", str(exc), 100.0)
+                except ValueError as exc:
+                    code = "FILENAME_INVALID" if "파일명" in str(exc) else "INDEXING_ERROR"
+                    self.batch_store.update_file(batch_id, index, "FAILED", code, 100.0)
+                except Exception:
+                    self.batch_store.update_file(batch_id, index, "FAILED", "INDEXING_ERROR", 100.0)
     
         return batch_id
 

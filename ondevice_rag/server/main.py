@@ -17,7 +17,7 @@ from ondevice_rag.server.api.device_routes import router as device_router
 from ondevice_rag.server.api.document_routes import router as document_router
 from ondevice_rag.server.auth.admin_auth_service import AdminAuthService
 from ondevice_rag.server.auth.admin_session_store import AdminSessionStore
-from ondevice_rag.server.devices.device_token_verifier import DeviceTokenVerifier
+from ondevice_rag.server.devices.device_token_verifier import DeviceTokenVerifier, PerRequestDeviceTokenVerifier
 from ondevice_rag.server.documents.document_deletion_service import DocumentDeletionService
 from ondevice_rag.server.documents.document_recovery_service import DocumentRecoveryService
 from ondevice_rag.server.documents.document_registration_service import DocumentRegistrationService, UploadBatchStore
@@ -90,7 +90,13 @@ def create_app(
         return connect_database(db_path, timeout=10.0, check_same_thread=False)
 
     settings_connection = db_connect()
-    admin_auth = AdminAuthService(ServerSettingsRepository(settings_connection))
+    settings_repository = ServerSettingsRepository(settings_connection)
+    if embedder is not None:
+        embedding_model_id = getattr(embedder, "model_id", None)
+        if isinstance(embedding_model_id, str) and embedding_model_id.strip():
+            settings_repository.set("embedding_model_id", embedding_model_id.strip())
+            settings_connection.commit()
+    admin_auth = AdminAuthService(settings_repository)
     admin_sessions = AdminSessionStore(idle_timeout_seconds=_session_idle_seconds(config))
     original_store = OriginalFileStore(resolved_data_root)
     batch_store = UploadBatchStore()
@@ -156,7 +162,11 @@ def create_app(
     app.state.vector_store = vector_store
     app.state.query_service = query_service
     app.state.query_jobs = query_jobs
-    app.state.device_token_verifier = device_token_verifier
+    app.state.device_token_verifier = (
+        device_token_verifier
+        if device_token_verifier is not None
+        else PerRequestDeviceTokenVerifier(db_connect)
+    )
     app.include_router(admin_router)
     app.include_router(document_router)
     app.include_router(device_router)

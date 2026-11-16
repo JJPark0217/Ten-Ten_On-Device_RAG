@@ -187,3 +187,135 @@ def test_admin_device_actions_require_session_and_password(tmp_path):
             assert row["wipe_required"] == 1
         finally:
             connection.close()
+
+
+def test_data_layout_creates_all_runtime_directories_with_private_posix_modes(tmp_path):
+    import os
+    import stat
+
+    from ondevice_rag.server.storage.data_layout import DATA_DIRECTORIES, ensure_data_layout
+
+    root = tmp_path / "runtime"
+    created = ensure_data_layout(root)
+
+    assert len(created) == len(DATA_DIRECTORIES)
+    assert all((root / relative).is_dir() for relative in DATA_DIRECTORIES)
+    if os.name == "posix":
+        assert stat.S_IMODE(root.stat().st_mode) & 0o077 == 0
+        assert all(stat.S_IMODE(path.stat().st_mode) & 0o077 == 0 for path in created)
+
+
+def test_rule_bundle_publish_increments_db_version_with_rules_updated(tmp_path):
+    import json
+
+    from ondevice_rag.ragcore.database_initializer import initialize_database
+    from ondevice_rag.ragcore.database import connect_database
+    from ondevice_rag.server.sync.rule_bundle_service import RuleBundleService
+
+    data_root = tmp_path / "var"
+    database_path = data_root / "db" / "server.sqlite3"
+    schema_path = (
+        __import__("pathlib").Path(__file__).resolve().parents[3]
+        / "ondevice_rag" / "server" / "storage" / "schema.sql"
+    )
+    initialize_database(database_path, schema_path)
+
+    source = tmp_path / "v1.json"
+    source.write_text(json.dumps({
+        "version": 1,
+        "risk_keywords": {"HIGH": ["emergency"], "MEDIUM": ["warning"]},
+        "equipment": {},
+        "synonyms": {},
+        "measured_terms": [],
+        "numeric_qualifier_groups": {},
+    }), encoding="utf-8")
+
+    service = RuleBundleService(database_path, data_root)
+    assert service.publish(source) == 1
+    assert service.current_version() == 1
+
+    connection = connect_database(database_path)
+    try:
+        row = connection.execute(
+            "SELECT version, change_type FROM db_versions ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        assert row["version"] == 1
+        assert row["change_type"] == "RULES_UPDATED"
+    finally:
+        connection.close()
+
+
+def test_create_app_wires_per_request_device_verifier_and_embedding_setting(tmp_path):
+    from types import SimpleNamespace
+
+    app = _admin_app(tmp_path)
+    app.state.admin_sessions.clear()
+
+    # A fresh app with an injected model records the model id for sync planning.
+    config = tmp_path / "config"
+    app = create_app(
+        config_dir=config,
+        database_path=tmp_path / "var" / "db" / "server.sqlite3",
+        data_root=tmp_path / "var",
+        embedder=SimpleNamespace(model_id="multilingual-e5-small"),
+        query_pipeline=SimpleNamespace(run=lambda question, scope, resource=None: None),
+    )
+    assert app.state.query_service is not None
+    assert app.state.query_jobs is not None
+    assert app.state.device_token_verifier is not None
+
+    connection = app.state.db_connection()
+    try:
+        row = connection.execute(
+            "SELECT value FROM server_settings WHERE key = 'embedding_model_id'"
+        ).fetchone()
+        assert row["value"] == "multilingual-e5-small"
+    finally:
+        connection.close()
+
+
+def test_server_query_service_uses_catalog_scope_and_resource_none(tmp_path):
+    from types import SimpleNamespace
+
+    from ondevice_rag.ragcore.database import connect_database
+    from ondevice_rag.ragcore.database_initializer import initialize_database
+    from ondevice_rag.ragcore.domain.enums import (
+        FinalProcessingMode, OperatingMode, ProcessedBy, QueryStatus,
+    )
+    from ondevice_rag.ragcore.domain.objects import QueryResult
+    from ondevice_rag.server.query.server_query_service import ServerQueryService
+
+    database_path = tmp_path / "var" / "db" / "server.sqlite3"
+    schema_path = (
+        __import__("pathlib").Path(__file__).resolve().parents[3]
+        / "ondevice_rag" / "server" / "storage" / "schema.sql"
+    )
+    initialize_database(database_path, schema_path)
+    observed = {}
+
+    class Pipeline:
+        def run(self, question, scope, resource=None, **kwargs):
+            observed["question"] = question
+            observed["scope"] = scope
+            observed["resource"] = resource
+            return QueryResult(
+                query_id="server-test",
+                status=QueryStatus.FAILED,
+                processing_mode=FinalProcessingMode.ERROR,
+                processed_by=ProcessedBy.SERVER,
+                operating_mode=OperatingMode.INTERNAL,
+                db_version=scope.db_version,
+            )
+
+    def db_connect():
+        return connect_database(database_path)
+
+    service = ServerQueryService(Pipeline(), db_connect)
+    result = service.answer_for_device(
+        SimpleNamespace(device_id="device-1", access_level=2),
+        "check the manual",
+    )
+    assert result.query_id == "server-test"
+    assert observed["question"] == "check the manual"
+    assert observed["scope"].access_level == 2
+    assert observed["resource"] is None

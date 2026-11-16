@@ -42,7 +42,7 @@ document.getElementById("upload-summary").textContent="성공 "+b.success_count+
 const list=document.getElementById("progress-list");list.innerHTML="";
 (b.files||[]).forEach(file=>{const item=document.createElement("div");item.className="progress-item";
 const label=document.createElement("strong");label.textContent=file.file_name+" — "+file.status;
-const reason=document.createElement("span");reason.className="muted";reason.textContent=file.reason||"";
+const reason=document.createElement("span");reason.className="muted";reason.textContent=file.reason?("실패 코드: "+file.reason):"";
 const progress=document.createElement("progress");progress.max=100;progress.value=Number(file.progress_percent)||0;
 item.append(label,reason,progress);list.append(item);});
 if(!b.completed)setTimeout(()=>poll(id),2000);}

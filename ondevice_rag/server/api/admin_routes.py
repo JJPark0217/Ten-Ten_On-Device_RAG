@@ -371,7 +371,7 @@ def _run_device_admin_action(request: Request, action):
         connection.close()
 
 
-@router.post("/admin/api/devices/{device_id}/approve", status_code=204)
+@router.post(api_paths.ADMIN_DEVICE_APPROVE, status_code=204)
 def approve_device(device_id: str, payload: ApproveDeviceRequest, request: Request) -> Response:
     if not _is_admin(request):
         return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
@@ -380,7 +380,7 @@ def approve_device(device_id: str, payload: ApproveDeviceRequest, request: Reque
     ))
 
 
-@router.post("/admin/api/devices/{device_id}/access-level", status_code=204)
+@router.post(api_paths.ADMIN_DEVICE_ACCESS_LEVEL, status_code=204)
 def change_device_access_level(
     device_id: str,
     payload: ChangeAccessLevelRequest,
@@ -393,7 +393,7 @@ def change_device_access_level(
     ))
 
 
-@router.post("/admin/api/devices/{device_id}/suspend", status_code=204)
+@router.post(api_paths.ADMIN_DEVICE_SUSPEND, status_code=204)
 def suspend_device(device_id: str, payload: SuspendDeviceRequest, request: Request) -> Response:
     if not _is_admin(request):
         return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
