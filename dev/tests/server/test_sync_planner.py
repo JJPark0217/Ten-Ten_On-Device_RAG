@@ -246,6 +246,9 @@ def test_zero_target_docs_full_resync_repeats_but_is_valid(planner, registry, co
 @pytest.mark.parametrize("server,device,expected", [
     ("6", 5, 6), ("6", None, 6), ("6", 6, None), ("6", 7, 6),
     (None, 5, None), ("abc", 5, None), ("0", 5, None), ("-1", 5, None), ("", 5, None),
+    # S-32: RuleBundleService와 같은 해석(parse_rules_version). 정규형 ASCII 정수만 규칙 버전이다
+    (" 3", 5, None), ("+3", 5, None), ("3_0", 5, None), ("007", 5, None), ("３", 5, None), ("3 ", 5, None),
+    ("1" * 4301, 5, None), (str(2**63), 5, None), (str(2**63 - 1), 5, 2**63 - 1), ("1", None, 1),
 ])
 def test_rules_ref(planner, registry, conn, server, device, expected):
     _active(registry)
@@ -254,6 +257,19 @@ def test_rules_ref(planner, registry, conn, server, device, expected):
         _set(conn, "rules_version", server)
     plan = _plan(planner, _req([d], db_version=1, rules=device))
     assert plan.rules == (None if expected is None else RuleRef(version=expected))
+
+
+@pytest.mark.parametrize("server", [" 3", "abc", "0", "007", "1" * 4301])
+def test_broken_rules_version_logs_debug_not_warning(planner, registry, conn, caplog, server):
+    # 계획은 단말기 수 x 주기만큼 불리므로 깨진 값 때문에 경고가 쌓이면 안 된다(경고는 publish·current_version이 낸다)
+    _active(registry)
+    d = _doc(conn)
+    _set(conn, "rules_version", server)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        for _ in range(3):
+            assert _plan(planner, _req([d], db_version=1)).rules is None
+    records = [r for r in caplog.records if "rules_version" in r.getMessage()]
+    assert records and all(r.levelno == logging.DEBUG for r in records)
 
 
 def test_rules_condition_same_in_full_resync(planner, registry, conn):

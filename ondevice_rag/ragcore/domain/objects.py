@@ -79,6 +79,8 @@ class QueryMeta:
     # 검색(C-07)은 SearchScope.doc_ids_with_version(version)으로 같은 버전 문서를 고른다.
     version: str | None = None
     measured_terms: tuple[str, ...] = ()
+    # Unknown codes are kept for evidence checks, never used as equipment filters.
+    unknown_codes: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------- 검색 결과
@@ -288,6 +290,7 @@ class QueryContext:
     confidence: ConfidenceAssessment | None = None
     resource: ResourceSnapshot | None = None
     decided_mode: ProcessingMode | None = None
+    decision_reason: str | None = None
     processing_mode: FinalProcessingMode | None = None
     expanded: str | None = None                      # SAFE 경로의 확장 질문
     second: RetrievalResult | None = None

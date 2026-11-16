@@ -1,0 +1,58 @@
+# 단말기 App 상시 실행 (체크리스트 R-13, 실행 단위 R-04, 로컬 웹 서버 R-05, 시작 순서 R-06).
+#
+# 단말기 App(python -m ondevice_rag.device.main)을 부팅 때 띄우고, 비정상 종료되면 다시 띄운다.
+# App은 127.0.0.1:device.ui_port에만 화면을 연다. 데스크톱 자동 로그인 뒤 키오스크 스크립트
+# (deploy/device/kiosk/start-kiosk.sh, R-14)가 그 화면이 응답할 때까지 기다렸다가 Chromium으로 연다.
+#
+# 설치 위치: 프로그램 /opt/ondevice-rag, 가상 환경 /opt/ondevice-rag/.venv. 다른 곳에 두면 WorkingDirectory와
+# ExecStart를 함께 고친다(R-15 설치 경로 문서와 맞춘다). /home 아래에 두면 ProtectHome이 /home을 가려 시작하지
+# 못하고, /usr·/etc·/boot 아래에 두면 ProtectSystem 때문에 var/에 쓰지 못한다.
+# 서비스 계정 ondevice-rag는 데이터 폴더 var/만 쓴다. 설치·등록 절차는 deploy/device/pi-setup.md 1-1절.
+#
+# systemd 단위 파일은 줄 끝 주석을 받지 않는다(# 뒤가 값에 들어간다). 주석은 따로 한 줄로 쓴다.
+
+[Unit]
+Description=On-Device RAG 단말기 App
+Documentation=file:///opt/ondevice-rag/deploy/device/pi-setup.md
+# 폐쇄망이나 서버가 꺼진 때에도 단말기 답변은 되어야 하므로 네트워크 연결(network-online)을 기다리지 않는다.
+# 서버 연결은 App의 연결 모니터가 맡는다(D-07). 시계 동기화(time-sync.target)도 기다리지 않는다:
+# 시계를 맞출 때까지 기다리는 서비스(systemd-time-wait-sync)를 켜면 NTP가 없는 곳에서 App이 뜨지 않는다(ISS-131).
+After=network.target
+# 5분 안에 5번 실패하면 다시 띄우기를 멈춘다(설정 오류처럼 다시 띄워도 안 되는 경우 끝없이 돌지 않게).
+# 고친 뒤: sudo systemctl reset-failed ondevice-rag-device && sudo systemctl restart ondevice-rag-device
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=ondevice-rag
+WorkingDirectory=/opt/ondevice-rag
+# python -m은 작업 폴더를 모듈 검색 경로 앞에 넣으므로 ondevice_rag 패키지를 찾는다.
+# 개발용 옵션(--allow-missing-core, --allow-insecure-http)은 넣지 않는다. 시연에 필요하면 pi-setup.md 1-1절의
+# 덮어쓰기 파일(systemctl edit)로 붙인다.
+ExecStart=/opt/ondevice-rag/.venv/bin/python -m ondevice_rag.device.main
+# 표준 출력·오류를 바로 journald로 보낸다. App 로그 파일은 따로 var/logs/app/에 남는다.
+Environment=PYTHONUNBUFFERED=1
+# 폐쇄망: 모델은 models/의 파일에서 읽는다. Hugging Face 허브에 접속하지 않게 한다(R-07).
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+# Vector DB(ChromaDB)의 사용 통계 전송을 끈다(폐쇄망에서는 보낼 곳이 없다).
+Environment=ANONYMIZED_TELEMETRY=False
+# 서비스 계정에는 홈 폴더가 없으므로 라이브러리 캐시는 systemd가 만들어 주는 /var/cache/ondevice-rag에 둔다.
+CacheDirectory=ondevice-rag
+Environment=XDG_CACHE_HOME=%C/ondevice-rag
+# 새로 만드는 파일은 서비스 계정만 읽게 한다(DB·토큰 파일은 App이 600으로 둔다, T-04).
+UMask=0077
+Restart=on-failure
+RestartSec=10
+# 멈출 때 systemd가 보내는 SIGTERM을 App이 Ctrl+C처럼 받아(main.py sigterm_as_keyboard_interrupt), uvicorn이 화면
+# 서버를 닫은 뒤 App이 시작한 것을 거꾸로 멈춘다(DeviceApp.stop, 스레드마다 몇 초 안). 넘기면 SIGKILL로 끝낸다.
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+SyslogIdentifier=ondevice-rag-device
+
+[Install]
+WantedBy=multi-user.target
