@@ -23,7 +23,7 @@
 Description=On-Device RAG 관리 서버
 Documentation=file:///opt/ondevice-rag/deploy/README.md
 # 서버는 Ollama(R-02)에 질의하므로 같은 장비의 Ollama 뒤에 시작한다. Wants라서 Ollama가 없거나 실패해도
-# 서버는 뜬다(문서 관리 화면과 단말기 동기화는 Ollama 없이도 되고, 내부망 질의만 실패한다).
+# 서버는 뜬다(문서 관리 화면과 단말기 동기화는 Ollama 없이도 되고, 내부망 질의만 영향을 받는다. 서버 조립(S-40) 전인 지금은 Ollama와 상관없이 질의가 503이다).
 After=network.target ollama.service
 Wants=ollama.service
 # 5분 안에 5번 실패하면 다시 띄우기를 멈춘다(설정 오류처럼 다시 띄워도 안 되는 경우 끝없이 돌지 않게).
