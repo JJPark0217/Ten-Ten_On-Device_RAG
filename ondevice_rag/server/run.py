@@ -122,8 +122,10 @@ def _equipment_resolver(equipment_dictionary: dict[str, Any]):
             if re.search(r"[A-Za-z0-9]", alias):
                 expression = (
                     # Treat underscores and hyphens as filename separators, not part of the model-name boundary.
-                r"(?<![A-Za-z0-9])" + re.escape(alias) +
-                    r"(?![A-Za-z0-9])"
+                # Underscores delimit filename tokens. A trailing hyphen is a boundary
+                # only when it is followed by a non-ASCII-alphanumeric character (e.g. Korean).
+                r"(?<![A-Za-z0-9-])" + re.escape(alias) +
+                    r"(?![A-Za-z0-9]|-[A-Za-z0-9])"
                 )
             else:
                 expression = re.escape(alias)
