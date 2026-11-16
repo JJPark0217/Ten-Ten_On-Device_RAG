@@ -13,6 +13,7 @@ ingest:
 models:                           # T-09 모델 식별자(7.5절). 파일 위치는 config.local.yaml의 models.*_path가 맡는다
   device_llm: qwen2.5-1.5b-instruct-q4_k_m  # 단말기 sLLM. 설계서 표기 Qwen2.5-1.5B-Instruct(Q4_K_M), 4bit GGUF. LlamaCppEngine이 로그·GeneratedAnswer.model_id에 쓴다(C-30). 단말기 조립(D-40)은 파일 이름이 아니라 이 값을 model_id로 넘긴다
   embedding: multilingual-e5-small          # 임베딩 모델(서버·단말기가 같은 모델). SentenceTransformerEmbedder. 동기화 판정의 embedding_model_id로도 쓰인다(7.5절). 교체 절차(서버 재임베딩, EMBEDDING_CHANGED 기록)는 Q-08에서 정하므로 이 값만 바꾸지 않는다
+  server_llm: qwen2.5:7b                   # 서버 기본 LLM(C-32, 기본 구현은 주 모델 1종)
 
 device:                           # T-15 (7.5절)
   heartbeat_interval_s: 5         # 서버 연결 확인(heartbeat) 주기, 초. ConnectionMonitor(D-07). 연속 실패 2회면 '연결 끊김'(이 횟수는 설정이 아니라 ConnectionMonitor의 기본값)
@@ -27,6 +28,10 @@ admin:                            # T-17 (7.5절)
 
 server:                           # T-17 (7.5절)
   query_workers: 4                # 내부망 질의 처리 풀 스레드 수. QueryJobBoard(S-29, NFR-18)
+  ollama_url: http://127.0.0.1:11434
+  ollama_timeout_s: 60
+  host: 0.0.0.0
+  cookie_secure: true
 
 # Search confidence thresholds and weights (T-10).
 confidence:
@@ -54,3 +59,8 @@ chunk:
 answer_check:
   server: NONE
   device: NONE
+
+# Used when answer_check.server is ENSEMBLE. Confirm model licences before use.
+ensemble:
+  secondary_models: []
+  timeout_s: 20
