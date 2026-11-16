@@ -109,7 +109,8 @@ def _latest_rule_source(root: Path) -> Path:
 
 
 def _equipment_resolver(equipment_dictionary: dict[str, Any]):
-    patterns: list[tuple[str, re.Pattern[str]]] = []
+    filename_patterns: list[tuple[str, re.Pattern[str]]] = []
+    body_patterns: list[tuple[str, re.Pattern[str]]] = []
     for official, entry in equipment_dictionary.items():
         aliases = entry.get("aliases", []) if isinstance(entry, dict) else entry
         if aliases is None:
@@ -119,24 +120,40 @@ def _equipment_resolver(equipment_dictionary: dict[str, Any]):
         for alias in (str(official), *(str(item) for item in aliases)):
             if not alias:
                 continue
+            escaped_alias = re.escape(alias)
             if re.search(r"[A-Za-z0-9]", alias):
-                expression = (
-                    # Underscores delimit filename tokens. Keep hyphenated model suffixes
-                    # intact, except when a hyphen is followed by a non-ASCII-alphanumeric character.
-                    r"(?<![A-Za-z0-9-])" + re.escape(alias) +
+                # Filename convention:
+                # - Use "_" or whitespace between an equipment code and version/other metadata.
+                # - Hyphens inside a model code are part of the code.
+                # - A hyphen next to Korean descriptor text may separate the descriptor and code.
+                # - Do not use ASCII hyphens to join versions or multiple equipment codes.
+                filename_expression = (
+                    r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]-)" + escaped_alias +
                     r"(?![A-Za-z0-9]|-[A-Za-z0-9])"
                 )
+                # Keep body matching strict: identifiers such as SN_803A and TAG_PUMP-01
+                # must not be mistaken for equipment names.
+                body_expression = (
+                    r"(?<![A-Za-z0-9_-])" + escaped_alias +
+                    r"(?![A-Za-z0-9_-])"
+                )
             else:
-                expression = re.escape(alias)
-            patterns.append((str(official), re.compile(expression, re.IGNORECASE)))
+                filename_expression = escaped_alias
+                body_expression = escaped_alias
+            filename_patterns.append(
+                (str(official), re.compile(filename_expression, re.IGNORECASE))
+            )
+            body_patterns.append(
+                (str(official), re.compile(body_expression, re.IGNORECASE))
+            )
 
-    def _matches(text: str) -> set[str]:
+    def _matches(patterns: list[tuple[str, re.Pattern[str]]], text: str) -> set[str]:
         return {official for official, pattern in patterns if pattern.search(text)}
 
     def resolve(document_name, pages) -> str:
         # Design §5.3: a unique equipment name in the filename takes precedence.
         # Only inspect the PDF body when the filename contains no equipment name.
-        name_matches = _matches(str(document_name))
+        name_matches = _matches(filename_patterns, str(document_name))
         if len(name_matches) == 1:
             return next(iter(name_matches))
         if name_matches:
@@ -150,7 +167,7 @@ def _equipment_resolver(equipment_dictionary: dict[str, Any]):
                 page_texts.append(str(page.get("text") or ""))
             else:
                 page_texts.append(str(getattr(page, "text", "") or ""))
-        body_matches = _matches("\n".join(page_texts))
+        body_matches = _matches(body_patterns, "\n".join(page_texts))
         return next(iter(body_matches)) if len(body_matches) == 1 else "공통"
 
     return resolve
