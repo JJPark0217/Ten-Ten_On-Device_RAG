@@ -49,7 +49,7 @@ Replace the sample address with the actual server address. The script creates `c
 
 ## HTTPS (A-04)
 
-Set `tls.server_cert_path`, `tls.server_key_path` and the team-decided `server.https_port` in `config/config.local.yaml`. The runtime refuses to start if the port or TLS files are missing. Use a port of 1024 or higher for the unprivileged `ondevice-rag` account. Only use a lower port when the unit explicitly includes `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
+Set `tls.server_cert_path`, `tls.server_key_path` and the team-decided `server.https_port` in `config/config.local.yaml`. The runtime refuses to start if the port or TLS files are missing. Use a port between 1024 and 65535 for the unprivileged `ondevice-rag` account. The included unit does not grant `CAP_NET_BIND_SERVICE`, and the application rejects lower ports.
 
 ## Ollama service (R-02)
 

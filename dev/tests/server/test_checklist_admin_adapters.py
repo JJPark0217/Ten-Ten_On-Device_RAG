@@ -448,3 +448,13 @@ def test_ollama_readiness_retries_without_failing_the_api_startup(monkeypatch):
     monkeypatch.setattr(server_run.time, "sleep", lambda _seconds: None)
     assert server_run._ensure_ollama_ready(engine, attempts=3, retry_delay_s=0.01)
     assert engine.calls == 3
+
+
+def test_https_port_validation_rejects_privileged_ports():
+    from ondevice_rag.server.run import _validated_https_port
+
+    assert _validated_https_port("8443") == 8443
+    with pytest.raises(ValueError):
+        _validated_https_port(443)
+    with pytest.raises(ValueError):
+        _validated_https_port("not-a-port")

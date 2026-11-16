@@ -58,6 +58,18 @@ def _ensure_ollama_ready(engine, *, attempts: int = 5, retry_delay_s: float = 2.
     return False
 
 
+def _validated_https_port(value: object) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("server.https_port must be an integer between 1024 and 65535") from exc
+    if isinstance(value, bool) or not 1024 <= port <= 65535:
+        raise ValueError(
+            "server.https_port must be between 1024 and 65535 for the unprivileged service account"
+        )
+    return port
+
+
 def _resolve(root: Path, value: str | Path) -> Path:
     path = Path(value).expanduser()
     return path.resolve() if path.is_absolute() else (root / path).resolve()
@@ -334,6 +346,7 @@ def main() -> None:
             "server.https_port is not set. The team must decide this port (Q-15) "
             "before enabling HTTPS; do not guess a port."
         )
+    port = _validated_https_port(port_value)
     if not cert_value or not key_value:
         raise RuntimeError("tls.server_cert_path and tls.server_key_path must be set")
     cert_path, key_path = _resolve(root, cert_value), _resolve(root, key_value)
@@ -347,7 +360,7 @@ def main() -> None:
     uvicorn.run(
         app,
         host=str(server.get("host", "0.0.0.0")),
-        port=int(port_value),
+        port=port,
         workers=1,
         ssl_certfile=str(cert_path),
         ssl_keyfile=str(key_path),
