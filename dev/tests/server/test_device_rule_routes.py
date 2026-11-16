@@ -2,7 +2,7 @@
 
 파일 DB에 실제 schema.sql을 적용하고, 라우터만 올린 앱에 실제 PerRequestDeviceTokenVerifier와 가짜 RuleBundleService를 붙여
 인증·입력 검사·오류 변환·응답 조립·연결 관리를 본다. 계약·동기화 연결 시험은 실제 ServerApiClient와 실제 RuleBundleService(S-32)를 쓴다.
-서비스 쪽 동작은 test_rule_bundle_service.py가 맡는다. 설계: docs/I-10_sync_rules_라우트_구현_설계.md.
+서비스 쪽 동작은 test_rule_bundle_service.py가 맡는다.
 """
 from __future__ import annotations
 

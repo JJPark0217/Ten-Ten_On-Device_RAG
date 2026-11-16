@@ -1273,6 +1273,54 @@ def test_main_logs_unexpected_errors(monkeypatch, caplog):
     assert record.exc_info[0] is RuntimeError
 
 
+# ---- single_file (고정 인증서 폴더에서 파일 고르기. 변이 시험 보강)
+
+
+def test_single_file_ignores_subdirectories_named_like_certificates(tmp_path):
+    (tmp_path / "dir.pem").mkdir()
+    only = tmp_path / "server.pem"
+    only.write_text("x", encoding="utf-8")
+    assert m.single_file(tmp_path, (".pem", ".crt"), "고정 인증서") == only
+    only.unlink()
+    with pytest.raises(ValueError, match="0개"):          # 하위 폴더만 있으면 인증서가 없는 것이다
+        m.single_file(tmp_path, (".pem", ".crt"), "고정 인증서")
+
+
+def test_single_file_matches_suffix_case_insensitively(tmp_path):
+    upper = tmp_path / "SERVER.PEM"
+    upper.write_text("x", encoding="utf-8")
+    assert m.single_file(tmp_path, (".pem", ".crt"), "고정 인증서") == upper
+
+
+def test_single_file_missing_path_message(tmp_path):
+    with pytest.raises(FileNotFoundError, match="경로가 없습니다"):
+        m.single_file(tmp_path / "none", (".pem",), "고정 인증서")
+
+
+def test_database_permission_branch_sets_600_on_db_and_sidecar_files(tmp_path, monkeypatch):
+    # POSIX가 아닌 PC에서도 권한을 거는 분기를 본다(실제 권한은 위 test_database_file_is_private가 POSIX에서 확인한다)
+    cfg = config_for(tmp_path)
+    m.open_device_database(cfg.paths)
+    db = cfg.paths.db
+    for suffix in ("-wal", "-shm"):
+        Path(str(db) + suffix).write_bytes(b"")
+    calls = []
+    monkeypatch.setattr(m, "initialize_database", lambda *args, **kwargs: None)   # 스키마 적용은 위에서 끝났다
+    monkeypatch.setattr(m.os, "chmod", lambda path, mode: calls.append((str(path), mode)))   # os.name이 posix면 Path가 PosixPath를 만들어 문자열로 비교한다
+    monkeypatch.setattr(m.os, "name", "posix")
+    m.open_device_database(cfg.paths)
+    assert sorted(calls) == sorted([(str(db), 0o600), (str(db) + "-wal", 0o600), (str(db) + "-shm", 0o600)])
+
+
+def test_database_permission_branch_is_skipped_off_posix(tmp_path, monkeypatch):
+    cfg = config_for(tmp_path)
+    calls = []
+    monkeypatch.setattr(m.os, "chmod", lambda path, mode: calls.append(path))
+    monkeypatch.setattr(m.os, "name", "nt")
+    m.open_device_database(cfg.paths)
+    assert calls == [] and cfg.paths.db.exists()
+
+
 def test_dimension_that_cannot_be_read_skips_the_check(app_factory):
     # 차원 property가 오류를 내도 시작은 멈추지 않고 분류기를 그대로 쓴다(검사만 건너뜀)
     class Model:

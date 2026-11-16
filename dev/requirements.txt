@@ -12,3 +12,4 @@ scikit-learn==1.8.0
 joblib==1.5.3
 chromadb>=0.5,<2
 sentence-transformers>=3,<6
+cryptography>=42

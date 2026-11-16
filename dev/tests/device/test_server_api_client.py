@@ -13,6 +13,11 @@ from ondevice_rag.device.models import (
     ServerUnreachable,
 )
 from ondevice_rag.device.remote.server_api_client import (
+    NO_RETRY,
+    RETRY_IDEMPOTENT,
+    RETRY_QUERY_SUBMIT,
+    RETRY_UPLOAD,
+    RetryPolicy,
     TIMEOUT_CHUNK,
     TIMEOUT_DEFAULT,
     TIMEOUT_HEARTBEAT,
@@ -26,6 +31,8 @@ from ondevice_rag.ragcore.domain.api_schemas import (
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
 
+CONNECT_ONLY = RetryPolicy(delays=(1.0, 2.0))   # 요청이 닿기 전 실패만 재시도하는 정책
+
 HEARTBEAT_JSON = {
     "device_status": "ACTIVE",
     "access_level": 2,
@@ -38,11 +45,13 @@ HEARTBEAT_JSON = {
 }
 
 
-def make_client(handler, token="tok") -> ServerApiClient:
+def make_client(handler, token="tok", sleeps=None) -> ServerApiClient:
+    """sleeps 리스트를 주면 재시도 대기를 기다리지 않고 거기에 기록한다. 안 주면 대기 없이 넘어간다."""
     return ServerApiClient(
         "https://server.test",
         token_provider=lambda: token,
         transport=httpx.MockTransport(handler),
+        sleep=(sleeps.append if sleeps is not None else (lambda s: None)),
     )
 
 
@@ -393,3 +402,406 @@ def test_heartbeat는_applied_level이_None이면_쿼리에서_뺀다():
 
     make_client(handler).heartbeat(db_version=5)
     assert dict(seen["req"].url.params) == {"db_version": "5"}
+
+
+# ---------------------------------------------------------------- 재시도 정책 (A-06·A-07)
+
+
+def _flaky(failures, then_ok=None):
+    """앞의 failures개 호출은 예외를 던지고 그 뒤에는 200을 준다. 호출 횟수를 calls에 센다."""
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) <= len(failures):
+            raise failures[len(calls) - 1]
+        return httpx.Response(200, json=then_ok or HEARTBEAT_JSON)
+
+    return handler, calls
+
+
+def test_정책이_없으면_한_번만_보낸다():
+    handler, calls = _flaky([httpx.ConnectError("x")] * 5)
+    sleeps = []
+    with pytest.raises(ServerUnreachable):
+        get_heartbeat(make_client(handler, sleeps=sleeps))
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_연결_전_실패는_모든_정책에서_재시도한다():
+    handler, calls = _flaky([httpx.ConnectError("x"), httpx.ConnectTimeout("y")])
+    sleeps = []
+    reply = get_heartbeat(make_client(handler, sleeps=sleeps), retry=CONNECT_ONLY)
+    assert reply.server_db_version == 7
+    assert len(calls) == 3 and sleeps == [1.0, 2.0]
+
+
+def test_보낸_뒤_실패는_연결_전용_정책이면_재시도하지_않는다():
+    for exc in (httpx.ReadTimeout("slow"), httpx.ReadError("cut")):
+        handler, calls = _flaky([exc] * 3)
+        with pytest.raises((ServerTimeout, ServerUnreachable)):
+            get_heartbeat(make_client(handler), retry=CONNECT_ONLY)
+        assert len(calls) == 1
+
+
+def test_멱등_정책은_시간_초과와_끊김도_재시도한다():
+    handler, calls = _flaky([httpx.ReadTimeout("slow"), httpx.ReadError("cut")])
+    sleeps = []
+    get_heartbeat(make_client(handler, sleeps=sleeps), retry=RETRY_IDEMPOTENT)
+    assert len(calls) == 3 and sleeps == [1.0, 2.0]
+
+
+def test_재시도를_다_쓰면_마지막_예외를_올린다():
+    handler, calls = _flaky([httpx.ReadTimeout("slow")] * 10)
+    sleeps = []
+    with pytest.raises(ServerTimeout):
+        get_heartbeat(make_client(handler, sleeps=sleeps), retry=RETRY_IDEMPOTENT)
+    assert len(calls) == 3 and sleeps == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 500, 503])
+def test_서버가_응답한_오류는_재시도하지_않는다(status):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json={"code": "TOKEN_INVALID", "message": "x"})
+
+    with pytest.raises(ServerApiError):
+        get_heartbeat(make_client(handler), retry=RETRY_IDEMPOTENT)
+    assert len(calls) == 1
+
+
+def test_정책_값():
+    assert NO_RETRY.delays == ()
+    assert RETRY_QUERY_SUBMIT.retry_timeouts is False and RETRY_QUERY_SUBMIT.on_any_transport is True
+    assert RETRY_IDEMPOTENT.on_any_transport is True and RETRY_IDEMPOTENT.retry_timeouts is True
+    assert RETRY_UPLOAD.delays == (2.0, 4.0)
+
+
+@pytest.mark.parametrize(
+    "call, expected_calls",
+    [
+        (lambda c: c.heartbeat(db_version=1), 1),            # 연결 판정과 겹치지 않게 재시도 없음
+        (lambda c: c.register_device("d", "n", "secret-secret"), 1),
+        (lambda c: c.pickup_credential("d", "secret-secret"), 1),   # 토큰은 한 번만 준다
+        (lambda c: c.poll_query("j"), 1),                    # 호출 측이 1초마다 다시 부른다
+        (lambda c: c.download_chunk_page(1, 0, 10), 3),
+        (lambda c: c.download_rule_bundle(1), 3),
+    ],
+)
+def test_API별_재시도_횟수(call, expected_calls):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(ServerTimeout):
+        call(make_client(handler))
+    assert len(calls) == expected_calls
+
+
+def test_질의_제출은_시간_초과는_재시도하지_않고_빨리_실패한_것만_재시도한다():
+    def run(exc):
+        calls = []
+
+        def handler(req):
+            calls.append(req)
+            raise exc
+
+        with pytest.raises((ServerTimeout, ServerUnreachable)):
+            make_client(handler).submit_query("질문", "cid-1")
+        return len(calls)
+
+    assert run(httpx.ReadTimeout("slow")) == 1        # 같은 시간을 또 기다리면 질의 마감(30초)을 넘는다
+    assert run(httpx.ConnectTimeout("no route")) == 1
+    assert run(httpx.ConnectError("refused")) == 3
+    assert run(httpx.ReadError("Server disconnected")) == 3   # 오래 쉰 연결이 끊긴 경우. 서버가 client_query_id로 중복을 걸러낸다
+    assert run(httpx.RemoteProtocolError("closed")) == 3
+
+
+def test_질의_제출_재시도는_같은_본문과_토큰을_보낸다():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) < 3:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(202, json={"job_id": "j1"})
+
+    make_client(handler).submit_query("질문", "cid-1")
+    assert len(calls) == 3
+    assert len({c.content for c in calls}) == 1
+    assert json.loads(calls[0].content)["client_query_id"] == "cid-1"
+    assert {c.headers["authorization"] for c in calls} == {"Bearer tok"}
+
+
+def test_질의_취소는_재시도하지_않는다():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ConnectError("refused")
+
+    with pytest.raises(ServerUnreachable):
+        make_client(handler).cancel_query("j1")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.request_sync_plan(SYNC_PLAN_REQ),
+        lambda c: c.report_sync_complete(SYNC_COMPLETE_REQ),
+    ],
+)
+def test_동기화_계획과_완료_보고는_재시도한다(call):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(ServerTimeout):
+        call(make_client(handler))
+    assert len(calls) == 3
+
+
+def test_TLS_검증_실패는_재시도하지_않는다():
+    import ssl
+
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        err = httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+        err.__cause__ = ssl.SSLCertVerificationError("certificate verify failed")
+        raise err
+
+    with pytest.raises(ServerUnreachable) as e:
+        get_heartbeat(make_client(handler), retry=RETRY_IDEMPOTENT)
+    assert len(calls) == 1 and e.value.tls_failure is True
+
+
+def test_TLS_도중_끊김은_망_문제라_재시도한다():
+    import ssl
+
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        err = httpx.ConnectError("eof")
+        err.__cause__ = ssl.SSLEOFError("EOF")
+        raise err
+
+    with pytest.raises(ServerUnreachable):
+        get_heartbeat(make_client(handler), retry=RETRY_IDEMPOTENT)
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "exc, never_sent, timed_out",
+    [
+        (httpx.ConnectError("x"), True, False),
+        (httpx.ConnectTimeout("x"), True, True),
+        (httpx.ReadTimeout("x"), False, True),
+        (httpx.WriteTimeout("x"), False, True),
+        (httpx.PoolTimeout("x"), False, True),
+        (httpx.ReadError("x"), False, False),
+        (httpx.RemoteProtocolError("x"), False, False),
+    ],
+)
+def test_예외_분류(exc, never_sent, timed_out):
+    def handler(req):
+        raise exc
+
+    with pytest.raises((ServerTimeout, ServerUnreachable)) as e:
+        get_heartbeat(make_client(handler))
+    assert (e.value.never_sent, e.value.timed_out) == (never_sent, timed_out)
+
+
+def test_전송_실패_뒤_5xx가_오면_더_재시도하지_않는다():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(503, json={"code": "SERVER_BUSY", "message": "x"})
+
+    with pytest.raises(ServerApiError):
+        get_heartbeat(make_client(handler), retry=RETRY_IDEMPOTENT)
+    assert len(calls) == 2
+
+
+def test_재시도를_다_쓴_뒤_원래_예외의_원인_사슬이_남는다():
+    def handler(req):
+        raise httpx.ConnectTimeout("no route")
+
+    with pytest.raises(ServerUnreachable) as e:
+        get_heartbeat(make_client(handler), retry=RETRY_IDEMPOTENT)
+    assert isinstance(e.value.__cause__, httpx.ConnectTimeout)   # ConnectionMonitor의 TLS 판별이 기대는 사슬
+
+
+def test_close를_하면_재시도_대기가_깨어나_더_보내지_않는다():
+    import threading
+
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ConnectError("refused")
+
+    client = ServerApiClient(
+        "https://server.test", token_provider=lambda: "tok", transport=httpx.MockTransport(handler),
+    )   # 기본 대기(깨울 수 있는 대기). 첫 대기는 1초
+    result = []
+    t = threading.Thread(target=lambda: result.append(_catch(lambda: get_heartbeat(client, retry=RETRY_IDEMPOTENT))))
+    t.start()
+    while not calls:
+        pass
+    client._closing.set()   # close()는 연결도 닫으므로 대기 깨우기만 따로 확인한다
+    t.join(timeout=0.9)     # 첫 대기(1초)가 끝나기 전에 끝나야 한다
+    assert not t.is_alive()
+    assert isinstance(result[0], ServerUnreachable) and len(calls) == 1
+
+
+def _catch(fn):
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        return e
+
+
+def test_재시도할_때마다_토큰을_다시_읽는다():
+    token = ["old"]
+    seen = []
+
+    def handler(req):
+        seen.append(req.headers["authorization"])
+        if len(seen) == 1:
+            token[0] = "new"   # 첫 실패 뒤 토큰 복구가 끝났다고 가정
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json=HEARTBEAT_JSON)
+
+    client = ServerApiClient(
+        "https://server.test", token_provider=lambda: token[0],
+        transport=httpx.MockTransport(handler), sleep=lambda s: None,
+    )
+    get_heartbeat(client, retry=RETRY_IDEMPOTENT)
+    assert seen == ["Bearer old", "Bearer new"]
+
+
+def test_재시도_도중_토큰이_사라지면_보내지_않고_TOKEN_INVALID():
+    token = ["old"]
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        token[0] = None
+        raise httpx.ConnectError("refused")
+
+    client = ServerApiClient(
+        "https://server.test", token_provider=lambda: token[0],
+        transport=httpx.MockTransport(handler), sleep=lambda s: None,
+    )
+    with pytest.raises(ServerApiError) as e:
+        get_heartbeat(client, retry=RETRY_IDEMPOTENT)
+    assert e.value.code is ErrorCode.TOKEN_INVALID and len(calls) == 1
+
+
+# ---------------------------------------------------------------- 재시도 보강 (변이 시험에서 살아남은 구멍)
+
+
+def test_질의_제출_정책_값():
+    assert RETRY_QUERY_SUBMIT.delays == (1.0, 2.0)
+    assert RETRY_QUERY_SUBMIT.on_any_transport is True and RETRY_QUERY_SUBMIT.retry_timeouts is False
+
+
+def test_업로드_정책_값():
+    assert RETRY_UPLOAD.delays == (2.0, 4.0)
+    assert RETRY_UPLOAD.on_any_transport is True and RETRY_UPLOAD.retry_timeouts is True
+
+
+def test_질의_제출_재시도_간격():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ConnectError("refused")
+
+    sleeps = []
+    with pytest.raises(ServerUnreachable):
+        make_client(handler, sleeps=sleeps).submit_query("질문", "cid-1")
+    assert sleeps == [1.0, 2.0] and len(calls) == 3
+
+
+@pytest.mark.parametrize("status", [500, 502, 503])
+def test_5xx는_오류로_올라오고_재시도하지_않는다(status):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json={"code": "TOKEN_INVALID", "message": "x"})
+
+    with pytest.raises(ServerApiError) as e:
+        make_client(handler).download_rule_bundle(1)   # RETRY_IDEMPOTENT 를 쓰는 API
+    # code 가 있어야 오류 응답 본문에서 온 것이다(5xx 를 성공으로 잘못 넘기면 본문 해석 실패로 code=None 이 된다)
+    assert e.value.status == status and e.value.code is ErrorCode.TOKEN_INVALID and len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.heartbeat(db_version=1),
+        lambda c: c.poll_query("j"),
+        lambda c: c.cancel_query("j"),
+        lambda c: c.register_device("d", "n", "secret-secret"),
+        lambda c: c.pickup_credential("d", "secret-secret"),
+    ],
+)
+@pytest.mark.parametrize("exc", [httpx.ConnectError("refused"), httpx.ReadTimeout("slow"), httpx.ReadError("cut")])
+def test_재시도_없는_API는_어떤_전송_실패에도_한_번만_보낸다(call, exc):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise exc
+
+    with pytest.raises((ServerUnreachable, ServerTimeout)):
+        call(make_client(handler))
+    assert len(calls) == 1
+
+
+def test_close가_닫힘_표시를_켠다():
+    client = make_client(lambda req: httpx.Response(200, json=HEARTBEAT_JSON))
+    assert not client._closing.is_set()
+    client.close()
+    assert client._closing.is_set()
+
+
+def test_이미_닫히는_중이면_첫_실패_뒤_대기하지_않고_올린다():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        raise httpx.ConnectError("refused")
+
+    sleeps = []
+    client = make_client(handler, sleeps=sleeps)
+    client._closing.set()
+    with pytest.raises(ServerUnreachable):
+        get_heartbeat(client, retry=RETRY_IDEMPOTENT)
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_기본_대기는_close로_깨울_수_있다():
+    import time
+
+    client = ServerApiClient("https://server.test", token_provider=lambda: "tok",
+                             transport=httpx.MockTransport(lambda req: httpx.Response(200)))
+    client._closing.set()
+    start = time.monotonic()
+    client._sleep(30)   # 이미 켜져 있으면 바로 돌아온다(기본 대기가 time.sleep 이면 30초를 잔다)
+    assert time.monotonic() - start < 1

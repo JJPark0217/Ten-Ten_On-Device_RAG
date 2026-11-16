@@ -27,11 +27,24 @@ class ServerUnreachable(Exception):
     """서버에 연결하지 못했을 때 ServerApiClient가 던진다 (연결 거부·DNS 실패·TLS 검증 실패 등).
 
     DeviceQueryCoordinator는 이 예외를 받으면 오프라인 답변으로 전환한다.
+
+    아래 세 값은 ServerApiClient가 재시도 여부를 가를 때만 쓴다(호출 측은 신경 쓰지 않아도 된다).
+        never_sent   요청이 서버에 닿기 전에 실패했다(연결 거부·연결 시간 초과·TLS 실패). 서버가 처리했을 수 없다
+        timed_out    연결 시간 초과다. 제한 시간을 다 기다린 실패라 느리다
+        tls_failure  TLS 검증·설정 문제다. 설정을 고치기 전에는 다시 해도 같은 결과다
     """
+
+    never_sent: bool = False
+    timed_out: bool = False
+    tls_failure: bool = False
 
 
 class ServerTimeout(Exception):
     """연결은 됐지만 요청별 제한 시간(heartbeat 2초, 일반 10초, chunk 30초) 안에 응답이 없을 때 던진다."""
+
+    never_sent: bool = False   # 요청을 보낸 뒤라 서버가 처리했을 수 있다(풀 대기 시간 초과도 보수적으로 같게 본다)
+    timed_out: bool = True
+    tls_failure: bool = False
 
 
 class ServerApiError(Exception):
