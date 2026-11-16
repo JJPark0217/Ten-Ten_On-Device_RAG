@@ -426,6 +426,8 @@ def test_equipment_resolver_prefers_filename_then_uses_body_as_fallback():
         "PUMP-01": {"aliases": []},
     })
     assert resolve("MEP-803A_maintenance_v1.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("maintenance_MEP-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("803A-정비_v1.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
     assert resolve("maintenance_v1.pdf", [{"text": "PUMP-01 service procedure"}]) == "PUMP-01"
     assert resolve("MEP-803A_PUMP-01_v1.pdf", ["unrelated body"]) == "공통"
 
