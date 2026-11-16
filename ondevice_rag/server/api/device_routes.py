@@ -1,13 +1,14 @@
 """단말기용 API (상세설계서 8.1절·8.2절).
 
 지금은 단말기 등록 요청(I-02)·토큰 수령(I-03)·heartbeat(I-04)·동기화 완료 보고(I-11)와 내부망 질의 3개(I-05~I-07)가
-있다. 동기화 계획(I-08)·chunk 내려받기(I-09)를 더했고, 오프라인 이력 API(I-10)는 각 담당이 같은 router에 더한다.
+있다. 동기화 계획(I-08)·chunk 내려받기(I-09)·규칙 묶음 내려받기(I-10)를 더했고, 오프라인 이력 API(P-14)는 담당이 같은 router에 더한다.
 
 - POST   /api/v1/devices/register  등록 요청 → 200 {status}                       (I-02, 토큰 인증 없음)
 - POST   /api/v1/devices/{device_id}/credential  토큰 수령 → 200 {status, device_token}  (I-03, 토큰 인증 없음)
 - GET    /api/v1/devices/me/heartbeat  연결 확인 → 200 HeartbeatReply                    (I-04)
 - POST   /api/v1/sync/plan         동기화 계획 요청 → 200 SyncPlan                       (I-08)
 - GET    /api/v1/sync/documents/{doc_id}/chunks  chunk 페이지 → 200 gzip JSON(ChunkPage)  (I-09)
+- GET    /api/v1/sync/rules/{version}  규칙 묶음 → 200 RuleBundle JSON                    (I-10)
 - POST   /api/v1/sync/complete     동기화·전체 삭제 완료 보고 → 204                      (I-11)
 - POST   /api/v1/queries           질문 제출 → 202 {job_id}                       (I-05)
 - GET    /api/v1/queries/{job_id}  진행 단계와 결과 → {status, stage, result}     (I-06)
@@ -65,6 +66,18 @@ DeviceNotRegistered는 401 TOKEN_INVALID, DeviceSuspended는 403 DEVICE_SUSPENDE
 (단말기 ServerApiClient는 httpx라 자동으로 푼다). 같은 vector_store를 여러 요청 스레드가 함께 쓴다(어댑터의 스레드 안전성은 C-26~29의 몫). 하향이
 반영되는 동안 경쟁이 나면 404를 받아 단말기의 sync_fail_count가 1 오른다.
 
+규칙 묶음 내려받기(I-10): endpoint는 DeviceEndpoint.SYNC. 인증 → rule_bundle_service 확인 → version 검사 → 조회 순이다. version은 경로에서 문자열로 받아
+인증 뒤에 직접 읽는다(int로 선언하면 인증 전에 기본 형식 422가 난다). ASCII 숫자·앞자리 0 없음·1~2**63-1이 아니면 422 INVALID_INPUT이다
+(S-32 publish·동기화 계획과 같은 parse_rules_version). 쿼리 문자열은 정의된 것이 없어 무시한다(chunk 내려받기와 달리 거절하지 않는다).
+보관된 버전이면 옛 버전도 200 RuleBundle(Cache-Control: no-store, gzip 없음)이다. 그 버전의 파일이 없으면 404 NOT_FOUND인데, 계획이 가리키는
+버전의 파일은 항상 있으므로 정상 운영에서는 나오지 않고(warning 로그), 나오면 파일이 지워지거나 잃은 것이다. 단말기는 규칙 단계 예외로 동기화
+전체를 실패시켜 문서 동기화까지 매 주기 막히므로, 현재 버전 파일은 지우지 말고 잘못 낸 묶음은 N+1로 다시 배포해 회수한다(S-32).
+DeviceNotRegistered는 이 라우트가 인증 뒤 DB를 읽지 않아 나올 수 없다. 서비스 예외(OSError·ValueError·RuntimeError)와 서비스가 요청과 다른
+버전·RuleBundle이 아닌 값을 돌려준 경우(계약 위반)는 error 로그를 남기고 500이다(사전 내용은 로그에 없다. 파일 이름은 있다).
+알려진 한계: rule_bundle_service가 조립되기 전(T-01/S-40)에는 모든 요청이 503이다. 서버 설정에 rules_version이 있는데 서비스가 없으면 매 주기 503이다
+(단말기는 5xx를 세지 않고 다음 주기에 다시 한다). 단말기가 이 응답({version, dictionaries})을 그대로 저장하는데 규칙 로더(rule_loader.load_rules)는
+평평한 형태를 기대한다. 이 불일치는 단말기 적재 코드(D-21/D-40)가 편다(S-32 설계서).
+
 두 인증 없는 라우트(I-02·I-03)는 본문이 MAX_OPEN_BODY_BYTES(16KiB)를 넘으면 읽지 않고 413 INVALID_INPUT으로 거절한다.
 
 요청 본문은 인증한 뒤에 검사한다(토큰 없는 요청은 본문과 상관없이 401. 동기화 완료 보고 I-11만 예외). 본문 오류는 {code, message} 형식의
@@ -98,11 +111,13 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     QuerySubmitResponse,
     RegisterRequest,
     RegisterResponse,
+    RuleBundle,
     SyncCompleteRequest,
     SyncPlan,
     SyncPlanRequest,
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
+from ondevice_rag.ragcore.domain.versions import parse_rules_version
 from ondevice_rag.server.api.device_auth import (
     authenticate_device,
     device_suspended_response,
@@ -486,6 +501,47 @@ def download_chunks(doc_id: str, request: Request) -> Any:
         media_type="application/json",
         headers={"Content-Encoding": "gzip", "Cache-Control": "no-store"},
     )
+
+
+@router.get(
+    api_paths.SYNC_RULES,
+    responses={
+        200: {"model": RuleBundle, "description": "규칙 묶음(RuleBundle). 보관된 버전이면 옛 버전도 준다"},
+        401: {"model": ErrorResponse, "description": "단말기 토큰 거절(TOKEN_INVALID)"},
+        403: {"model": ErrorResponse, "description": "사용 중지 단말기(DEVICE_SUSPENDED)"},
+        404: {"model": ErrorResponse, "description": "그 버전의 규칙 묶음 파일이 없음(NOT_FOUND)"},
+        422: {"model": ErrorResponse, "description": "version 형식 오류(INVALID_INPUT)"},
+        503: {"description": "서버 조립 전(인증기·규칙 서비스 없음). {detail}"},
+    },
+)
+def download_rules(version: str, request: Request) -> Any:
+    """규칙 묶음 내려받기(I-10). 동기화 계획(I-08)이 가리킨 버전의 묶음을 RuleBundle JSON으로 돌려준다.
+
+    파일 읽기와 검증은 모두 RuleBundleService.bundle(S-32)이 한다. 여기서는 인증·입력 검사·예외 변환·응답 조립만 한다. DB 연결은 열지 않는다.
+    """
+    device = authenticate_device(request, DeviceEndpoint.SYNC)
+    if isinstance(device, JSONResponse):
+        return device
+    service = getattr(request.app.state, "rule_bundle_service", None)
+    if service is None:
+        logger.warning("규칙 묶음 내려받기: rule_bundle_service가 조립되지 않았습니다")
+        raise HTTPException(status_code=503, detail="서버 규칙 저장소가 준비되지 않았습니다.")
+    number = parse_rules_version(version)
+    if number is None:
+        return error_response(422, ErrorCode.INVALID_INPUT, "version은 1 이상의 정수여야 합니다.")
+    try:
+        bundle = service.bundle(number)
+    except (OSError, ValueError, RuntimeError) as exc:   # 사전 내용은 서비스가 메시지에 넣지 않는다. 파일 이름은 운영자에게 필요하다
+        logger.error("규칙 묶음 내려받기 실패: device_id=%s version=%s: %s", device.device_id, number, exc)
+        raise
+    if bundle is None:
+        # 계획이 가리키는 버전의 파일은 항상 있어야 한다. 없으면 파일이 지워지거나 잃은 것이라 info가 아니라 warning이다
+        logger.warning("규칙 묶음 내려받기 거절(404): device_id=%s version=%s", device.device_id, number)
+        return error_response(404, ErrorCode.NOT_FOUND, "해당 버전의 규칙 묶음이 없습니다.")
+    if not isinstance(bundle, RuleBundle) or bundle.version != number:
+        logger.error("규칙 묶음 서비스가 요청과 다른 묶음을 돌려줬습니다: device_id=%s version=%s", device.device_id, number)
+        raise RuntimeError("RuleBundleService.bundle이 요청한 버전의 RuleBundle을 돌려주지 않았습니다.")
+    return JSONResponse(bundle.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
 
 @router.post(
