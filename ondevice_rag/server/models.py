@@ -81,3 +81,58 @@ class PostVerificationSummary(ServerResponse):
     counts: list[VerdictCount]
     match_rate: float
     mismatch_items: list[dict]
+
+
+# ---------------------------------------------------------------- Checklist S-41: server-side data objects
+
+from typing import NamedTuple
+
+
+class DocKey(NamedTuple):
+    """Parsed document name/version from '<doc_name>_v<version>.pdf'."""
+    doc_name: str
+    version: str
+
+
+@dataclass(frozen=True)
+class DocSummary:
+    doc_id: int
+    doc_name: str
+    version: str
+    access_level: int
+    chunk_count: int
+
+
+@dataclass
+class UploadBatch:
+    batch_id: str
+    files: list[UploadFileProgress]
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class DeviceSyncReport:
+    db_version: int
+    doc_ids: tuple[int, ...]
+    applied_level: int | None
+    rules_version: int | None
+    embedding_model_id: str
+    catalog_damaged: bool = False
+
+
+@dataclass(frozen=True)
+class ReceiveReceipt:
+    accepted: tuple[str, ...] = ()
+    duplicates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AgreementSummary:
+    device_id: str | None
+    date_from: datetime | None
+    date_to: datetime | None
+    total: int
+    match_count: int
+    mismatch_count: int
+    match_rate: float
+    counts: tuple[tuple[str, int], ...] = ()

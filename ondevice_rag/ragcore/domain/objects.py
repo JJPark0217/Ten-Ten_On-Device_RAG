@@ -83,6 +83,15 @@ class QueryMeta:
     unknown_codes: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class PageText:
+    """One-based PDF page text with distinct font sizes in points (C-33/C-37)."""
+
+    page_number: int
+    text: str
+    font_sizes: tuple[float, ...] = ()
+
+
 # ---------------------------------------------------------------- 검색 결과
 
 @dataclass(frozen=True)

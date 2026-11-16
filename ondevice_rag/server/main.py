@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -10,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database import connect_database
 from ondevice_rag.ragcore.database_initializer import initialize_database
+from ondevice_rag.server.storage.data_layout import ensure_data_layout
 from ondevice_rag.server.api.admin_routes import router as admin_router
 from ondevice_rag.server.api.device_routes import router as device_router
 from ondevice_rag.server.api.document_routes import router as document_router
@@ -24,6 +26,26 @@ from ondevice_rag.server.documents.original_file_store import OriginalFileStore
 from ondevice_rag.server.query.query_job_board import DEFAULT_WORKERS, QueryJobBoard
 from ondevice_rag.server.query.server_query_service import ServerQueryService
 from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
+
+logger = logging.getLogger(__name__)
+
+
+
+
+def _requeue_interrupted_post_verifications(db_connect) -> int:
+    """R-03 startup recovery: return interrupted verification records to QUEUED."""
+    connection = db_connect()
+    try:
+        cursor = connection.execute(
+            "UPDATE offline_records SET verify_status = 'QUEUED' WHERE verify_status = 'RUNNING'"
+        )
+        connection.commit()
+        return max(0, int(cursor.rowcount))
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def _session_idle_seconds(config: dict) -> int:
@@ -46,6 +68,7 @@ def create_app(
     equipment_resolver=None,
     query_pipeline=None,
     device_token_verifier=None,
+    post_verification_worker=None,
 ) -> FastAPI:
     """Build the app; adapters are injected so missing team adapters fail explicitly.
 
@@ -61,6 +84,7 @@ def create_app(
     repository_root = Path(__file__).resolve().parents[2]
     configured_root = Path(data_root or config.get("paths", {}).get("data_root") or "var")
     resolved_data_root = configured_root if configured_root.is_absolute() else repository_root / configured_root
+    ensure_data_layout(resolved_data_root)
     db_path = Path(database_path) if database_path else resolved_data_root / "db" / "server.sqlite3"
     schema_path = Path(__file__).with_name("storage") / "schema.sql"
     initialize_database(db_path, schema_path)
@@ -105,7 +129,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         # R-03 시작 순서: 문서 복구(③) 다음에 워커 시작(④). 복구가 다시 큐에 넣은 작업을 워커가 시작하기 전에 확정해 둔다.
+        # R-03: interrupted document work and verification jobs are recovered before workers/API serve traffic.
         app.state.recovery_report = recovery.recover_unfinished_documents()
+        app.state.requeued_post_verifications = _requeue_interrupted_post_verifications(db_connect)
+        logger.info("복구한 사후 검증 작업: %s건", app.state.requeued_post_verifications)
+        if post_verification_worker is not None:
+            post_verification_worker.start()
         worker.start()
         try:
             yield
@@ -113,6 +142,16 @@ def create_app(
             worker.stop()
             if query_jobs is not None:
                 query_jobs.shutdown()
+            if post_verification_worker is not None:
+                post_verification_worker.stop()
+            for engine in getattr(app.state, "runtime_engines", []):
+                close = getattr(engine, "close", None)
+                if callable(close):
+                    close()
+            checker = getattr(app.state, "runtime_answer_checker", None)
+            close_checker = getattr(checker, "close", None)
+            if callable(close_checker):
+                close_checker()
             settings_connection.close()
 
     app = FastAPI(title="Ten-Ten On-Device RAG Management Server", version="0.2.0", lifespan=lifespan)
@@ -134,6 +173,9 @@ def create_app(
     app.state.query_service = query_service
     app.state.query_jobs = query_jobs
     app.state.device_token_verifier = device_token_verifier
+    app.state.post_verification_worker = post_verification_worker
+    app.state.runtime_engines = []
+    app.state.runtime_answer_checker = None
     app.include_router(admin_router)
     app.include_router(document_router)
     app.include_router(device_router)
@@ -143,4 +185,5 @@ def create_app(
     return app
 
 
-app = create_app()
+# Use `python -m ondevice_rag.server.run` for the configured HTTPS runtime.
+# Importing this module deliberately does not create a second default app/DB.

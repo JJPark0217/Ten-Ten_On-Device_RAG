@@ -1,7 +1,8 @@
-"""Startup recovery for interrupted document registration and deletion (v3 §5.4)."""
+"""Startup recovery for interrupted registration/deletion (v3 §5.4, S-18)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -21,17 +22,58 @@ class DocumentRecoveryService:
         self.deletion = deletion_service
         self.registration = registration_service
 
+    def _adapters_ready(self) -> bool:
+        return (
+            self.worker.pdf_extractor is not None
+            and self.worker.embedder is not None
+            and self.worker.vector_store is not None
+        )
+
+    def _re_register_processing(self, doc_id: int, original_path: str) -> None:
+        """Clear partial chunks/PROCESSING row, then enqueue the original PDF again."""
+        if not self._adapters_ready():
+            raise RuntimeError("PDF/Embedding/Vector DB 어댑터가 연결되지 않았습니다.")
+
+        path = Path(original_path)
+        content = path.read_bytes()
+        try:
+            level = int(path.parent.name)
+        except ValueError as exc:
+            raise ValueError("원본 파일 경로에서 권한 등급을 확인할 수 없습니다.") from exc
+        if level not in (1, 2, 3):
+            raise ValueError("원본 파일 경로의 권한 등급이 올바르지 않습니다.")
+
+        # Interrupted chunk writes are not allowed to remain in the collection.
+        self.worker.vector_store.delete_chunks_of_document(doc_id, collection="manual_chunks")
+        remaining = self.worker.vector_store.count_chunks_of_document(doc_id, collection="manual_chunks")
+        if int(remaining) != 0:
+            raise RuntimeError(f"중단된 chunk 정리가 완료되지 않았습니다: {remaining}개 남음")
+
+        connection = self.db_connect()
+        try:
+            connection.execute(
+                "DELETE FROM documents WHERE doc_id = ? AND status = 'PROCESSING'",
+                (doc_id,),
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+        # The original path remains intact; accept_uploads recreates a fresh PROCESSING row.
+        self.registration.accept_uploads([(path.name, content)], level)
+
     def recover_unfinished_documents(self) -> RecoveryReport:
         connection = self.db_connect()
-        rows = connection.execute(
-            """SELECT doc_id, status, original_path FROM documents
-               WHERE status IN ('PROCESSING', 'DELETING') ORDER BY doc_id"""
-        ).fetchall()
-        known = {
-            str(row["original_path"])
-            for row in connection.execute("SELECT original_path FROM documents").fetchall()
-        }
-        connection.close()
+        try:
+            rows = connection.execute(
+                """SELECT doc_id, status, original_path FROM documents
+                   WHERE status IN ('PROCESSING', 'DELETING') ORDER BY doc_id"""
+            ).fetchall()
+        finally:
+            connection.close()
 
         queued = deleted = failed = 0
         for row in rows:
@@ -40,36 +82,35 @@ class DocumentRecoveryService:
                     self.deletion.finish_deletion(int(row["doc_id"]))
                     deleted += 1
                 else:
-                    # Do not discard interrupted originals merely because the deployment
-                    # has not yet installed its PDF/embedding/vector adapters.
-                    if (
-                        self.worker.pdf_extractor is None
-                        or self.worker.embedder is None
-                        or self.worker.vector_store is None
-                    ):
-                        failed += 1
-                        continue
-                    self.worker.enqueue_existing(int(row["doc_id"]), row["original_path"])
+                    self._re_register_processing(int(row["doc_id"]), str(row["original_path"]))
                     queued += 1
             except Exception:
                 failed += 1
 
+        # Re-read the catalog after PROCESSING recovery: if a retry failed after its
+        # row was removed, that original is now an orphan and is handled in this pass.
+        connection = self.db_connect()
+        try:
+            known = {
+                str(row["original_path"])
+                for row in connection.execute("SELECT original_path FROM documents").fetchall()
+            }
+        finally:
+            connection.close()
+
         orphans = self.original_store.find_orphans(known)
         orphan_queued = 0
-        adapters_ready = (
-            self.worker.pdf_extractor is not None
-            and self.worker.embedder is not None
-            and self.worker.vector_store is not None
-        )
-        if not adapters_ready:
-            # Keep orphaned originals too; they may be re-registered after adapters are installed.
+        if not self._adapters_ready():
             failed += len(orphans)
         else:
             for path in orphans:
                 try:
                     level = int(path.parent.name)
+                    if level not in (1, 2, 3):
+                        raise ValueError("원본 파일 경로의 권한 등급이 올바르지 않습니다.")
                     self.registration.accept_uploads([(path.name, path.read_bytes())], level)
                     orphan_queued += 1
                 except Exception:
                     failed += 1
+
         return RecoveryReport(queued, deleted, failed, orphan_queued)

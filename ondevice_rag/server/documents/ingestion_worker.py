@@ -10,11 +10,35 @@ from typing import Any
 
 import numpy as np
 
+from ondevice_rag.ragcore.domain.exceptions import PdfExtractionError
 from ondevice_rag.ragcore.domain.objects import ChunkRecord
 from ondevice_rag.server.documents.manual_chunker import ManualChunker
 from ondevice_rag.server.sync.db_version_ledger import DbVersionLedger
 
 logger = logging.getLogger(__name__)
+
+_FAILURE_MESSAGES = {
+    "FILENAME_INVALID": "파일명 규칙에 맞지 않습니다.",
+    "DELETING_IN_PROGRESS": "삭제 진행 중인 문서입니다.",
+    "ENCRYPTED": "암호화된 문서입니다.",
+    "CORRUPTED": "손상된 파일입니다.",
+    "NO_TEXT": "텍스트를 추출할 수 없습니다.",
+    "INDEXING_ERROR": "문서 등록 중 오류가 발생했습니다.",
+}
+
+
+def _failure_details(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, PdfExtractionError):
+        code = exc.reason.value
+    elif isinstance(exc, FileNotFoundError):
+        code = "CORRUPTED"
+    elif "NO_TEXT" in str(exc):
+        code = "NO_TEXT"
+    elif "DELETING" in str(exc):
+        code = "DELETING_IN_PROGRESS"
+    else:
+        code = "INDEXING_ERROR"
+    return code, _FAILURE_MESSAGES.get(code, _FAILURE_MESSAGES["INDEXING_ERROR"])
 
 
 @dataclass(frozen=True)
@@ -88,6 +112,10 @@ class IngestionWorker:
             finally:
                 self._jobs.task_done()
 
+    def process_next_job(self) -> bool:
+        """Checklist S-09 entry point: process one queued item synchronously."""
+        return self.process_next()
+
     def process_next(self) -> bool:
         """Synchronous test hook: process one queued item without starting a thread."""
         try:
@@ -109,19 +137,27 @@ class IngestionWorker:
             return str(page.get("text") or "")
         return str(getattr(page, "text", "") or "")
 
-    def process_job(self, job: _IngestionJob) -> None:
+    def _index_document(self, job: _IngestionJob) -> None:
         connection = self.db_connect()
-        row = connection.execute(
-            "SELECT doc_id, doc_name, version, access_level, original_path, status "
-            "FROM documents WHERE doc_id = ?",
-            (job.doc_id,),
-        ).fetchone()
-        connection.close()
+        try:
+            row = connection.execute(
+                "SELECT doc_id, doc_name, version, access_level, original_path, status "
+                "FROM documents WHERE doc_id = ?",
+                (job.doc_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+
         if row is None:
-            self._set_file_status(job, "FAILED", "문서 등록 레코드를 찾을 수 없습니다.")
+            self._set_file_status(
+                job, "FAILED", "INDEXING_ERROR", 100.0, _FAILURE_MESSAGES["INDEXING_ERROR"]
+            )
             return
         if row["status"] == "DELETING":
-            self._set_file_status(job, "FAILED", "삭제 진행 중인 문서입니다.")
+            self._set_file_status(
+                job, "FAILED", "DELETING_IN_PROGRESS", 100.0,
+                _FAILURE_MESSAGES["DELETING_IN_PROGRESS"],
+            )
             return
 
         try:
@@ -163,7 +199,6 @@ class IngestionWorker:
             ]
 
             self._set_file_status(job, "PROCESSING", None, 50.0)
-            # Recovery may retry an interrupted PROCESSING document. Purge its partial index first.
             self.vector_store.delete_chunks_of_document(int(job.doc_id), collection="manual_chunks")
             for offset in range(0, len(records), self.embedding_batch_size):
                 batch = records[offset:offset + self.embedding_batch_size]
@@ -184,14 +219,14 @@ class IngestionWorker:
 
             connection = self.db_connect()
             try:
-                connection.execute(
+                cursor = connection.execute(
                     """UPDATE documents
                        SET status = 'REGISTERED', chunk_count = ?, equipment = ?,
                            registered_at = CURRENT_TIMESTAMP
                        WHERE doc_id = ? AND status = 'PROCESSING'""",
                     (len(records), equipment, job.doc_id),
                 )
-                if connection.total_changes == 0:
+                if cursor.rowcount != 1:
                     raise RuntimeError("문서 상태가 PROCESSING이 아니어서 등록을 완료할 수 없습니다.")
                 DbVersionLedger.bump(connection, "DOC_ADDED", doc_id=int(job.doc_id))
                 connection.commit()
@@ -200,37 +235,59 @@ class IngestionWorker:
                 raise
             finally:
                 connection.close()
-            self._set_file_status(job, "SUCCESS", None, 100.0)
+            self._set_file_status(job, "SUCCESS", None, 100.0, "등록 완료")
         except Exception as exc:
             logger.exception("Document ingestion failed for doc_id=%s", job.doc_id)
-            self._rollback_failed(job.doc_id, str(exc))
-            self._set_file_status(job, "FAILED", str(exc))
+            code, message = _failure_details(exc)
+            try:
+                self._rollback_failed(job.doc_id, str(exc))
+            except Exception:
+                # Keep the PROCESSING row/original for S-18 startup recovery if cleanup itself fails.
+                logger.exception("Failed to clean up unsuccessful document doc_id=%s", job.doc_id)
+            self._set_file_status(job, "FAILED", code, 100.0, message)
+
+    def process_job(self, job: _IngestionJob) -> None:
+        """Compatibility entry used by the worker loop and recovery service."""
+        self._index_document(job)
 
     def _rollback_failed(self, doc_id: int, reason: str) -> None:
-        """Remove partial vector chunks, row, then original file (design order)."""
+        """Remove partial vector chunks, PROCESSING row, then original file (S-11 order)."""
         connection = self.db_connect()
-        row = connection.execute(
-            "SELECT original_path FROM documents WHERE doc_id = ?", (doc_id,)
-        ).fetchone()
-        connection.close()
         try:
-            if self.vector_store is not None:
-                self.vector_store.delete_chunks_of_document(doc_id, collection="manual_chunks")
-            if row is not None:
-                connection = self.db_connect()
-                try:
-                    connection.execute("DELETE FROM documents WHERE doc_id = ? AND status = 'PROCESSING'", (doc_id,))
-                    connection.commit()
-                finally:
-                    connection.close()
-                self.original_store.remove_original(row["original_path"])
-        except Exception:
-            logger.exception("Failed to clean up unsuccessful document doc_id=%s (%s)", doc_id, reason)
+            row = connection.execute(
+                "SELECT original_path FROM documents WHERE doc_id = ? AND status = 'PROCESSING'",
+                (doc_id,),
+            ).fetchone()
+        finally:
+            connection.close()
 
-    def _set_file_status(self, job: _IngestionJob, status: str, reason: str | None,
-                         progress: float | None = None) -> None:
+        if self.vector_store is not None:
+            self.vector_store.delete_chunks_of_document(doc_id, collection="manual_chunks")
+            remaining = self.vector_store.count_chunks_of_document(doc_id, collection="manual_chunks")
+            if int(remaining) != 0:
+                raise RuntimeError(f"실패 문서 chunk 정리가 완료되지 않았습니다: {remaining}개 남음")
+
+        if row is not None:
+            connection = self.db_connect()
+            try:
+                connection.execute(
+                    "DELETE FROM documents WHERE doc_id = ? AND status = 'PROCESSING'",
+                    (doc_id,),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+            self.original_store.remove_original(row["original_path"])
+
+    def _set_file_status(
+        self, job: _IngestionJob, status: str, reason: str | None,
+        progress: float | None = None, result: str | None = None,
+    ) -> None:
         if self.batch_store is not None and job.batch_id and job.file_index is not None:
-            self.batch_store.update_file(job.batch_id, job.file_index, status, reason, progress)
+            self.batch_store.update_file(job.batch_id, job.file_index, status, reason, progress, result)
 
     def enqueue_existing(self, doc_id: int, file_path: str | Path) -> None:
         self.enqueue(doc_id, file_path)

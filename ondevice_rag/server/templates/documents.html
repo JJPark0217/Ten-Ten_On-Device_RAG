@@ -16,6 +16,9 @@ document.getElementById("filter-form").addEventListener("submit",e=>{e.preventDe
 document.getElementById("delete-selected").addEventListener("click",async()=>{const ids=[...document.querySelectorAll(".doc-check:checked")].map(x=>Number(x.value));
 if(!ids.length){document.getElementById("message").textContent="삭제할 문서를 선택해 주세요.";return;}if(!window.confirm("선택한 문서를 삭제할까요?"))return;
 const r=await fetch("/admin/api/documents/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({doc_ids:ids})});const d=await r.json().catch(()=>({}));
-document.getElementById("message").textContent="성공 "+(d.success_count||0)+"건 / 실패 "+(d.failure_count||0)+"건";loadDocuments();});
+const summary="성공 "+(d.success_count||0)+"건 / 실패 "+(d.failure_count||0)+"건";document.getElementById("message").textContent=summary;
+const failures=(d.items||[]).filter(x=>!x.success);
+if(failures.length){window.alert(summary+"\n"+failures.map(x=>"문서 ID "+x.doc_id+": "+(x.reason||"삭제 실패")).join("\n"));}
+loadDocuments();});
 loadDocuments();
 </script>{% endblock %}

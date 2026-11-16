@@ -20,9 +20,19 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     ErrorResponse,
     LoginRequest,
     SetupPasswordRequest,
+    ApproveDeviceRequest,
+    ChangeAccessLevelRequest,
+    SuspendDeviceRequest,
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
 from ondevice_rag.server.documents.document_catalog_service import DocumentCatalogService
+from ondevice_rag.server.devices.device_registry_service import (
+    AdminPasswordMismatch,
+    DeviceAlreadyActive,
+    DeviceNotActive,
+    DeviceNotRegistered,
+    DeviceRegistryService,
+)
 from ondevice_rag.server.models import (
     DeviceListItem,
     DeviceListResponse,
@@ -334,3 +344,69 @@ def password_page(request: Request):
         name="password.html",
         context={"title": "관리자 암호 변경"},
     )
+
+
+# ---------------------------------------------------------------- Device administration (I-21~I-23)
+
+def _device_action_error(exc: Exception) -> JSONResponse:
+    if isinstance(exc, AdminPasswordMismatch):
+        return _error(403, ErrorCode.ADMIN_PASSWORD_MISMATCH, "관리자 암호가 올바르지 않습니다.")
+    if isinstance(exc, DeviceNotRegistered):
+        return _error(404, ErrorCode.NOT_FOUND, "등록된 단말기를 찾을 수 없습니다.")
+    if isinstance(exc, (DeviceNotActive, DeviceAlreadyActive, ValueError)):
+        return _error(422, ErrorCode.INVALID_INPUT, str(exc))
+    return _error(500, ErrorCode.INVALID_INPUT, "단말기 정보를 변경하지 못했습니다.")
+
+
+def _run_device_admin_action(request: Request, action):
+    """Use a request-scoped SQLite connection; DeviceRegistryService owns the transaction."""
+    connection = request.app.state.db_connection()
+    try:
+        service = DeviceRegistryService(
+            connection,
+            admin_verifier=request.app.state.admin_auth,
+        )
+        action(service)
+        return Response(status_code=204)
+    except Exception as exc:
+        connection.rollback()
+        return _device_action_error(exc)
+    finally:
+        connection.close()
+
+
+@router.post("/admin/api/devices/{device_id}/approve", status_code=204)
+def approve_device(device_id: str, payload: ApproveDeviceRequest, request: Request) -> Response:
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    return _run_device_admin_action(request, lambda service: service.approve(
+        device_id,
+        payload.device_name,
+        payload.access_level,
+        payload.admin_password,
+    ))
+
+
+@router.post("/admin/api/devices/{device_id}/access-level", status_code=204)
+def change_device_access_level(
+    device_id: str,
+    payload: ChangeAccessLevelRequest,
+    request: Request,
+) -> Response:
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    return _run_device_admin_action(request, lambda service: service.change_access_level(
+        device_id,
+        payload.access_level,
+        payload.admin_password,
+    ))
+
+
+@router.post("/admin/api/devices/{device_id}/suspend", status_code=204)
+def suspend_device(device_id: str, payload: SuspendDeviceRequest, request: Request) -> Response:
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    return _run_device_admin_action(request, lambda service: service.suspend(
+        device_id,
+        payload.admin_password,
+    ))

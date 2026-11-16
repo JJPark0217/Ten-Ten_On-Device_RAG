@@ -1,0 +1,25 @@
+[Unit]
+Description=Ten-Ten On-Device RAG management server
+After=network-online.target ollama.service
+Wants=network-online.target
+Requires=ollama.service
+
+[Service]
+Type=simple
+User=ondevice-rag
+Group=ondevice-rag
+WorkingDirectory=/opt/ten-ten
+Environment=PYTHONPATH=/opt/ten-ten
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/ten-ten/.venv/bin/python -m ondevice_rag.server.run
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ten-ten/var
+
+[Install]
+WantedBy=multi-user.target
