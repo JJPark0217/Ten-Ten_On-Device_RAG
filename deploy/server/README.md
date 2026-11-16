@@ -37,6 +37,18 @@ This deployment runs the FastAPI/Uvicorn management API on Linux with Python 3.1
 
 At startup the server creates `db/`, `chroma/`, `originals/1/`, `originals/2/`, `originals/3/`, `rules/`, `logs/`, `logs/app/` and `uploads_tmp/` under `paths.data_root` (default `/opt/ondevice-rag/var/`). POSIX directory permissions are restricted to the service owner (0700). The systemd unit grants write access to this default data root. When changing `paths.data_root`, update `ReadWritePaths=` in the unit as well.
 
+## Equipment identification in document filenames
+
+The server checks the document filename before falling back to extracted PDF text. To keep equipment codes distinct from version labels and other identifiers, follow these naming rules:
+
+- Keep hyphens that are part of the official equipment code, for example `MEP-803A` and `PUMP-01`.
+- Use an underscore or whitespace to separate a code from a version or unit label: `MEP-803A_v1.pdf`, `MEP-803A_1호기.pdf`.
+- Use an underscore or whitespace between multiple equipment codes: `MEP-803A_PUMP-01_v1.pdf`. When more than one equipment is identified in the filename, it is classified as `공통`.
+- A Korean descriptor may be hyphenated next to the code, for example `정비-MEP-803A.pdf` or `MEP-803A-정비.pdf`.
+- Do not use ASCII hyphens to join a code to an ASCII version/number suffix or another equipment code (for example `MEP-803A-v1.pdf` or `MEP-803A-PUMP-01.pdf`). These are intentionally not parsed as filename separators because a hyphen may be part of an equipment model code.
+
+When the filename does not identify an equipment, the server checks PDF text using stricter token boundaries. Embedded identifiers such as `SN_803A` or `TAG_PUMP-01` are not treated as equipment names.
+
 ## Self-signed certificate (A-03)
 
 The checklist leaves certificate infrastructure, rotation and expiry management out of scope. After the server IP/DNS name has been decided (A-02), run the script as the service account:
