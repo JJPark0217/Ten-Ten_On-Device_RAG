@@ -160,16 +160,18 @@ def test_토큰을_잃으면_token_rejected_상태는_ACTIVE로_저장(device, s
     assert link.token_rejected is False and link.reachable and device.identity.token == server.only_device().token
 
 
-# ---------------------------------------------------------------- 아직 없는 동작 (이슈로 남은 것)
+# ---------------------------------------------------------------- 오래된 DB 경고 기간 (D-08, ISS-130)
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="ISS-130: heartbeat의 stale_warning_days를 device_settings에 저장하지 않는다(D-08)")
 def test_heartbeat의_경고_기간을_저장한다(device, server):
     server.stale_warning_days = 14
     approved(device)
     with device.connect() as conn:
         row = conn.execute("SELECT value FROM device_settings WHERE key = 'stale_warning_days'").fetchone()
     assert row is not None and int(row[0]) == 14
+    assert device.settings.stale_warning_days == 14
+    server.stale_warning_days = 30                                        # 서버 설정이 바뀌면 다음 확인에서 따라감
+    device.check()
+    assert device.settings.stale_warning_days == 30
 
 
 # ---------------------------------------------------------------- 등록 멱등·서버 DB 초기화
@@ -189,3 +191,17 @@ def test_서버_DB가_초기화돼_단말기가_없으면_다시_등록한다(de
     device.check(times=2)
     assert server.only_device().device_id == device.identity.device_id    # 같은 신원으로 다시 등록
     assert server.only_device().status is DeviceStatus.PENDING
+
+
+
+def test_저장한_경고_기간을_상태_표시가_읽는다(device, server):
+    # D-08이 저장한 값으로 D-34(DeviceStatusPresenter)가 오래된 DB 경고를 판단한다
+    from types import SimpleNamespace
+    from ondevice_rag.device.ui.device_status_presenter import DeviceStatusPresenter
+    from ondevice_rag.ragcore.domain.enums import OperatingMode
+    server.stale_warning_days = 21
+    approved(device)
+    presenter = DeviceStatusPresenter(
+        runtime=SimpleNamespace(decide_operating_mode=lambda: OperatingMode.INTERNAL),
+        resources=SimpleNamespace(latest=lambda: None), link=device.monitor, connect=device.connect)
+    assert presenter.snapshot().stale_warning_days == 21

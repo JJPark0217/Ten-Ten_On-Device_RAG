@@ -314,3 +314,37 @@ def test_속성을_연달아_쓰다_중간에_실패하면_앞의_쓰기만_남�
     with pytest.raises(sqlite3.OperationalError):
         view.device_status = DeviceStatus.SUSPENDED
     assert saved(connect)["device_status"] == "ACTIVE"      # 앞의 쓰기는 이미 commit됐다
+
+
+
+# ---------------------------------------------------------------- 오래된 DB 경고 기간 (ISS-130)
+
+def test_경고_기간을_읽고_쓴다(connect, view):
+    assert view.stale_warning_days is None                 # 받은 적이 없으면 None(화면은 초기값 7일)
+    view.stale_warning_days = 14
+    assert view.stale_warning_days == 14
+    assert saved(connect)["stale_warning_days"] == "14"
+
+
+@pytest.mark.parametrize("bad", [0, 36501, -1, True, "7", 7.0, None])
+def test_경고_기간은_1부터_36500까지의_정수만_쓴다(connect, view, bad):
+    with pytest.raises(ValueError):
+        view.stale_warning_days = bad
+    assert "stale_warning_days" not in saved(connect)
+
+
+@pytest.mark.parametrize("stored", ["abc", "0", "36501", "-3"])
+def test_깨진_경고_기간은_None으로_읽고_한_번만_경고(connect, view, caplog, stored):
+    put(connect, stale_warning_days=stored)
+    caplog.set_level(logging.WARNING)
+    assert view.stale_warning_days is None
+    assert view.stale_warning_days is None
+    assert sum("stale_warning_days" in r.getMessage() for r in caplog.records) == 1
+
+
+
+def test_BLOB으로_저장된_경고_기간은_깨진_값으로_본다(connect, view):
+    # 화면(DeviceStatusPresenter)은 문자열이 아니면 초기값을 쓴다. View도 같게 None으로 봐야 연결 모니터가 다시 쓴다
+    with connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO device_settings (key, value) VALUES ('stale_warning_days', ?)", (b"14",))
+    assert view.stale_warning_days is None
