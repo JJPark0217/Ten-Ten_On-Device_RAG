@@ -422,15 +422,29 @@ def test_equipment_resolver_prefers_filename_then_uses_body_as_fallback():
     from ondevice_rag.server.run import _equipment_resolver
 
     resolve = _equipment_resolver({
-        "MEP-803A": {"aliases": []},
+        "MEP-803A": {"aliases": ["803A"]},
         "PUMP-01": {"aliases": []},
     })
+    # Filename matching: underscores and spaces separate metadata/equipment entries.
     assert resolve("MEP-803A_maintenance_v1.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
     assert resolve("maintenance_MEP-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
     assert resolve("803A-정비_v1.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
-    assert resolve("803A-REV_v1.pdf", ["PUMP-01 service procedure"]) == "PUMP-01"
-    assert resolve("maintenance_v1.pdf", [{"text": "PUMP-01 service procedure"}]) == "PUMP-01"
+    assert resolve("정비-MEP-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("정비-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("MEP-803A_1호기.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
     assert resolve("MEP-803A_PUMP-01_v1.pdf", ["unrelated body"]) == "공통"
+
+    # Do not parse ASCII-hyphenated version/number/multiple-equipment suffixes:
+    # use "_" or whitespace so those separators cannot be confused with model codes.
+    assert resolve("MEP-803A-v1.pdf", ["unrelated body"]) == "공통"
+    assert resolve("MEP-803A-1호기.pdf", ["unrelated body"]) == "공통"
+    assert resolve("MEP-803A-PUMP-01.pdf", ["unrelated body"]) == "공통"
+    assert resolve("X-803A.pdf", ["unrelated body"]) == "공통"
+
+    # PDF body matching keeps stricter boundaries to avoid matches inside identifiers.
+    assert resolve("maintenance_v1.pdf", ["SN_803A TAG_PUMP-01"]) == "공통"
+    assert resolve("maintenance_v1.pdf", [{"text": "PUMP-01 service procedure"}]) == "PUMP-01"
+    assert resolve("803A-REV_v1.pdf", ["PUMP-01 service procedure"]) == "PUMP-01"
 
 
 def test_ollama_readiness_retries_without_failing_the_api_startup(monkeypatch):
