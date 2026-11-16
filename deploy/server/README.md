@@ -32,6 +32,8 @@ The checklist does not yet specify the final port (Q-15); leave it unset until t
 
 ## Ollama service (R-02)
 
+Create `/opt/ondevice-rag/models/ollama` and grant write access to the account running `ollama.service`. The drop-in sets `OLLAMA_MODELS`, `OLLAMA_MAX_LOADED_MODELS=3` and `OLLAMA_NUM_PARALLEL=1`.
+
 Install \`deploy/server/ollama/override.conf\` as a systemd drop-in for \`ollama.service\`, then reload systemd and restart Ollama. It sets \`OLLAMA_NUM_PARALLEL=1\` and keeps the server's single primary model resident.
 
 ## Start order and service (R-01~R-03)
@@ -42,4 +44,4 @@ The server startup path loads the embedding/tokenizer and Ollama models before t
 python -m ondevice_rag.server.run
 \`\`\`
 
-An example systemd unit is provided at \`deploy/server/systemd/ondevice-rag-server.service\`. Create the \`ondevice-rag\` service account and adjust its installation paths before installing the unit.
+Install the application under `/opt/ondevice-rag`, create the `ondevice-rag` service account, and ensure its `var/` directory is writable by that account. The systemd unit at `deploy/server/systemd/ondevice-rag-server.service` uses this fixed installation path.
