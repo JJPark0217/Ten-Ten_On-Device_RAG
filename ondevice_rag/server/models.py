@@ -111,14 +111,6 @@ class UploadBatch:
 
 
 @dataclass(frozen=True)
-class PageText:
-    """One-based PDF page number, extracted text and distinct font sizes in points."""
-    page_number: int
-    text: str
-    font_sizes: tuple[float, ...] = ()
-
-
-@dataclass(frozen=True)
 class DeviceSyncReport:
     db_version: int
     doc_ids: tuple[int, ...]

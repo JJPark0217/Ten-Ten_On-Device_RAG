@@ -30,6 +30,17 @@ if TYPE_CHECKING:
     import numpy as np
 
 
+# ---------------------------------------------------------------- PDF 입력 (C-33)
+
+@dataclass(frozen=True)
+class PageText:
+    """One-based PDF page number, extracted text, and distinct font sizes in points."""
+
+    page_number: int
+    text: str
+    font_sizes: tuple[float, ...] = ()
+
+
 # ---------------------------------------------------------------- 검색 범위·질문 분석
 
 @dataclass(frozen=True)

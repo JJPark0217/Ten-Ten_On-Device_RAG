@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ondevice_rag.ragcore.domain.enums import PdfFailReason
 from ondevice_rag.ragcore.domain.exceptions import PdfExtractionError
-from ondevice_rag.server.models import PageText
+from ondevice_rag.ragcore.domain.objects import PageText
 
 
 class PyMuPdfTextExtractor:

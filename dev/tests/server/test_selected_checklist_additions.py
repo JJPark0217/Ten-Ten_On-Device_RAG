@@ -248,11 +248,13 @@ def test_rule_bundle_publish_increments_db_version_with_rules_updated(tmp_path):
 def test_create_app_wires_per_request_device_verifier_and_embedding_setting(tmp_path):
     from types import SimpleNamespace
 
-    app = _admin_app(tmp_path)
-    app.state.admin_sessions.clear()
-
-    # A fresh app with an injected model records the model id for sync planning.
+    # A model injected into the app is recorded for sync planning.
     config = tmp_path / "config"
+    config.mkdir()
+    (config / "config.yaml").write_text(
+        "server:\n  cookie_secure: false\npaths:\n  data_root: var/\n",
+        encoding="utf-8",
+    )
     app = create_app(
         config_dir=config,
         database_path=tmp_path / "var" / "db" / "server.sqlite3",
@@ -260,18 +262,22 @@ def test_create_app_wires_per_request_device_verifier_and_embedding_setting(tmp_
         embedder=SimpleNamespace(model_id="multilingual-e5-small"),
         query_pipeline=SimpleNamespace(run=lambda question, scope, resource=None: None),
     )
-    assert app.state.query_service is not None
-    assert app.state.query_jobs is not None
-    assert app.state.device_token_verifier is not None
-
-    connection = app.state.db_connection()
     try:
-        row = connection.execute(
-            "SELECT value FROM server_settings WHERE key = 'embedding_model_id'"
-        ).fetchone()
-        assert row["value"] == "multilingual-e5-small"
+        assert app.state.query_service is not None
+        assert app.state.query_jobs is not None
+        assert app.state.device_token_verifier is not None
+
+        connection = app.state.db_connection()
+        try:
+            row = connection.execute(
+                "SELECT value FROM server_settings WHERE key = 'embedding_model_id'"
+            ).fetchone()
+            assert row["value"] == "multilingual-e5-small"
+        finally:
+            connection.close()
     finally:
-        connection.close()
+        app.state.query_jobs.shutdown()
+        app.state.settings_connection.close()
 
 
 def test_server_query_service_uses_catalog_scope_and_resource_none(tmp_path):
