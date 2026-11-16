@@ -729,6 +729,59 @@ def test_repeated_failures_are_logged_once_per_streak(caplog):
     assert len([r for r in caplog.records if r.levelno >= logging.WARNING and "서버 오류" in r.getMessage()]) == 1
 
 
+def test_server_busy_503_is_debug_only_but_still_counts_toward_disconnect(caplog):
+    """서버 DB 잠금 503({detail}만, code 없음)은 일시 장애라 WARNING을 남기지 않는다. 끊김 판정은 그대로다."""
+    busy = ServerApiError(503, None, '{"detail":"서버가 바빠 연결 확인을 처리하지 못했습니다."}')
+    monitor = _monitor(api=_Api(_reply(), busy, busy, busy, _reply()))
+    monitor._check_once()
+    assert monitor.current().reachable is True
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+        assert monitor.current().reachable is True        # 1회 실패는 아직 연결됨
+        monitor._check_once()
+        assert monitor.current().reachable is False       # 2회 연속이면 끊김
+        monitor._check_once()
+    failures = [r for r in caplog.records if "연결 확인 실패" in r.getMessage()]
+    assert [r.levelno for r in failures] == [logging.DEBUG] * 3
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    monitor._check_once()
+    assert monitor.current().reachable is True            # 성공 한 번으로 복구
+
+
+def test_other_server_errors_still_warn_on_first_failure(caplog):
+    for status in (500, 502, 504):
+        monitor = _monitor(api=_Api(ServerApiError(status, None, "서버 오류")))
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+            monitor._check_once()
+        failures = [r for r in caplog.records if "연결 확인 실패" in r.getMessage()]
+        assert [r.levelno for r in failures] == [logging.WARNING], status
+
+
+def test_503_with_an_unrelated_code_is_still_debug_and_counts_as_failure(caplog):
+    """503은 code가 붙어도(TOKEN_INVALID 제외) 일시 장애로 본다."""
+    monitor = _monitor(api=_Api(ServerApiError(503, ErrorCode.INVALID_INPUT, "busy")))
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+    failures = [r for r in caplog.records if "연결 확인 실패" in r.getMessage()]
+    assert [r.levelno for r in failures] == [logging.DEBUG]
+
+
+def test_503_with_token_invalid_code_still_takes_the_recovery_path():
+    """TOKEN_INVALID 판정이 503 분기보다 먼저다(서버 계약상 TOKEN_INVALID는 401이지만 순서를 고정한다)."""
+    identity = _Identity()
+    monitor = _monitor(api=_Api(ServerApiError(503, ErrorCode.TOKEN_INVALID, "x")), identity=identity)
+    monitor._check_once()
+    assert identity.recovered == ["token"]
+
+
+def test_token_rejection_still_takes_the_recovery_path_not_the_503_branch():
+    identity = _Identity()
+    monitor = _monitor(api=_Api(ServerApiError(401, ErrorCode.TOKEN_INVALID, "invalid token")), identity=identity)
+    monitor._check_once()
+    assert identity.recovered == ["token"]
+
+
 # ---------------------------------------------------------------- D-01과 함께
 
 def test_operating_mode_follows_connection():

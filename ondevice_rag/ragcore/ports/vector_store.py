@@ -44,7 +44,12 @@ class VectorStore(Protocol):
 
     def export_chunks_of_document(
         self, doc_id: int, offset: int, limit: int, collection: str | None = None
-    ) -> list[ChunkWithVector]: ...
+    ) -> list[ChunkWithVector]:
+        """문서의 chunk를 chunk_seq 오름차순으로 offset번째부터 최대 limit개 돌려준다(S-34 ChunkPackageExporter가 의존).
+
+        chunk_seq는 문서 안에서 0부터 연속이므로 돌려받은 i번째 항목의 chunk_seq는 offset + i여야 한다. 서버는 이를
+        검사해 어기면 그 페이지를 보내지 않는다. 문서나 컬렉션이 없거나 offset이 끝을 넘으면 빈 목록이다."""
+        ...
 
     def drop_collection(self, collection: str) -> None:
         """컬렉션과 그 안의 chunk를 모두 지운다. 이미 없으면 아무것도 하지 않는다."""
