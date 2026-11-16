@@ -44,4 +44,4 @@ The server startup path loads the embedding/tokenizer and Ollama models before t
 python -m ondevice_rag.server.run
 \`\`\`
 
-Install the application under `/opt/ondevice-rag`, create the `ondevice-rag` service account, and ensure its `var/` directory is writable by that account. The systemd unit at `deploy/server/systemd/ondevice-rag-server.service` uses this fixed installation path.
+Install the application under `/opt/ondevice-rag` and create the `ondevice-rag` service account. Before starting the unit, create the writable path required by systemd's strict filesystem sandbox: `sudo install -d -o ondevice-rag -g ondevice-rag /opt/ondevice-rag/var`. The application creates the remaining `var/` subdirectories on startup. The systemd unit at `deploy/server/systemd/ondevice-rag-server.service` uses this fixed installation path.
