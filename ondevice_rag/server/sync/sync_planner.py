@@ -25,7 +25,7 @@ import sqlite3
 
 from ondevice_rag.ragcore.domain.api_schemas import RuleRef, SyncDocEntry, SyncPlan, SyncPlanRequest
 from ondevice_rag.ragcore.domain.enums import DeviceStatus
-from ondevice_rag.ragcore.domain.versions import VERSION_PATTERN
+from ondevice_rag.ragcore.domain.versions import VERSION_PATTERN, parse_rules_version
 from ondevice_rag.server.devices.device_registry_service import DeviceNotRegistered
 from ondevice_rag.server.devices.device_token_verifier import DeviceIdentity, DeviceSuspended
 from ondevice_rag.server.documents.document_catalog_service import DocumentCatalogService
@@ -42,15 +42,16 @@ class SyncPlanUnavailable(Exception):
 
 
 def _rules_ref(settings: ServerSettingsRepository) -> RuleRef | None:
-    """서버 규칙 버전. S-32(RuleBundleService)가 생기면 current_bundle().version 읽기로 바꾼다."""
+    """서버 규칙 버전(server_settings.rules_version). RuleBundleService.current_version()과 같은 parse_rules_version으로 읽는다.
+
+    ASCII 숫자·앞자리 0 없는 1 이상의 정수만 받는다(전에는 int()라 ' 3'·'+3'·'3_0'·'007'도 읽혔다). 깨진 값은 규칙 없음(None)이며
+    계획 요청마다 불리므로 warning이 아니라 debug만 남긴다(깨진 값 경고는 publish·current_version이 낸다).
+    """
     raw = settings.get("rules_version")
-    if raw is None:
-        return None
-    try:
-        version = int(raw)
-    except ValueError:
-        return None
-    return RuleRef(version=version) if version >= 1 else None
+    version = parse_rules_version(raw)
+    if raw is not None and version is None:
+        logger.debug("server_settings.rules_version이 규칙 버전 형식이 아니라 규칙 없음으로 본다")
+    return None if version is None else RuleRef(version=version)
 
 
 def _check_contract(plan: SyncPlan) -> None:
