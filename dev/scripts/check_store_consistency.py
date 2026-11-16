@@ -29,14 +29,17 @@ M9에 세는 것(문서 단위: 같은 doc_id 는 컬렉션이 여러 곳이어�
         어떤 행도 가리키지 않고 활성도 아닌 chunks_ 컬렉션에 든 문서(이전 컬렉션 잔여물). 앱이 만들지 않은 이름(chunks_ 로 시작하지
         않음)은 앱이 지우지 않으므로 세지 않고 경고만 한다(설계서 6.5절).
 세지 않고 경고만 하는 것: 비어 있는 잔여 컬렉션, 접두어 없는 컬렉션, 알 수 없는 상태, chunk 0개인 REGISTERED 문서(등록 워커가
-NO_TEXT 로 막으므로 정상 경로에서는 없다), 데이터 폴더·파일이 없는 경우(그 쪽은 문서 0개로 본다).
+NO_TEXT 로 막으므로 정상 경로에서는 없다).
+DB 파일(db/server.sqlite3, db/device.sqlite3)이 없으면 검사하지 못한 것이므로 0건(합격)이 아니라 오류(종료 코드 2)다. 데이터 폴더를
+잘못 가리킨 실행이 합격으로 보이지 않게 한다. 한쪽만 볼 때는 both 대신 server 나 device 를 쓴다. Vector DB 폴더(chroma/)만 없는
+것은 chunk 0개로 본다(문서가 있으면 불일치로 잡히고, 문서가 0개면 실제로 맞는 상태다).
 
 E4 에서 쓰는 절차(엄격 검사는 "복구가 모두 끝난" 상태를 본다)
     서버: 재시작 → 시작 때 복구(PROCESSING 문서의 재등록은 등록 워커가 한다)가 끝나 PROCESSING 이 없어질 때까지 기다린 뒤 검사.
     단말기: 시작 직후 동기화 워커가 새 STAGED 를 만들 수 있으므로 서버를 끊거나 오프라인 고정을 켠 채 재시작한 뒤 검사.
     실행 중인 시스템을 그대로 볼 때는 --allow-inflight.
 
-종료 코드: 0 = M9가 0건, 1 = 불일치가 있음, 2 = 사용 오류 또는 저장소를 읽지 못함.
+종료 코드: 0 = M9가 0건, 1 = 불일치가 있음, 2 = 사용 오류 또는 저장소를 읽지 못함(DB 파일이 없는 경우 포함).
 """
 from __future__ import annotations
 
@@ -171,7 +174,7 @@ def compare_device(
 
 
 class StoreUnreadable(Exception):
-    """저장소를 읽지 못했다(깨진 파일, 잠금 등). 종료 코드 2."""
+    """저장소를 읽지 못했다(DB 파일 없음, 깨진 파일, 잠금 등). 종료 코드 2."""
 
 
 def _open_readonly(path: Path) -> sqlite3.Connection:
@@ -216,9 +219,7 @@ def read_chroma_counts(chroma_dir: Path) -> dict[str, dict[int | None, int]]:
 def check_server(data_root: Path, *, allow_inflight: bool = False) -> Report:
     db = data_root / "db" / SERVER_DB
     if not db.is_file():
-        report = Report("server")
-        report.warnings.append(f"서버 DB 가 없습니다: {db}")
-        return report
+        raise StoreUnreadable(f"서버 DB 가 없습니다: {db} (데이터 폴더 경로를 확인하세요)")
     try:
         with _open_readonly(db) as conn:
             documents = [dict(r) for r in conn.execute("SELECT doc_id, status, chunk_count FROM documents")]
@@ -231,9 +232,7 @@ def check_server(data_root: Path, *, allow_inflight: bool = False) -> Report:
 def check_device(data_root: Path, *, allow_inflight: bool = False) -> Report:
     db = data_root / "db" / DEVICE_DB
     if not db.is_file():
-        report = Report("device")
-        report.warnings.append(f"단말기 DB 가 없습니다: {db}")
-        return report
+        raise StoreUnreadable(f"단말기 DB 가 없습니다: {db} (데이터 폴더 경로를 확인하세요)")
     try:
         with _open_readonly(db) as conn:
             rows = [dict(r) for r in conn.execute(

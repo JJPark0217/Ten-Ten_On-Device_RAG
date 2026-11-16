@@ -186,9 +186,11 @@ def test_서버_Chroma_폴더가_없으면_chunk_0개로_본다(tmp_path):
     assert not (tmp_path / "chroma").exists()   # 검사가 저장소를 만들지 않는다
 
 
-def test_서버_DB가_없으면_경고만(tmp_path):
-    r = csc.check_server(tmp_path)
-    assert r.m9 == 0 and r.warnings
+def test_서버_DB가_없으면_검사하지_못한_것이다(tmp_path):
+    # 경고만 내고 0건을 돌려주면 데이터 폴더를 잘못 가리킨 실행이 합격(M9 0건)으로 보인다
+    with pytest.raises(csc.StoreUnreadable, match="서버 DB 가 없습니다"):
+        csc.check_server(tmp_path)
+    assert not (tmp_path / "db").exists()   # 검사가 폴더나 DB 를 만들지 않는다
 
 
 def test_단말기_실제_저장소(tmp_path):
@@ -431,9 +433,45 @@ def test_SQLite는_읽기_전용으로_연다(tmp_path):
             conn.execute("INSERT INTO documents VALUES (9, 'REGISTERED', 1)")
 
 
-def test_단말기_DB가_없으면_경고만(tmp_path):
-    r = csc.check_device(tmp_path)
-    assert r.m9 == 0 and any("단말기 DB 가 없습니다" in w for w in r.warnings)
+def test_단말기_DB가_없으면_검사하지_못한_것이다(tmp_path):
+    with pytest.raises(csc.StoreUnreadable, match="단말기 DB 가 없습니다"):
+        csc.check_device(tmp_path)
+    assert not (tmp_path / "db").exists()
+
+
+@pytest.mark.parametrize("target", ["server", "device", "both"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_main_DB가_없으면_합격이_아니라_2(tmp_path, capsys, target, as_json):
+    # 잘못된 --data-root 로 돌린 E4 가 "M9 0건(합격)"으로 끝나지 않는다. 결과(합격 줄·JSON)를 내지 않고 경로를 알린다
+    args = [target, "--data-root", str(tmp_path / "wrong")] + (["--json"] if as_json else [])
+    assert csc.main(args) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "DB 가 없습니다" in err and "wrong" in err
+
+
+def test_main_DB_자리에_폴더가_있어도_2(tmp_path, capsys):
+    # 파일이 아니라 같은 이름의 폴더여도 검사하지 못한 것이다(합격이 아니다)
+    (tmp_path / "db" / "server.sqlite3").mkdir(parents=True)
+    assert csc.main(["server", "--data-root", str(tmp_path)]) == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_main_both에서_한쪽_DB만_없어도_2(tmp_path, capsys):
+    server, device = tmp_path / "s", tmp_path / "d"
+    make_server(server, [(1, "REGISTERED", 1)])
+    make_chroma(server / "chroma", {"manual_chunks": [1]})
+    assert csc.main(["both", "--server-root", str(server), "--device-root", str(device)]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "단말기 DB 가 없습니다" in err
+    make_device(device, [], "")
+    assert csc.main(["both", "--server-root", str(server), "--device-root", str(device)]) == 0
+
+
+def test_DB에_문서가_없으면_Chroma_폴더가_없어도_0건이다(tmp_path):
+    # DB 파일이 있으면 검사한 것이다: 문서 0개와 chunk 0개는 실제로 맞는 상태다(설치 직후)
+    make_server(tmp_path, [])
+    make_device(tmp_path, [], None)
+    assert csc.main(["both", "--data-root", str(tmp_path)]) == 0
 
 
 def test_단말기_active_collection_값이_빈_문자열이면_활성_컬렉션_없음(tmp_path):
@@ -469,6 +507,7 @@ def test_main_allow_inflight_옵션(tmp_path):
 def test_main_target별로_해당_보고서만_낸다(tmp_path, capsys):
     make_server(tmp_path, [(1, "REGISTERED", 1)])
     make_chroma(tmp_path / "chroma", {"manual_chunks": [1]})
+    make_device(tmp_path, [], "")
     csc.main(["server", "--data-root", str(tmp_path), "--json"])
     assert [r["role"] for r in json.loads(capsys.readouterr().out)["reports"]] == ["server"]
     csc.main(["device", "--data-root", str(tmp_path), "--json"])
