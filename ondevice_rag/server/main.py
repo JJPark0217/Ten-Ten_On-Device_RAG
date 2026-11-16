@@ -17,7 +17,10 @@ from ondevice_rag.server.api.device_routes import router as device_router
 from ondevice_rag.server.api.document_routes import router as document_router
 from ondevice_rag.server.auth.admin_auth_service import AdminAuthService
 from ondevice_rag.server.auth.admin_session_store import AdminSessionStore
-from ondevice_rag.server.devices.device_token_verifier import DeviceTokenVerifier
+from ondevice_rag.server.devices.device_token_verifier import (
+    DeviceTokenVerifier,
+    PerRequestDeviceTokenVerifier,
+)
 from ondevice_rag.server.documents.document_deletion_service import DocumentDeletionService
 from ondevice_rag.server.documents.document_recovery_service import DocumentRecoveryService
 from ondevice_rag.server.documents.document_registration_service import DocumentRegistrationService, UploadBatchStore
@@ -91,7 +94,7 @@ def create_app(
 ) -> FastAPI:
     """Build the app; adapters are injected so missing team adapters fail explicitly.
 
-    query_pipeline(공통 코어 C-20)과 device_token_verifier(S-28)가 없으면 단말기 질의 API는 503으로 답한다.
+    query_pipeline(공통 코어 C-20)이 없으면 단말기 질의 API는 503으로 답한다.
     device_token_verifier는 여러 요청 스레드에서 동시에 불리므로 스레드에 안전해야 하고 다른 쓰기와 연결을 공유하면 안 된다.
     연결 하나에 묶인 DeviceTokenVerifier는 그대로 받지 않는다. app.state.db_connection으로 만든
     PerRequestDeviceTokenVerifier(호출마다 새 연결)를 쓴다.
@@ -195,7 +198,11 @@ def create_app(
     app.state.vector_store = vector_store
     app.state.query_service = query_service
     app.state.query_jobs = query_jobs
-    app.state.device_token_verifier = device_token_verifier
+    app.state.device_token_verifier = (
+        device_token_verifier
+        if device_token_verifier is not None
+        else PerRequestDeviceTokenVerifier(db_connect)
+    )
     app.state.post_verification_worker = post_verification_worker
     app.state.rule_bundle_service = rule_bundle_service
     app.state.runtime_engines = []

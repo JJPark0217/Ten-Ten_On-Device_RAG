@@ -15,6 +15,7 @@ from ondevice_rag.ragcore.adapters.pymupdf_text_extractor import PyMuPdfTextExtr
 from ondevice_rag.server.documents.document_registration_service import DocumentRegistrationService
 from ondevice_rag.server.devices.device_registry_service import DeviceRegistryService
 from ondevice_rag.server.main import create_app, _initialize_embedding_model_setting
+from ondevice_rag.server.devices.device_token_verifier import PerRequestDeviceTokenVerifier
 
 
 DEVICE_ID = "123e4567-e89b-42d3-a456-426614174000"
@@ -305,3 +306,145 @@ def test_pymupdf_extractor_reports_encrypted_pdf(monkeypatch, tmp_path):
         PyMuPdfTextExtractor().extract_pages(pdf_path)
     assert error.value.reason is PdfFailReason.ENCRYPTED
     assert document.closed
+
+ 
+
+def test_create_app_defaults_per_request_device_verifier_and_records_embedding_model(tmp_path):
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "config.yaml").write_text(
+        "paths:\n  data_root: var/\nserver:\n  cookie_secure: false\n",
+        encoding="utf-8",
+    )
+    app = create_app(
+        config_dir=config,
+        database_path=tmp_path / "var" / "db" / "server.sqlite3",
+        data_root=tmp_path / "var",
+        embedder=SimpleNamespace(model_id="multilingual-e5-small"),
+        query_pipeline=SimpleNamespace(run=lambda question, scope, resource=None: None),
+    )
+    try:
+        assert isinstance(app.state.device_token_verifier, PerRequestDeviceTokenVerifier)
+        connection = app.state.db_connection()
+        try:
+            row = connection.execute(
+                "SELECT value FROM server_settings WHERE key = 'embedding_model_id'"
+            ).fetchone()
+            assert row["value"] == "multilingual-e5-small"
+        finally:
+            connection.close()
+    finally:
+        app.state.query_jobs.shutdown()
+        app.state.settings_connection.close()
+
+
+def test_device_admin_server_error_uses_standard_error_response():
+    import json
+
+    from ondevice_rag.ragcore.domain.enums import ErrorCode
+    from ondevice_rag.server.api.admin_routes import _device_action_error
+
+    response = _device_action_error(RuntimeError("database failure"))
+    assert response.status_code == 500
+    body = json.loads(response.body)
+    assert body["code"] == ErrorCode.INTERNAL_ERROR.value
+    assert body["message"] == "단말기 정보를 변경하지 못했습니다."
+
+
+def test_data_layout_creates_all_runtime_directories_with_private_posix_modes(tmp_path):
+    import os
+    import stat
+
+    from ondevice_rag.server.storage.data_layout import DATA_DIRECTORIES, ensure_data_layout
+
+    root = tmp_path / "runtime"
+    created = ensure_data_layout(root)
+
+    assert all((root / relative).is_dir() for relative in DATA_DIRECTORIES)
+    if os.name == "posix":
+        assert stat.S_IMODE(root.stat().st_mode) & 0o077 == 0
+        assert all(stat.S_IMODE(path.stat().st_mode) & 0o077 == 0 for path in created)
+
+
+def test_registration_batch_reports_invalid_filename_code(tmp_path):
+    from pathlib import Path
+
+    from ondevice_rag.ragcore.database_initializer import initialize_database
+    from ondevice_rag.ragcore.database import connect_database
+    from ondevice_rag.server.documents.document_registration_service import (
+        DocumentRegistrationService,
+        UploadBatchStore,
+    )
+    from ondevice_rag.server.documents.original_file_store import OriginalFileStore
+
+    database_path = tmp_path / "var" / "db" / "server.sqlite3"
+    schema_path = Path(__file__).resolve().parents[3] / "ondevice_rag" / "server" / "storage" / "schema.sql"
+    initialize_database(database_path, schema_path)
+
+    def db_connect():
+        return connect_database(database_path)
+
+    class Worker:
+        def enqueue(self, *args, **kwargs):
+            raise AssertionError("invalid filename must not be queued")
+
+    service = DocumentRegistrationService(
+        db_connect=db_connect,
+        original_store=OriginalFileStore(tmp_path / "var"),
+        ingestion_worker=Worker(),
+        batch_store=UploadBatchStore(),
+    )
+    batch_id = service.accept_uploads([("not-a-versioned-name.pdf", b"%PDF")], 1)
+    batch = service.get_batch(batch_id)
+    assert batch is not None
+    assert batch.completed
+    assert batch.failure_count == 1
+    assert batch.files[0].status == "FAILED"
+    assert batch.files[0].reason == "FILENAME_INVALID"
+
+
+def test_ingestion_failure_codes_use_typed_reason_values():
+    from ondevice_rag.server.documents.ingestion_worker import (
+        IngestionFailure,
+        IngestionFailureReason,
+        _failure_details,
+    )
+
+    error = IngestionFailure(IngestionFailureReason.NO_TEXT, "no extractable text")
+    assert _failure_details(error) == ("NO_TEXT", "텍스트를 추출할 수 없습니다.")
+    assert _failure_details(ValueError("NO_TEXT in unrelated diagnostic text")) == (
+        "INDEXING_ERROR",
+        "문서 등록 중 오류가 발생했습니다.",
+    )
+
+
+def test_equipment_resolver_prefers_filename_then_uses_body_as_fallback():
+    from ondevice_rag.server.run import _equipment_resolver
+
+    resolve = _equipment_resolver({
+        "MEP-803A": {"aliases": []},
+        "PUMP-01": {"aliases": []},
+    })
+    assert resolve("MEP-803A_maintenance_v1.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("maintenance_v1.pdf", [{"text": "PUMP-01 service procedure"}]) == "PUMP-01"
+    assert resolve("MEP-803A_PUMP-01_v1.pdf", ["unrelated body"]) == "공통"
+
+
+def test_ollama_readiness_retries_without_failing_the_api_startup(monkeypatch):
+    from ondevice_rag.server import run as server_run
+
+    class FlakyEngine:
+        model_id = "qwen2.5:7b"
+
+        def __init__(self):
+            self.calls = 0
+
+        def ensure_ready(self):
+            self.calls += 1
+            if self.calls < 3:
+                raise ConnectionError("Ollama is starting")
+
+    engine = FlakyEngine()
+    monkeypatch.setattr(server_run.time, "sleep", lambda _seconds: None)
+    assert server_run._ensure_ollama_ready(engine, attempts=3, retry_delay_s=0.01)
+    assert engine.calls == 3

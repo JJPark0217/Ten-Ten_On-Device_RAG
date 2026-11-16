@@ -29,7 +29,13 @@ class DocumentRecoveryService:
             and self.worker.vector_store is not None
         )
 
-    def _re_register_processing(self, doc_id: int, original_path: str) -> None:
+    def _accept_upload_and_check_queue(self, filename: str, content: bytes, level: int) -> bool:
+        """True only when registration intake actually placed this file in the worker queue."""
+        batch_id = self.registration.accept_uploads([(filename, content)], level)
+        batch = self.registration.get_batch(batch_id)
+        return bool(batch is not None and len(batch.files) == 1 and batch.files[0].status == "QUEUED")
+
+    def _re_register_processing(self, doc_id: int, original_path: str) -> bool:
         """Clear partial chunks/PROCESSING row, then enqueue the original PDF again."""
         if not self._adapters_ready():
             raise RuntimeError("PDF/Embedding/Vector DB 어댑터가 연결되지 않았습니다.")
@@ -63,7 +69,7 @@ class DocumentRecoveryService:
             connection.close()
 
         # The original path remains intact; accept_uploads recreates a fresh PROCESSING row.
-        self.registration.accept_uploads([(path.name, content)], level)
+        return self._accept_upload_and_check_queue(path.name, content, level)
 
     def recover_unfinished_documents(self) -> RecoveryReport:
         connection = self.db_connect()
@@ -82,8 +88,10 @@ class DocumentRecoveryService:
                     self.deletion.finish_deletion(int(row["doc_id"]))
                     deleted += 1
                 else:
-                    self._re_register_processing(int(row["doc_id"]), str(row["original_path"]))
-                    queued += 1
+                    if self._re_register_processing(int(row["doc_id"]), str(row["original_path"])):
+                        queued += 1
+                    else:
+                        failed += 1
             except Exception:
                 failed += 1
 
@@ -108,8 +116,10 @@ class DocumentRecoveryService:
                     level = int(path.parent.name)
                     if level not in (1, 2, 3):
                         raise ValueError("원본 파일 경로의 권한 등급이 올바르지 않습니다.")
-                    self.registration.accept_uploads([(path.name, path.read_bytes())], level)
-                    orphan_queued += 1
+                    if self._accept_upload_and_check_queue(path.name, path.read_bytes(), level):
+                        orphan_queued += 1
+                    else:
+                        failed += 1
                 except Exception:
                     failed += 1
 

@@ -10,11 +10,8 @@ from ondevice_rag.ragcore.safe.numeric_fact_extractor import NumericFact, Numeri
 
 
 _NO_ANSWER = (
+    # Match only the design document's explicit abstention wording.
     re.compile(r"찾을\s*수\s*없습니다", re.IGNORECASE),
-    re.compile(r"제공된\s*문서에서\s*(?:는\s*)?찾을\s*수\s*없", re.IGNORECASE),
-    re.compile(r"(?:답변|확인)할\s*수\s*없습니다", re.IGNORECASE),
-    re.compile(r"정보가\s*없습니다", re.IGNORECASE),
-    re.compile(r"not\s+found|cannot\s+(?:find|answer)", re.IGNORECASE),
 )
 _STEP_LINE = re.compile(
     r"^\s*(?:(?P<number>\d{1,2}[.)、])|(?P<bullet>[-*•●▪]))\s+(?P<body>.+?)\s*$",

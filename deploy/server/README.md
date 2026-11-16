@@ -1,47 +1,79 @@
 # Ten-Ten management server deployment
 
-This folder documents the management-server runtime selected by the team checklist: Linux, Python 3.11, FastAPI/Uvicorn and a local Ollama service. Internal-network query service is intended for a GPU server; a 4-core CPU-only host is not the supported target for internal-network inference (R-09).
+This deployment runs the FastAPI/Uvicorn management API on Linux with Python 3.11 and a local Ollama service. The server uses a single Uvicorn worker. Internal-network inference is intended for a GPU server; a 4-core CPU-only host is not the supported target (R-09).
 
 ## Prepare the offline host
 
-1. Install Python 3.11 and Ollama using the project's approved offline installation media.
-2. Install the Python packages from \`deploy/server/requirements.txt\` using the offline wheelhouse.
-3. Preload the configured primary Ollama model (default qwen2.5:7b) and the SentenceTransformer embedding model. The management server starts even when Ollama is unavailable; internal-network inference is unavailable until Ollama is running and the configured model is installed.
-4. Copy \`config/config.local.example.yaml\` to \`config/config.local.yaml\`, then set the embedding and tokenizer model paths, data root, certificate paths, final HTTPS port and device server URL.
-5. The configured tokenizer must be present locally at \`models.tokenizer_path\`. The server fails startup when the model directory is missing rather than silently using the development whitespace fallback.
+1. Install Python 3.11, its venv support, systemd and Ollama using the project's approved offline installation media.
+2. Create the service account and install the application under the fixed systemd path:
+
+   ```bash
+   sudo groupadd --system ondevice-rag 2>/dev/null || true
+   sudo useradd --system --gid ondevice-rag --home-dir /opt/ondevice-rag --shell /usr/sbin/nologin ondevice-rag 2>/dev/null || true
+   sudo install -d -o ondevice-rag -g ondevice-rag /opt/ondevice-rag
+   sudo install -d -o ondevice-rag -g ondevice-rag /opt/ondevice-rag/var
+   ```
+
+   Copy the repository contents to `/opt/ondevice-rag`. Keep the code and model files readable by the service account. Runtime data remains writable only under `/opt/ondevice-rag/var`.
+
+3. Create the Python virtual environment and install from the approved offline wheelhouse (replace the example wheelhouse path with the mounted location supplied for the deployment):
+
+   ```bash
+   sudo -u ondevice-rag python3.11 -m venv /opt/ondevice-rag/.venv
+   sudo -u ondevice-rag /opt/ondevice-rag/.venv/bin/pip install --no-index --find-links /path/to/offline-wheelhouse -r /opt/ondevice-rag/deploy/server/requirements.txt
+   ```
+
+   Do not run pip against the public internet on the closed network.
+
+4. Create the local configuration and set the embedding/tokenizer model paths, data root, certificate paths, final HTTPS port and device server URL:
+
+   ```bash
+   sudo install -o ondevice-rag -g ondevice-rag -m 0600 /opt/ondevice-rag/config/config.local.example.yaml /opt/ondevice-rag/config/config.local.yaml
+   ```
+
+   The configured tokenizer must exist locally at `models.tokenizer_path`. The server fails startup if the tokenizer or embedding model directory is missing rather than downloading files.
 
 ## Runtime data layout (T-07)
 
-At startup the server creates these folders under \`paths.data_root\` (default \`var/\`): \`db/\`, \`chroma/\`, \`originals/1/\`, \`originals/2/\`, \`originals/3/\`, \`rules/\`, \`logs/\`, \`logs/app/\` and \`uploads_tmp/\`. POSIX directory permissions are restricted to the service owner (0700).
+At startup the server creates `db/`, `chroma/`, `originals/1/`, `originals/2/`, `originals/3/`, `rules/`, `logs/`, `logs/app/` and `uploads_tmp/` under `paths.data_root` (default `/opt/ondevice-rag/var/`). POSIX directory permissions are restricted to the service owner (0700). The systemd unit grants write access to this default data root. When changing `paths.data_root`, update `ReadWritePaths=` in the unit as well.
 
 ## Self-signed certificate (A-03)
 
-The checklist leaves certificate infrastructure, rotation and expiry management out of scope. After the server IP/DNS name has been decided (A-02), run:
+The checklist leaves certificate infrastructure, rotation and expiry management out of scope. After the server IP/DNS name has been decided (A-02), run the script as the service account:
 
-\`\`\`bash
-sudo -u ondevice-rag env SERVER_ADDRESS=192.0.2.10 bash deploy/server/scripts/generate-self-signed-cert.sh
-\`\`\`
+```bash
+sudo -u ondevice-rag env SERVER_ADDRESS=192.0.2.10 bash /opt/ondevice-rag/deploy/server/scripts/generate-self-signed-cert.sh
+```
 
-Replace the sample address with the actual server address. The script creates certs/server/server.crt and certs/server/server.key, uses an IP or DNS subjectAltName, and copies the public certificate to certs/pinned/server.crt. The private key is written with mode 0600. Run the script as the ondevice-rag service account (as shown) so the service can read the key. If created by root, change its owner to ondevice-rag:ondevice-rag and keep mode 0600. Do not commit certs/.
+Replace the sample address with the actual server address. The script creates `certs/server/server.crt` and `certs/server/server.key`, uses an IP or DNS subjectAltName, and copies the public certificate to `certs/pinned/server.crt`. The private key is created with mode 0600 and owned by `ondevice-rag`, so the service can read it. If created by root, set its owner to `ondevice-rag:ondevice-rag` and keep mode 0600. Do not commit `certs/`.
 
 ## HTTPS (A-04)
 
-Set \`tls.server_cert_path\`, \`tls.server_key_path\` and the team-decided \`server.https_port\` in \`config/config.local.yaml\`. The runtime refuses to start if the port or TLS files are missing. It starts Uvicorn with TLS enabled and exactly one API worker.
-
-The checklist does not yet specify the final port (Q-15); leave it unset until the team confirms it rather than guessing. Use a port of 1024 or higher for the unprivileged ondevice-rag account unless the team explicitly configures CAP_NET_BIND_SERVICE.
+Set `tls.server_cert_path`, `tls.server_key_path` and the team-decided `server.https_port` in `config/config.local.yaml`. The runtime refuses to start if the port or TLS files are missing. Use a port of 1024 or higher for the unprivileged `ondevice-rag` account. Only use a lower port when the unit explicitly includes `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
 
 ## Ollama service (R-02)
 
-Create `/opt/ondevice-rag/models/ollama` and grant write access to the account running `ollama.service`. The drop-in sets `OLLAMA_MODELS`, `OLLAMA_MAX_LOADED_MODELS=3` and `OLLAMA_NUM_PARALLEL=1`.
+Create `/opt/ondevice-rag/models/ollama` and grant write access to the account running `ollama.service`. Install `deploy/server/ollama/override.conf` as a systemd drop-in for `ollama.service`, then reload systemd and restart Ollama. The drop-in sets `OLLAMA_MODELS`, allows up to three loaded models with `OLLAMA_MAX_LOADED_MODELS=3`, and limits generation concurrency to one with `OLLAMA_NUM_PARALLEL=1`.
 
-Install \`deploy/server/ollama/override.conf\` as a systemd drop-in for \`ollama.service\`, then reload systemd and restart Ollama. It sets \`OLLAMA_NUM_PARALLEL=1\` and keeps the server's single primary model resident.
+The management server declares Ollama with `Wants=`, not `Requires=`: the HTTPS API can start when Ollama is unavailable. At server startup, the primary model readiness/warm-up check retries up to five times with a two-second delay. If Ollama is still unavailable, the server logs a warning and continues starting; internal-network inference becomes available after Ollama is restored.
 
-## Start order and service (R-01~R-03)
+## Start order and systemd service (R-01~R-03)
 
-The server startup path loads the embedding model and tokenizer, initializes SQLite, recovers PROCESSING/DELETING documents, returns interrupted verification rows from RUNNING to QUEUED, then starts the independent document-registration worker. Ollama model generation is requested when a query arrives, so an unavailable Ollama daemon does not prevent the HTTPS API and administrator functions from starting. The internal-network query pool has four threads; the Uvicorn API process has one worker. The ensemble verifier has a separate pool sized for query concurrency and secondary-model count. Ollama may still serialize requests when OLLAMA_NUM_PARALLEL=1; under concurrent load, some secondary answers may miss the shared verification deadline, and the answer-check metadata records incomplete verification.
+The server startup path loads the embedding model and tokenizer, initializes SQLite, recovers PROCESSING/DELETING documents, returns interrupted verification rows from RUNNING to QUEUED, then starts the independent document-registration worker. The internal-network query pool has four threads. The ensemble verifier pool is sized for query concurrency and secondary-model count; Ollama may still serialize generation when `OLLAMA_NUM_PARALLEL=1`, and incomplete verification is recorded in answer-check metadata.
 
-\`\`\`bash
-python -m ondevice_rag.server.run
-\`\`\`
+Install the unit included in this PR, reload systemd, and enable/start the service:
 
-Install the application under `/opt/ondevice-rag` and create the `ondevice-rag` service account. Before starting the unit, create the writable path required by systemd's strict filesystem sandbox: `sudo install -d -o ondevice-rag -g ondevice-rag /opt/ondevice-rag/var`. The application creates the remaining `var/` subdirectories on startup. The systemd unit at `deploy/server/systemd/ondevice-rag-server.service` is supplied separately by PR #45; it uses this fixed installation path.
+```bash
+sudo install -o root -g root -m 0644 /opt/ondevice-rag/deploy/server/systemd/ondevice-rag-server.service /etc/systemd/system/ondevice-rag-server.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now ondevice-rag-server.service
+sudo systemctl status ondevice-rag-server.service
+```
+
+View logs with:
+
+```bash
+sudo journalctl -u ondevice-rag-server.service -f
+```
+
+The unit uses `Type=exec`, `RestartSec=10`, a five-start limit within five minutes, offline Hugging Face/Transformers settings and a private writable data directory. It uses the fixed installation path `/opt/ondevice-rag`; change `WorkingDirectory`, `PYTHONPATH`, `ExecStart`, `Documentation` and writable paths together when deploying elsewhere.

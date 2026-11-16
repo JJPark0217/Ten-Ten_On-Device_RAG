@@ -5,6 +5,7 @@ import logging
 import queue
 import threading
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,19 @@ from ondevice_rag.server.sync.db_version_ledger import DbVersionLedger
 
 logger = logging.getLogger(__name__)
 
+class IngestionFailureReason(str, Enum):
+    """Typed server-side ingestion failures that are not PDF parser errors."""
+
+    NO_TEXT = "NO_TEXT"
+    DELETING_IN_PROGRESS = "DELETING_IN_PROGRESS"
+
+
+class IngestionFailure(Exception):
+    def __init__(self, reason: IngestionFailureReason, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 _FAILURE_MESSAGES = {
     "FILENAME_INVALID": "파일명 규칙에 맞지 않습니다.",
     "DELETING_IN_PROGRESS": "삭제 진행 중인 문서입니다.",
@@ -28,14 +42,12 @@ _FAILURE_MESSAGES = {
 
 
 def _failure_details(exc: Exception) -> tuple[str, str]:
-    if isinstance(exc, PdfExtractionError):
+    if isinstance(exc, IngestionFailure):
+        code = exc.reason.value
+    elif isinstance(exc, PdfExtractionError):
         code = exc.reason.value
     elif isinstance(exc, FileNotFoundError):
         code = "CORRUPTED"
-    elif "NO_TEXT" in str(exc):
-        code = "NO_TEXT"
-    elif "DELETING" in str(exc):
-        code = "DELETING_IN_PROGRESS"
     else:
         code = "INDEXING_ERROR"
     return code, _FAILURE_MESSAGES.get(code, _FAILURE_MESSAGES["INDEXING_ERROR"])
@@ -155,8 +167,8 @@ class IngestionWorker:
             return
         if row["status"] == "DELETING":
             self._set_file_status(
-                job, "FAILED", "DELETING_IN_PROGRESS", 100.0,
-                _FAILURE_MESSAGES["DELETING_IN_PROGRESS"],
+                job, "FAILED", IngestionFailureReason.DELETING_IN_PROGRESS.value, 100.0,
+                _FAILURE_MESSAGES[IngestionFailureReason.DELETING_IN_PROGRESS.value],
             )
             return
 
@@ -169,18 +181,18 @@ class IngestionWorker:
 
             pages = self.pdf_extractor.extract_pages(job.file_path)
             if not pages:
-                raise ValueError("NO_TEXT: PDF에서 텍스트를 추출할 수 없습니다.")
+                raise IngestionFailure(IngestionFailureReason.NO_TEXT, "PDF에서 텍스트를 추출할 수 없습니다.")
             self._set_file_status(job, "PROCESSING", None, 20.0)
             texts = [self._page_text(page) for page in pages]
             avg_chars = sum(len(text) for text in texts) / max(len(texts), 1)
             if avg_chars < self.min_chars_per_page:
-                raise ValueError("NO_TEXT: 페이지당 평균 텍스트가 기준보다 적습니다.")
+                raise IngestionFailure(IngestionFailureReason.NO_TEXT, "페이지당 평균 텍스트가 기준보다 적습니다.")
 
             self._set_file_status(job, "PROCESSING", None, 35.0)
             equipment = str(self.equipment_resolver(row["doc_name"], pages) or "공통")
             drafts = self.chunker.split_pages(pages)
             if not drafts:
-                raise ValueError("NO_TEXT: 청킹할 텍스트가 없습니다.")
+                raise IngestionFailure(IngestionFailureReason.NO_TEXT, "청킹할 텍스트가 없습니다.")
 
             records = [
                 ChunkRecord(

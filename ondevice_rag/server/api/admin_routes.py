@@ -81,7 +81,7 @@ def setup_password(payload: SetupPasswordRequest, request: Request) -> Response:
         return _error(422, ErrorCode.INVALID_INPUT, str(exc))
     except Exception:
         connection.rollback()
-        return _error(500, ErrorCode.INVALID_INPUT, "관리자 암호 설정에 실패했습니다.")
+        return _error(500, ErrorCode.INTERNAL_ERROR, "관리자 암호 설정에 실패했습니다.")
     return Response(status_code=204)
 
 
@@ -132,7 +132,7 @@ def change_password(payload: ChangePasswordRequest, request: Request) -> Respons
         connection.commit()
     except Exception:
         connection.rollback()
-        return _error(500, ErrorCode.INVALID_INPUT, "암호를 변경하지 못했습니다.")
+        return _error(500, ErrorCode.INTERNAL_ERROR, "암호를 변경하지 못했습니다.")
     response = Response(status_code=204)
     token = request.cookies.get("admin_session")
     if token:
@@ -356,7 +356,7 @@ def _device_action_error(exc: Exception) -> JSONResponse:
     if isinstance(exc, (DeviceNotActive, DeviceAlreadyActive, ValueError)):
         return _error(422, ErrorCode.INVALID_INPUT, str(exc))
     # Server-side/data-integrity failures are not client input errors (design §12.39).
-    return JSONResponse(status_code=500, content={"detail": "단말기 정보를 변경하지 못했습니다."})
+    return _error(500, ErrorCode.INTERNAL_ERROR, "단말기 정보를 변경하지 못했습니다.")
 
 
 def _run_device_admin_action(request: Request, action):

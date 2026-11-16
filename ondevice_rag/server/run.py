@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,33 @@ from ondevice_rag.server.sync.rule_bundle_service import RuleBundleService
 from ondevice_rag.server.verification.ensemble_answer_verifier import EnsembleAnswerVerifier
 
 logger = logging.getLogger("ondevice_rag.server.run")
+
+
+def _ensure_ollama_ready(engine, *, attempts: int = 5, retry_delay_s: float = 2.0) -> bool:
+    """Warm the primary model with bounded retries without blocking API availability forever."""
+    for attempt in range(1, attempts + 1):
+        try:
+            engine.ensure_ready()
+        except Exception as exc:
+            if attempt == attempts:
+                logger.warning(
+                    "Ollama 모델 준비에 %s회 실패했습니다. 관리 API는 계속 시작하며, "
+                    "내부망 질의는 Ollama가 복구된 뒤 사용할 수 있습니다: %s",
+                    attempts,
+                    exc,
+                )
+                return False
+            logger.warning(
+                "Ollama가 아직 준비되지 않았습니다(%s/%s): %s",
+                attempt,
+                attempts,
+                exc,
+            )
+            time.sleep(retry_delay_s)
+        else:
+            logger.info("Ollama 기본 모델이 준비되었습니다: %s", engine.model_id)
+            return True
+    return False
 
 
 def _resolve(root: Path, value: str | Path) -> Path:
@@ -88,18 +116,28 @@ def _equipment_resolver(equipment_dictionary: dict[str, Any]):
                 expression = re.escape(alias)
             patterns.append((str(official), re.compile(expression, re.IGNORECASE)))
 
+    def _matches(text: str) -> set[str]:
+        return {official for official, pattern in patterns if pattern.search(text)}
+
     def resolve(document_name, pages) -> str:
-        parts = [str(document_name)]
+        # Design §5.3: a unique equipment name in the filename takes precedence.
+        # Only inspect the PDF body when the filename contains no equipment name.
+        name_matches = _matches(str(document_name))
+        if len(name_matches) == 1:
+            return next(iter(name_matches))
+        if name_matches:
+            return "공통"
+
+        page_texts = []
         for page in pages:
             if isinstance(page, str):
-                parts.append(page)
+                page_texts.append(page)
             elif isinstance(page, dict):
-                parts.append(str(page.get("text") or ""))
+                page_texts.append(str(page.get("text") or ""))
             else:
-                parts.append(str(getattr(page, "text", "") or ""))
-        combined = "\n".join(parts)
-        found = {official for official, pattern in patterns if pattern.search(combined)}
-        return next(iter(found)) if len(found) == 1 else "공통"
+                page_texts.append(str(getattr(page, "text", "") or ""))
+        body_matches = _matches("\n".join(page_texts))
+        return next(iter(body_matches)) if len(body_matches) == 1 else "공통"
 
     return resolve
 
@@ -208,9 +246,32 @@ def build_runtime_app(config_dir: str | Path | None = None):
         else:
             raise ValueError(f"Unsupported answer_check.server setting: {answer_check_mode}")
 
-        risk_classifier_path = models.get("risk_classifier_path")
+        # Ollama is optional for the management API. Retry the primary model, but
+        # continue startup after the bounded retries so administrator endpoints stay available.
+        _ensure_ollama_ready(primary, attempts=5, retry_delay_s=2.0)
+
+        risk_classifier_value = models.get("risk_classifier_path")
+        risk_classifier_path = _resolve(root, risk_classifier_value) if risk_classifier_value else None
+        risk_model_available = bool(
+            risk_classifier_path
+            and (
+                risk_classifier_path.is_file()
+                or (
+                    risk_classifier_path.is_dir()
+                    and (
+                        list(risk_classifier_path.glob("*.joblib"))
+                        or (risk_classifier_path / "risk_classifier.joblib").is_file()
+                    )
+                )
+            )
+        )
+        if not risk_model_available:
+            logger.warning(
+                "위험도 분류기 파일을 찾을 수 없어 키워드 기반 위험도 판정만 사용합니다: %s",
+                risk_classifier_path or "(models.risk_classifier_path 미설정)",
+            )
         classifier = SklearnRiskClassifier(
-            _resolve(root, risk_classifier_path) if risk_classifier_path else None,
+            risk_classifier_path,
             expected_dimension=getattr(embedder, "dimension", None),
             expected_embedding_model_id=embedding_id,
         )
