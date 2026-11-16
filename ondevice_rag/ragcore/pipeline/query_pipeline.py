@@ -7,6 +7,7 @@ import re
 import time
 import unicodedata
 import uuid
+from dataclasses import replace
 
 from ..domain.enums import (AbstainReason, FinalProcessingMode, OperatingMode,
                             ProcessedBy, ProcessingMode, QueryStatus)
@@ -168,6 +169,12 @@ class QueryPipeline:
                 ctx.answer_check = self.answer_checker.check(ctx, ctx.answer)
             if not ctx.answer_check.passed:
                 return self._finish_abstain(ctx, ctx.answer_check.fail_reason or AbstainReason.OFFLINE_UNCERTAIN)
+            # EnsembleAnswerVerifier selects the majority representative text.
+            # Keep the primary answer's evidence/source metadata, but display the
+            # selected answer text rather than always showing the primary model.
+            chosen_answer = ctx.answer_check.chosen_answer
+            if chosen_answer and ctx.answer is not None and chosen_answer != ctx.answer.text:
+                ctx.answer = replace(ctx.answer, text=chosen_answer)
             return self._finish(ctx)
         except GenerationCancelled:
             ctx.processing_mode = FinalProcessingMode.ERROR
