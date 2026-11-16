@@ -1,0 +1,68 @@
+# 관리 서버 상시 실행 (체크리스트 R-11, 설계서 1.4절).
+#
+# FastAPI 서버(ondevice_rag.server.main:app)를 부팅 때 띄우고, 비정상 종료되면 다시 띄운다.
+# Uvicorn 워커는 반드시 1개다. 문서 등록 워커·내부망 질의 풀·관리자 세션·업로드 묶음이 프로세스 메모리에 있어
+# 워커가 둘 이상이면 서로의 상태를 보지 못한다(--workers 1을 지우지 않는다).
+#
+# 포트는 아직 정해지지 않았다(Q-15, config server.https_port). 아래 Environment=SERVER_PORT=를 채우기 전에는
+# uvicorn이 --port 값 오류로 시작하지 못한다(기본 포트 8000으로 조용히 뜨지 않게 일부러 비워 둔다).
+# 서비스 파일은 고치지 않고 덮어쓰기 파일(sudo systemctl edit ondevice-rag-server)에 [Service]
+# Environment=SERVER_PORT=<포트>를 적어도 된다.
+#
+# HTTPS(A-03·A-04)는 아직 적용 전이라 --ssl-certfile·--ssl-keyfile이 없다. 단말기는 고정 인증서로만 접속하므로
+# 인증서를 발급해 certs/server/에 둔 뒤 ExecStart에 두 옵션을 더한다.
+#
+# 설치 위치: 프로그램 /opt/ondevice-rag, 가상 환경 /opt/ondevice-rag/.venv. 다른 곳에 두면 WorkingDirectory와
+# ExecStart를 함께 고친다(R-15 설치 경로 문서와 맞춘다). /home 아래에 두면 ProtectHome이 /home을 가려 시작하지
+# 못하고, /usr·/etc·/boot 아래에 두면 ProtectSystem 때문에 var/에 쓰지 못한다.
+# 서비스 계정 ondevice-rag는 데이터 폴더 var/만 쓴다.
+#
+# systemd 단위 파일은 줄 끝 주석을 받지 않는다(# 뒤가 값에 들어간다). 주석은 따로 한 줄로 쓴다.
+
+[Unit]
+Description=On-Device RAG 관리 서버
+Documentation=file:///opt/ondevice-rag/deploy/README.md
+# 서버는 Ollama(R-02)에 질의하므로 같은 장비의 Ollama 뒤에 시작한다. Wants라서 Ollama가 없거나 실패해도
+# 서버는 뜬다(문서 관리 화면과 단말기 동기화는 Ollama 없이도 되고, 내부망 질의만 실패한다).
+After=network.target ollama.service
+Wants=ollama.service
+# 5분 안에 5번 실패하면 다시 띄우기를 멈춘다(설정 오류처럼 다시 띄워도 안 되는 경우 끝없이 돌지 않게).
+# 고친 뒤: sudo systemctl reset-failed ondevice-rag-server && sudo systemctl restart ondevice-rag-server
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=ondevice-rag
+WorkingDirectory=/opt/ondevice-rag
+# 서버 포트. 비워 둔 값은 시작할 때 오류가 된다(위 설명). Q-15에서 정한 값으로 채운다.
+Environment=SERVER_PORT=
+# python -m은 작업 폴더를 모듈 검색 경로 앞에 넣으므로 ondevice_rag 패키지를 찾는다.
+# ${SERVER_PORT}는 systemd가 위 Environment 값으로 바꾼다. 바인딩 주소는 내부망 전체(0.0.0.0)로 열어 둔다.
+# 서버 장비에 네트워크 인터페이스가 여럿이면 내부망 주소로 좁힌다.
+ExecStart=/opt/ondevice-rag/.venv/bin/python -m uvicorn ondevice_rag.server.main:app --host 0.0.0.0 --port ${SERVER_PORT} --workers 1
+# 표준 출력·오류를 바로 journald로 보낸다.
+Environment=PYTHONUNBUFFERED=1
+# 폐쇄망: 모델은 models/의 파일에서 읽는다. Hugging Face 허브에 접속하지 않게 한다(R-07).
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+# Vector DB(ChromaDB)의 사용 통계 전송을 끈다(폐쇄망에서는 보낼 곳이 없다).
+Environment=ANONYMIZED_TELEMETRY=False
+# 서비스 계정에는 홈 폴더가 없으므로 라이브러리 캐시는 systemd가 만들어 주는 /var/cache/ondevice-rag에 둔다.
+CacheDirectory=ondevice-rag
+Environment=XDG_CACHE_HOME=%C/ondevice-rag
+# 새로 만드는 파일(DB·원본 문서·등록 비밀값)은 서비스 계정만 읽게 한다.
+UMask=0077
+Restart=on-failure
+RestartSec=10
+# 멈출 때 systemd가 보내는 SIGTERM을 uvicorn이 받아 lifespan 종료(등록 워커 정지, 질의 풀 종료, DB 연결 닫기)를
+# 마친 뒤 끝난다. 처리 중인 질의가 있어도 넘기면 SIGKILL로 끝낸다.
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+SyslogIdentifier=ondevice-rag-server
+
+[Install]
+WantedBy=multi-user.target
