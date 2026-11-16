@@ -42,12 +42,13 @@ async function loadDevices(){
  const message=document.getElementById("message");
  const r=await fetch("/admin/api/devices");
  const d=await r.json().catch(()=>({}));
+ if(r.status===401){window.location.assign("/admin/login");return;}
  if(!r.ok){message.textContent=d.message||"목록을 불러오지 못했습니다.";return;}
  const rows=d.items||[];
  document.getElementById("device-rows").innerHTML=rows.map(x=>{
   const id=esc(x.device_id);let actions="";
   if(x.status==="PENDING"||x.status==="SUSPENDED"){
-   actions='<button type="button" data-action="approve" data-id="'+id+'">승인</button>';
+   actions='<button type="button" data-action="approve" data-id="'+id+'" data-name="'+esc(x.device_name||x.device_id)+'">승인</button>';
   }else if(x.status==="ACTIVE"){
    actions='<button type="button" data-action="level" data-id="'+id+'">권한 변경</button> <button type="button" class="danger" data-action="suspend" data-id="'+id+'">사용 중지</button>';
   }
@@ -59,7 +60,7 @@ document.getElementById("device-rows").addEventListener("click",async e=>{
  const id=button.dataset.id,action=button.dataset.action;
  let body={},endpoint="/admin/api/devices/"+encodeURIComponent(id);
  if(action==="approve"){
-  const name=window.prompt("승인할 단말기 이름을 입력하세요.");if(name===null||!name.trim())return;
+  const name=window.prompt("승인할 단말기 이름을 입력하세요.",button.dataset.name||id);if(name===null||!name.trim())return;
   const level=window.prompt("권한 등급을 입력하세요 (1 일반 / 2 제한 / 3 기밀).","1");
   if(!["1","2","3"].includes(level))return;
   const password=await requestAdminPassword();if(password===null)return;
@@ -76,6 +77,7 @@ document.getElementById("device-rows").addEventListener("click",async e=>{
  }
  const response=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
  const result=await response.json().catch(()=>({}));
+ if(response.status===401){window.location.assign("/admin/login");return;}
  document.getElementById("message").textContent=response.ok?"처리했습니다.":(result.message||"요청을 처리하지 못했습니다.");
  if(response.ok)loadDevices();
 });

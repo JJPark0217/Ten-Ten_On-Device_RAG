@@ -26,6 +26,7 @@ admin:                            # T-17 (7.5절)
   session_idle_min: 10            # 관리 화면 세션 무조작 만료 시간, 분. AdminSessionStore(S-04)
 
 server:                           # T-17 (7.5절)
+  num_ctx: 4096                   # Ollama context window; matches EvidencePromptBuilder's production budget
   query_workers: 4                # 내부망 질의 처리 풀 스레드 수. QueryJobBoard(S-29, NFR-18)
   cookie_secure: true
 

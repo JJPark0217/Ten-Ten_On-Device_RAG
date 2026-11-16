@@ -3,15 +3,15 @@ set -euo pipefail
 
 # A-03: run after the server address is confirmed (A-02); the checklist excludes rotation/renewal.
 # Usage: SERVER_ADDRESS=192.0.2.10 bash deploy/server/scripts/generate-self-signed-cert.sh
-: "\${SERVER_ADDRESS:?Set SERVER_ADDRESS to the server IP or DNS name first}"
+: "${SERVER_ADDRESS:?Set SERVER_ADDRESS to the server IP or DNS name first}"
 
-ROOT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")/../../.." && pwd)"
-SERVER_DIR="\${SERVER_CERT_DIR:-\${ROOT_DIR}/certs/server}"
-PINNED_DIR="\${PINNED_CERT_DIR:-\${ROOT_DIR}/certs/pinned}"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+SERVER_DIR="${SERVER_CERT_DIR:-${ROOT_DIR}/certs/server}"
+PINNED_DIR="${PINNED_CERT_DIR:-${ROOT_DIR}/certs/pinned}"
 mkdir -p "$SERVER_DIR" "$PINNED_DIR"
 chmod 700 "$SERVER_DIR" "$PINNED_DIR"
 
-if [[ "$SERVER_ADDRESS" =~ ^[0-9a-fA-F:.]+$ ]]; then
+if python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "$SERVER_ADDRESS" >/dev/null 2>&1; then
   SAN="IP:$SERVER_ADDRESS"
 else
   SAN="DNS:$SERVER_ADDRESS"

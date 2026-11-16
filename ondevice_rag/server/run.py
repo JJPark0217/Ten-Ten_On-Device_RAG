@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ondevice_rag.ragcore.adapters.chroma_vector_store import ChromaVectorStore
+from ondevice_rag.ragcore.database import connect_database
 from ondevice_rag.ragcore.adapters.ollama_engine import OllamaEngine
 from ondevice_rag.ragcore.adapters.pymupdf_text_extractor import PyMuPdfTextExtractor
 from ondevice_rag.ragcore.adapters.sentence_transformer_embedder import SentenceTransformerEmbedder
@@ -15,6 +16,9 @@ from ondevice_rag.ragcore.analysis.rule_loader import load_rules
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database_initializer import initialize_database
 from ondevice_rag.ragcore.domain.enums import AnswerCheckMethod, ProcessedBy
+from ondevice_rag.ragcore.generation.answer_generator import AnswerGenerator
+from ondevice_rag.ragcore.generation.evidence_prompt_builder import EvidencePromptBuilder
+from ondevice_rag.server.devices.device_token_verifier import PerRequestDeviceTokenVerifier
 from ondevice_rag.ragcore.pipeline.query_pipeline import QueryPipeline
 from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
 from ondevice_rag.ragcore.verification.pass_through_answer_checker import PassThroughAnswerChecker
@@ -142,15 +146,19 @@ def build_runtime_app(config_dir: str | Path | None = None):
     pdf_extractor = PyMuPdfTextExtractor()
     ollama_url = server_config.get("ollama_url", "http://127.0.0.1:11434")
 
+    num_ctx = int(server_config.get("num_ctx", 4096))
     primary = OllamaEngine(
         model_id=server_model,
         base_url=ollama_url,
         timeout_s=float(server_config.get("ollama_timeout_s", 60)),
+        tokenizer=tokenizer,
+        num_ctx=num_ctx,
     )
     engines = [primary]
     checker = None
     try:
-        primary.ensure_ready()
+        # The management/API server must start even when the optional local Ollama
+        # daemon is unavailable. Model inference resumes when Ollama is available.
         answer_check_mode = str((config.get("answer_check") or {}).get("server", "NONE")).upper()
         if answer_check_mode == AnswerCheckMethod.NONE.value:
             checker = PassThroughAnswerChecker()
@@ -173,8 +181,9 @@ def build_runtime_app(config_dir: str | Path | None = None):
                     model_id=model_id,
                     base_url=ollama_url,
                     timeout_s=float(server_config.get("ollama_timeout_s", 60)),
+                    tokenizer=tokenizer,
+                    num_ctx=num_ctx,
                 )
-                engine.ensure_ready()
                 secondary_engines.append(engine)
                 engines.append(engine)
 
@@ -188,10 +197,12 @@ def build_runtime_app(config_dir: str | Path | None = None):
                 measured_terms=rule_bundle.get("measured_terms"),
                 qualifier_groups=rule_bundle.get("numeric_qualifier_groups"),
             )
+            query_workers = int(server_config.get("query_workers", 4))
             checker = EnsembleAnswerVerifier(
                 secondary_engines,
                 timeout_s=float(ensemble_config.get("timeout_s", 20)),
                 max_tokens_by_mode=(config.get("mode") or {}).get("max_tokens"),
+                max_workers=max(1, query_workers) * len(secondary_engines),
                 judge=judge,
             )
         else:
@@ -203,16 +214,26 @@ def build_runtime_app(config_dir: str | Path | None = None):
             expected_dimension=getattr(embedder, "dimension", None),
             expected_embedding_model_id=embedding_id,
         )
+        mode_config = config.get("mode") or {}
+        answer_generator = AnswerGenerator(
+            prompt_builder=EvidencePromptBuilder(n_ctx=num_ctx),
+            k_by_mode=mode_config.get("k"),
+            tokens_by_mode=mode_config.get("max_tokens"),
+        )
         pipeline = QueryPipeline(
             embedder=embedder,
             vector_store=vector_store,
             engine=primary,
             answer_checker=checker,
+            answer_generator=answer_generator,
             classifier=classifier,
             rule_bundle=rule_bundle,
             config=config,
             processed_by=ProcessedBy.SERVER,
             data_root=data_root,
+        )
+        device_token_verifier = PerRequestDeviceTokenVerifier(
+            lambda: connect_database(database_path, timeout=10.0, check_same_thread=False)
         )
         app = create_app(
             config_dir=config_dir,
@@ -224,6 +245,7 @@ def build_runtime_app(config_dir: str | Path | None = None):
             tokenizer=tokenizer,
             equipment_resolver=_equipment_resolver(rule_bundle.get("equipment") or {}),
             query_pipeline=pipeline,
+            device_token_verifier=device_token_verifier,
             rule_bundle_service=rule_bundle_service,
         )
         app.state.runtime_engines = engines

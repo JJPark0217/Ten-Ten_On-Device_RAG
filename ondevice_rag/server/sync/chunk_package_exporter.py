@@ -1,4 +1,4 @@
-"""chunk 페이지 내보내기 (상세설계서 v4.1 5.7절, S-34). 설계: docs/S-34_export_page_구현_설계.md.
+"""chunk 페이지 내보내기 (상세설계서 v4.1 5.7절, S-34).
 
 규칙
 - 인스턴스는 요청 하나가 쓰는 연결 하나에 묶인다(요청마다 새로 만든다). 연결은 ragcore.database.connect_database로 만든

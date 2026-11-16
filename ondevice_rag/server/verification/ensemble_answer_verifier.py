@@ -1,10 +1,14 @@
 """Server-side ensemble AnswerChecker (design §5.6; S-40 configuration)."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections.abc import Sequence
+import inspect
+import threading
+import time
 
 from ondevice_rag.ragcore.domain.enums import AbstainReason, AnswerCheckMethod
+from ondevice_rag.ragcore.domain.exceptions import GenerationCancelled
 from ondevice_rag.ragcore.domain.objects import (
     AnswerCheck,
     GeneratedAnswer,
@@ -24,6 +28,7 @@ class EnsembleAnswerVerifier:
         *,
         timeout_s: float = 20.0,
         max_tokens_by_mode: dict[str, int] | None = None,
+        max_workers: int | None = None,
         judge: AnswerAgreementJudge | None = None,
     ) -> None:
         if not secondary_engines:
@@ -32,10 +37,15 @@ class EnsembleAnswerVerifier:
             raise ValueError("timeout_s must be positive")
         self.secondary_engines = tuple(secondary_engines)
         self.timeout_s = float(timeout_s)
-        self.max_tokens_by_mode = max_tokens_by_mode or {"ECO": 256, "NORMAL": 384, "SAFE": 512}
+        self.max_tokens_by_mode = {
+            "ECO": 256, "NORMAL": 384, "SAFE": 512, **(max_tokens_by_mode or {})
+        }
         self.judge = judge or AnswerAgreementJudge()
+        pool_size = max_workers if max_workers is not None else len(self.secondary_engines)
+        if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size < 1:
+            raise ValueError("max_workers must be a positive integer")
         self.pool = ThreadPoolExecutor(
-            max_workers=len(self.secondary_engines),
+            max_workers=pool_size,
             thread_name_prefix="answer-ensemble",
         )
 
@@ -52,7 +62,29 @@ class EnsembleAnswerVerifier:
             seed=primary.seed,
         )
 
-    def check(self, ctx: QueryContext, primary: GeneratedAnswer) -> AnswerCheck:
+    @staticmethod
+    def _generate_secondary(engine, prompt, options, *, deadline, cancel_event):
+        if cancel_event.is_set():
+            raise GenerationCancelled("Query cancelled")
+        generate = engine.generate
+        kwargs = {}
+        try:
+            parameters = inspect.signature(generate).parameters
+            accepts_kwargs = any(
+                item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+            )
+            if "cancel_requested" in parameters or accepts_kwargs:
+                kwargs["cancel_requested"] = cancel_event.is_set
+            if "timeout_s" in parameters or accepts_kwargs:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Ensemble request deadline has expired")
+                kwargs["timeout_s"] = remaining
+        except (TypeError, ValueError):
+            pass
+        return generate(prompt, options, **kwargs)
+
+    def check(self, ctx: QueryContext, primary: GeneratedAnswer, cancel_requested=None) -> AnswerCheck:
         mode_name = getattr(primary.mode, "value", str(primary.mode))
         options = GenerationOptions(
             max_tokens=int(self.max_tokens_by_mode[mode_name]),
@@ -60,20 +92,52 @@ class EnsembleAnswerVerifier:
             seed=primary.seed,
             want_logprobs=False,
         )
+        deadline = time.monotonic() + self.timeout_s
+        cancel_event = threading.Event()
         futures = {
-            self.pool.submit(engine.generate, primary.prompt, options): engine
+            self.pool.submit(
+                self._generate_secondary,
+                engine,
+                primary.prompt,
+                options,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            ): engine
             for engine in self.secondary_engines
         }
-        done, pending = wait(futures, timeout=self.timeout_s)
+
+        pending = set(futures)
+        while pending:
+            if cancel_requested is not None and cancel_requested():
+                cancel_event.set()
+                for future in pending:
+                    future.cancel()
+                raise GenerationCancelled("Query cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                cancel_event.set()
+                break
+            _completed, pending = wait(
+                pending,
+                timeout=min(0.1, remaining),
+                return_when=FIRST_COMPLETED,
+            )
+
         answers = [primary]
-        timed_out = len(pending)
-        for future in done:
+        timed_out = 0
+        for future, engine in futures.items():
+            if future.cancelled() or not future.done():
+                timed_out += 1
+                continue
             try:
-                answers.append(self._to_answer(future.result(), futures[future], primary))
+                answers.append(self._to_answer(future.result(), engine, primary))
             except Exception:
                 timed_out += 1
-        for future in pending:
-            future.cancel()
+        if pending:
+            cancel_event.set()
+            for future in pending:
+                future.cancel()
+
         if len(answers) < 2:
             return AnswerCheck(
                 method=AnswerCheckMethod.NONE,

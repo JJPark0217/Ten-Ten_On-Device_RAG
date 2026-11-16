@@ -1,5 +1,4 @@
 """규칙 묶음(위험 키워드·동의어·장비·측정 항목 사전) 배포 서비스 (상세설계서 v4.1 5.7절, S-32).
-설계: docs/S-32_RuleBundleService_구현_설계.md.
 
 저장
 - 원본(저장소): rules/v<버전>.json. 평평한 객체(version과 사전들이 같은 최상위). 구조는 ragcore.analysis.rule_loader.load_rules가
@@ -23,7 +22,6 @@ import os
 import re
 import secrets
 import sqlite3
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -216,12 +214,10 @@ class RuleBundleService:
         if type(number) is not int or not 1 <= number <= MAX_RULES_VERSION:
             raise ValueError(f"원본의 version은 1 이상 {MAX_RULES_VERSION} 이하의 정수여야 합니다.")
         dictionaries = {key: value for key, value in parsed.items() if key != "version"}
-        # 구조 검증은 load_rules 하나가 한다. 검증한 바이트와 배포하는 바이트가 같도록 읽은 바이트를 임시 파일에 써서 넘긴다
-        from ondevice_rag.ragcore.analysis.rule_loader import load_rules
-        with tempfile.TemporaryDirectory(prefix="rules-check-") as folder:
-            checked = Path(folder) / f"v{number}.json"
-            checked.write_bytes(data)
-            load_rules(checked)
+        # 구조·값 검증은 rule_loader.validate_rules 하나가 한다(파일 검증 load_rules와 같은 기준). 이미 한 번 읽어 파싱한 같은
+        # 객체를 검증하고 그 객체로 배포하므로 검증한 내용과 배포하는 내용이 다를 수 없다(원본을 두 번 읽지 않는다)
+        from ondevice_rag.ragcore.analysis.rule_loader import validate_rules
+        validate_rules(parsed)
         RuleBundle.model_validate({"version": number, "dictionaries": dictionaries})   # 형태 확인용(직렬화에는 쓰지 않는다)
         _serialize(number, dictionaries)          # 직렬화할 수 없는 값(짝 없는 서로게이트 등)은 잠금 전에 거절
         return number, dictionaries

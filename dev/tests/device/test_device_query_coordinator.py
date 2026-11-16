@@ -1069,3 +1069,100 @@ def test_요약_로그_기록이_실패해도_답한다(connect, tmp_path, caplo
         result = c.ask("질문")
     assert result.processed_by is ProcessedBy.SERVER
     assert "요약 로그를 남기지 못했습니다" in caplog.text
+
+
+# ---------------------------------------------------------------- run 선택 인자 (ISS-011, ISS-125, D-39)
+
+class ContextPipeline(FakePipeline):
+    """운용 모드·전환 여부·질문 시각·진행 단계·취소 확인을 키워드로 받는 파이프라인(C-20이 넣기로 한 모양)."""
+
+    def run(self, question, scope_, resource, *, operating_mode=OperatingMode.INTERNAL, switched_to_offline=False,
+            asked_at=None, on_stage=None, cancel_requested=None):
+        self.kwargs = {"operating_mode": operating_mode, "switched_to_offline": switched_to_offline,
+                       "asked_at": asked_at, "on_stage": on_stage, "cancel_requested": cancel_requested}
+        if on_stage is not None:
+            on_stage("retrieve_1")
+            self.stage_seen = self.progress.snapshot().stage
+            on_stage(123)                                   # 이상한 값이 와도 질문 처리는 계속된다
+        return super().run(question, scope_, resource)
+
+
+def make_context(connect, **kwargs):
+    index = FakeIndex()
+    pipeline = ContextPipeline(index)
+    c, index, pipeline = make(connect, index=index, pipeline=pipeline, **kwargs)
+    pipeline.progress = c.progress
+    return c, index, pipeline
+
+
+def test_오프라인_질문은_운용_모드와_전환_여부를_파이프라인에_넘긴다(connect):
+    c, _, pipeline = make_context(connect, mode=OperatingMode.OFFLINE)
+    assert c.ask("질문").status is QueryStatus.ANSWERED
+    kw = pipeline.kwargs
+    assert (kw["operating_mode"], kw["switched_to_offline"], kw["asked_at"]) == (OperatingMode.OFFLINE, False, ASKED)
+    assert kw["cancel_requested"] == c.cancel_requested
+    assert pipeline.stage_seen == "retrieve_1"              # on_stage가 진행 표시를 바꾼다
+
+
+@pytest.mark.parametrize("make_server", [
+    lambda: FakeServer(submit_error=ServerUnreachable("끊김")),
+    lambda: FakeServer(polls=[ServerApiError(503, None, "종료 중")]),
+], ids=["연결_끊김", "서버_503"])
+def test_처리_중_전환한_질문은_switched_to_offline_True로_넘긴다(connect, make_server):
+    server = make_server()
+    # 결과·이력과 같게 OFFLINE + 전환 true. C-24가 이 값으로 단말기 로그에 전체 형식 줄을 남긴다(D-39)
+    c, _, pipeline = make_context(connect, mode=OperatingMode.INTERNAL, server=server)
+    result = c.ask("질문")
+    assert result.operating_mode is OperatingMode.OFFLINE
+    assert (pipeline.kwargs["operating_mode"], pipeline.kwargs["switched_to_offline"]) == (OperatingMode.OFFLINE, True)
+    assert history_rows(connect)[0]["switched_to_offline"] == 1
+
+
+def test_받지_않는_인자는_넘기지_않는다(connect):
+    seen = {}
+
+    class Partial(FakePipeline):
+        def run(self, question, scope_, resource, *, switched_to_offline=False):
+            seen["switched"] = switched_to_offline
+            return super().run(question, scope_, resource)
+
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=Partial(index))
+    assert c.ask("질문").status is QueryStatus.ANSWERED
+    assert seen == {"switched": False}
+    # 아무것도 받지 않는 지금 모양(FakePipeline)은 다른 시험들이 그대로 확인한다
+
+
+def test_kwargs로_받으면_모두_넘긴다(connect):
+    seen = {}
+
+    class Loose(FakePipeline):
+        def run(self, question, scope_, resource, **kwargs):
+            seen.update(kwargs)
+            return super().run(question, scope_, resource)
+
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=Loose(index))
+    c.ask("질문")
+    assert set(seen) == {"operating_mode", "switched_to_offline", "asked_at", "on_stage", "cancel_requested"}
+
+
+def test_supported_run_args_서명을_읽지_못하면_넘기지_않는다():
+    from ondevice_rag.device.query.device_query_coordinator import supported_run_args
+    assert supported_run_args(print) == frozenset()                  # 내장 함수도 예외 없이 처리
+    assert supported_run_args(lambda q, s, r, /, operating_mode=None: None) == {"operating_mode"}
+    # 선택 인자 이름이 위치 인자 세 자리 안에 있으면 위치로 이미 채워지므로 넘기지 않는다
+    assert supported_run_args(lambda q, s, on_stage=None, resource=None: None) == frozenset()
+    assert supported_run_args(lambda q, s, r, **kw: None) == {"operating_mode", "switched_to_offline", "asked_at",
+                                                              "on_stage", "cancel_requested"}
+    assert "on_stage" not in supported_run_args(lambda q, on_stage, r, **kw: None)
+
+    class Unreadable:
+        @property
+        def __signature__(self):
+            raise ValueError("서명 없음")
+
+        def __call__(self, *args):
+            return None
+
+    assert supported_run_args(Unreadable()) == frozenset()

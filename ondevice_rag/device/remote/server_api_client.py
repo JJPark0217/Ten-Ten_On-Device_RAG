@@ -19,14 +19,20 @@ download_chunk_page의 offset·limit)는 클라이언트가 검사하지 않고 
 거절한 응답이 ServerApiError(404·422 등)로 올라온다. request_sync_plan·report_sync_complete는 호출 측이
 만든 요청 모델을 받으므로, 그 모델을 만드는 쪽에서 ValidationError가 난다.
 
-아직 비워 둔 것:
-    - 인증서 고정(A-05): verify에 인증서 경로를 넘기면 httpx가 그 인증서만 신뢰한다.
-    - 재시도(A-07): _send_once를 호출하는 자리(_request)에 정책을 끼운다. 지금은 한 번만 보낸다.
+인증서 고정(A-05): verify에 고정할 서버 인증서 하나만 신뢰하는 ssl.SSLContext를 넘긴다(DeviceApp._tls_verify가 만든다).
+
+재시도(A-06·A-07): 요청 단위로 RetryPolicy를 붙인다(아래 "재시도 정책" 참고). 서버 응답이 온 실패(4xx·5xx)는 재시도하지 않고
+그대로 올린다. 5xx·503은 동기화 주기(백오프)와 호출 측 재전송이 이미 다시 시도하기 때문이다.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any, TypeVar
+
+import ssl
+import threading
+import time
+from dataclasses import dataclass
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -37,6 +43,7 @@ from ondevice_rag.device.models import (
     ServerTimeout,
     ServerUnreachable,
 )
+from ondevice_rag.device.runtime.connection_monitor import tls_problem
 from ondevice_rag.ragcore.domain import api_paths
 from ondevice_rag.ragcore.domain.api_schemas import (
     ChunkPage,
@@ -65,16 +72,58 @@ TIMEOUT_CHUNK = 30.0
 _M = TypeVar("_M", bound=BaseModel)
 
 
+@dataclass(frozen=True)
+class RetryPolicy:
+    """실패한 요청의 재시도 정책(A-06 결정, 체크리스트 "재시도 정책 결정 기록").
+
+    delays            재시도 앞의 대기 시간(초). 길이가 재시도 횟수다. 빈 튜플이면 재시도 없음
+    on_any_transport  False면 서버에 요청이 닿기 전의 실패(연결 거부·연결 시간 초과)만 재시도한다.
+                      서버가 요청을 받지 못했으므로 어떤 요청도 중복 처리될 수 없다.
+                      True면 응답을 못 받은 모든 전송 실패를 재시도한다. 서버가 처리했을 수도 있으므로
+                      같은 요청을 두 번 받아도 무해한(멱등) 요청에만 쓴다
+    retry_timeouts    False면 제한 시간을 다 기다린 실패(읽기·연결 시간 초과)는 재시도하지 않는다.
+                      재시도를 해도 같은 시간만큼 또 기다리므로, 전체 대기에 마감이 있는 요청(질의 제출)에 쓴다
+
+    어느 정책에서든 TLS 오류는 재시도하지 않는다(인증서·설정을 고쳐야 풀린다). 인증서 검증 실패뿐 아니라 프로토콜·형식 오류를
+    포함하며(connection_monitor.tls_problem), 연결이 끊긴 SSLEOFError 계열만 망 문제로 보아 재시도한다.
+    """
+
+    delays: tuple[float, ...] = ()
+    on_any_transport: bool = False
+    retry_timeouts: bool = True
+
+    def allows(self, error: ServerUnreachable | ServerTimeout) -> bool:
+        """이 전송 실패를 재시도해도 되는지."""
+        if error.tls_failure:
+            return False
+        if error.timed_out and not self.retry_timeouts:
+            return False
+        return self.on_any_transport or error.never_sent
+
+
+NO_RETRY = RetryPolicy()
+# 질의 제출(서버가 client_query_id로 같은 제출을 걸러내므로 멱등). 시간 초과는 재시도하지 않고 빨리 실패한 것(연결 거부·
+# 끊김)만 1초·2초 뒤에 다시 보낸다. 재시도 때문에 질의 제한 시간(server_timeout_s)을 넘지 않게 최악 3초만 더 쓴다
+RETRY_QUERY_SUBMIT = RetryPolicy(delays=(1.0, 2.0), on_any_transport=True, retry_timeouts=False)
+# 모든 전송 실패 2회(1초·2초 뒤). 동기화 계획·규칙·chunk·완료 보고(서버가 같은 요청을 두 번 받아도 같은 결과)
+RETRY_IDEMPOTENT = RetryPolicy(delays=(1.0, 2.0), on_any_transport=True)
+# 오프라인 이력 업로드(P-02): record_id로 서버가 중복을 걸러내므로 멱등. 서버 처리 시간을 고려해 간격을 더 둔다
+RETRY_UPLOAD = RetryPolicy(delays=(2.0, 4.0), on_any_transport=True)
+
+
 class ServerApiClient:
     """서버 API 호출 클라이언트. 동기 방식이며 연결 모니터 스레드·동기화 워커가 하나를 같이 쓴다.
 
     base_url        device.server_url 값 (예: "https://192.168.0.10:8443"). 설정 로더가 생기면 거기서 읽어 넘긴다.
     token_provider  현재 단말기 토큰을 돌려주는 함수. 토큰이 없으면 None. 토큰은 승인 뒤에 생기므로 요청할 때마다 읽는다.
-    verify          True/False 또는 고정할 서버 인증서 경로(tls.pinned_cert_path). A-05에서 경로를 넘긴다.
+    verify          True/False 또는 ssl.SSLContext. 인증서 고정(A-05)은 고정할 서버 인증서 하나만 cafile로 신뢰하는 SSLContext를
+                    넘긴다(tls.pinned_cert_path로 DeviceApp._tls_verify가 만든다. 실제 핸드셰이크 시험: test_tls_pinning.py).
     transport       테스트용(httpx.MockTransport. 가짜 응답 생성)을 넘길 예정. 실제 실행에서는 None을 넘겨 httpx가 진짜 네트워크를 사용하게 함.
                     주의: transport를 넘기면 httpx가 verify를 무시한다. 인증서 고정이 조용히 꺼지고 기본 신뢰 저장소를 쓰게 되므로
                     (NFR-12) 실제 실행에서 재시도 등을 위해 transport를 넣을 때는 같은 SSL 설정을 넣은
                     httpx.HTTPTransport(verify=...)를 넘기고, 클라이언트의 verify에만 기대지 않는다.
+    sleep           재시도 사이의 대기 함수. 기본은 close()가 깨울 수 있는 대기라서, 종료할 때 재시도 대기에 묶여 있지 않는다.
+                    테스트에서 기다리지 않게 바꾼다.
     """
 
     def __init__(
@@ -82,10 +131,13 @@ class ServerApiClient:
         base_url: str,
         token_provider: Callable[[], str | None] | None = None,
         *,
-        verify: bool | str = True,
+        verify: bool | ssl.SSLContext = True,
         transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self._token_provider = token_provider
+        self._closing = threading.Event()   # close()가 켠다. 재시도 대기를 깨우고 더 이상 재시도하지 않게 한다
+        self._sleep = sleep if sleep is not None else self._closing.wait   # 테스트에서 가짜로 바꾼다
 
         # httpx.Client: 서버와 맺은 연결(TCP·TLS)을 열어 둔 채 재사용
         # 생성자에서 한 번 만들어둔 뒤, 다 쓰면 self.close()에서 닫아야 함
@@ -98,7 +150,8 @@ class ServerApiClient:
     # ------------------------------------------------------------ 자원 정리
 
     def close(self) -> None:
-        """서버와 맺은 연결을 닫는다."""
+        """서버와 맺은 연결을 닫는다. 재시도 대기 중인 요청은 바로 깨어나 마지막 예외를 올린다."""
+        self._closing.set()
         self._http.close()
 
     def __enter__(self) -> ServerApiClient:
@@ -119,6 +172,7 @@ class ServerApiClient:
         auth: bool = True,
         params: dict[str, Any] | None = None,
         body: BaseModel | None = None,
+        retry: RetryPolicy = NO_RETRY,
     ) -> _M | None:
         """요청을 보내고 응답 본문을 response_model로 검증해 돌려준다.
 
@@ -131,7 +185,7 @@ class ServerApiClient:
         if params is not None:
             params = {k: v for k, v in params.items() if v is not None}
         response = self._request(
-            method, path, timeout=timeout, auth=auth, params=params, body=body,
+            method, path, timeout=timeout, auth=auth, params=params, body=body, retry=retry,
         )
         if response_model is None or response.status_code == 204:
             return None
@@ -149,10 +203,26 @@ class ServerApiClient:
         auth: bool,
         params: dict[str, Any] | None = None,
         body: BaseModel | None = None,
+        retry: RetryPolicy = NO_RETRY,
     ) -> httpx.Response:
-        """요청 한 건을 보내고 성공 응답(2xx)을 돌려준다. 실패는 예외로 바꿔 던진다."""
-        headers = self._auth_headers() if auth else {}
-        response = self._send_once(method, path, headers, timeout, params, body)
+        """요청 한 건을 보내고 성공 응답(2xx)을 돌려준다. 실패는 예외로 바꿔 던진다.
+
+        전송 실패(ServerUnreachable·ServerTimeout)만 retry 정책대로 다시 보낸다. 서버가 응답을 준 오류는 재시도하지 않는다.
+        정책을 다 쓰고도 실패하면 마지막 예외를 그대로 올린다.
+        """
+        attempt = 0
+        while True:
+            headers = self._auth_headers() if auth else {}   # 시도마다 읽는다: 재시도 사이에 토큰이 복구됐으면 새 토큰을 쓴다
+            try:
+                response = self._send_once(method, path, headers, timeout, params, body)
+                break
+            except (ServerUnreachable, ServerTimeout) as e:
+                if attempt >= len(retry.delays) or self._closing.is_set() or not retry.allows(e):
+                    raise
+                self._sleep(retry.delays[attempt])
+                if self._closing.is_set():   # 대기 중에 close()가 불렸다
+                    raise
+                attempt += 1
         if response.is_success:
             return response
         raise self._error_from(response)
@@ -166,7 +236,9 @@ class ServerApiClient:
         params: dict[str, Any] | None,
         body: BaseModel | None,
     ) -> httpx.Response:
-        """실제 전송 한 번. 연결 오류와 시간 초과를 예외로 바꾼다. 재시도(A-07)는 이 호출을 감싸서 붙인다."""
+        """실제 전송 한 번. 연결 오류와 시간 초과를 예외로 바꾼다. 재시도는 _request가 이 호출을 감싸서 한다.
+
+        재시도 쪽이 구분하도록 예외에 never_sent(요청이 닿기 전 실패), timed_out(연결 시간 초과), tls_failure를 단다."""
         if body is not None:
             headers = {**headers, "Content-Type": "application/json"}   # FastAPI는 이 헤더가 있어야 본문을 JSON으로 읽는다
         try:
@@ -179,11 +251,22 @@ class ServerApiClient:
                 timeout=timeout,
             )
         except httpx.ConnectTimeout as e:   # 서버와 연결 자체가 안 된 것이므로 TimeoutException보다 먼저 잡는다
-            raise ServerUnreachable(f"{method} {path}: 서버에 연결하지 못했습니다 (접속 시간 초과)") from e
+            raise self._flag(
+                ServerUnreachable(f"{method} {path}: 서버에 연결하지 못했습니다 (접속 시간 초과)"),
+                never_sent=True, timed_out=True) from e
         except httpx.TimeoutException as e:   # TransportError의 하위이므로 먼저 잡는다
             raise ServerTimeout(f"{method} {path}: {timeout}초 안에 응답이 없습니다") from e
-        except httpx.TransportError as e:
+        except httpx.ConnectError as e:   # 연결 거부·주소 오류·TLS 협상 실패. 요청은 보내지지 않았다
+            raise self._flag(
+                ServerUnreachable(f"{method} {path}: 서버에 연결하지 못했습니다 ({e})"),
+                never_sent=True, tls_failure=tls_problem(e) is not None) from e
+        except httpx.TransportError as e:   # 보낸 뒤 끊김(ReadError 등)은 서버가 처리했을 수 있다
             raise ServerUnreachable(f"{method} {path}: 서버에 연결하지 못했습니다 ({e})") from e
+
+    @staticmethod
+    def _flag(e: ServerUnreachable, *, never_sent: bool, timed_out: bool = False, tls_failure: bool = False):
+        e.never_sent, e.timed_out, e.tls_failure = never_sent, timed_out, tls_failure
+        return e
 
     # ------------------------------------------------------------ 내부 보조
 
@@ -249,7 +332,7 @@ class ServerApiClient:
     def submit_query(self, question: str, client_query_id: str) -> QuerySubmitResponse:
         """POST /queries. 질문을 제출한다(202, job_id)."""
         return self._call(
-            "POST", api_paths.QUERIES, QuerySubmitResponse,
+            "POST", api_paths.QUERIES, QuerySubmitResponse, retry=RETRY_QUERY_SUBMIT,
             body=QuerySubmitRequest(question=question, client_query_id=client_query_id),
         )
 
@@ -258,26 +341,27 @@ class ServerApiClient:
         return self._call("GET", api_paths.QUERY_JOB.format(job_id=job_id), QueryJobResponse)
 
     def cancel_query(self, job_id: str) -> None:
-        """DELETE /queries/{job_id}. 작업을 취소한다(204)."""
+        """DELETE /queries/{job_id}. 작업을 취소한다(204). 재시도하지 않는다: 호출 측이 취소·마감 경로에서 동기로 부르고,
+        못 보내도 서버가 다음 제출 때와 작업 마감으로 스스로 정리한다."""
         self._call("DELETE", api_paths.QUERY_JOB.format(job_id=job_id), None)
 
     # D-14 동기화
 
     def request_sync_plan(self, request: SyncPlanRequest) -> SyncPlan:
         """POST /sync/plan. 동기화 계획을 요청한다."""
-        return self._call("POST", api_paths.SYNC_PLAN, SyncPlan, body=request)
+        return self._call("POST", api_paths.SYNC_PLAN, SyncPlan, body=request, retry=RETRY_IDEMPOTENT)
 
     def download_chunk_page(self, doc_id: int, offset: int, limit: int) -> ChunkPage:
         """GET /sync/documents/{doc_id}/chunks. chunk 페이지를 내려받는다(gzip JSON, 제한 시간 30초)."""
         return self._call(
             "GET", api_paths.SYNC_CHUNKS.format(doc_id=doc_id), ChunkPage, timeout=TIMEOUT_CHUNK,
-            params={"offset": offset, "limit": limit},
+            params={"offset": offset, "limit": limit}, retry=RETRY_IDEMPOTENT,
         )
 
     def download_rule_bundle(self, version: int) -> RuleBundle:
         """GET /sync/rules/{version}. 규칙·사전 묶음을 내려받는다."""
-        return self._call("GET", api_paths.SYNC_RULES.format(version=version), RuleBundle)
+        return self._call("GET", api_paths.SYNC_RULES.format(version=version), RuleBundle, retry=RETRY_IDEMPOTENT)
 
     def report_sync_complete(self, request: SyncCompleteRequest) -> None:
         """POST /sync/complete. 동기화 완료(또는 전체 삭제 완료 wiped=true)를 보고한다(204)."""
-        self._call("POST", api_paths.SYNC_COMPLETE, None, body=request)
+        self._call("POST", api_paths.SYNC_COMPLETE, None, body=request, retry=RETRY_IDEMPOTENT)

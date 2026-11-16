@@ -1,4 +1,4 @@
-"""ChunkPackageExporter.export_page 시험(S-34). 실제 schema.sql + 가짜 VectorStore. 설계: docs/S-34_export_page_구현_설계.md."""
+"""ChunkPackageExporter.export_page 시험(S-34). 실제 schema.sql + 가짜 VectorStore."""
 from __future__ import annotations
 
 import base64

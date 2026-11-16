@@ -2,7 +2,6 @@
 
 파일 DB에 실제 schema.sql을 적용하고, 라우터만 올린 앱에 실제 PerRequestDeviceTokenVerifier와 가짜 VectorStore를 붙여
 인증·입력 검사·오류 변환·gzip 응답·연결 관리를 본다. chunk 페이지 계산(S-34)은 test_chunk_package_exporter.py가 맡는다.
-설계: docs/I-09_chunks_라우트_구현_설계.md.
 """
 from __future__ import annotations
 

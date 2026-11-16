@@ -31,6 +31,23 @@ from ondevice_rag.server.sync.rule_bundle_service import RuleBundleService
 logger = logging.getLogger(__name__)
 
 
+def _initialize_embedding_model_setting(settings: ServerSettingsRepository, model_id: str | None) -> None:
+    """Record the embedding model once; never silently relabel an existing Chroma index."""
+    if not isinstance(model_id, str) or not model_id.strip():
+        logger.warning("임베딩 모델 ID가 없어 server_settings.embedding_model_id를 설정하지 못했습니다.")
+        return
+    configured = model_id.strip()
+    existing = settings.get("embedding_model_id")
+    if existing is None or not existing.strip():
+        settings.set("embedding_model_id", configured)
+        logger.info("임베딩 모델 ID를 처음 설정했습니다: %s", configured)
+    elif existing != configured:
+        logger.warning(
+            "설정된 임베딩 모델(%s)과 현재 모델(%s)이 다릅니다. 기존 값을 유지합니다. "
+            "기존 Chroma 벡터는 재임베딩 절차(Q-08) 전까지 변경하지 마세요.",
+            existing,
+            configured,
+        )
 
 
 def _requeue_interrupted_post_verifications(db_connect) -> int:
@@ -95,7 +112,11 @@ def create_app(
         return connect_database(db_path, timeout=10.0, check_same_thread=False)
 
     settings_connection = db_connect()
-    admin_auth = AdminAuthService(ServerSettingsRepository(settings_connection))
+    settings_repository = ServerSettingsRepository(settings_connection)
+    if embedder is not None:
+        _initialize_embedding_model_setting(settings_repository, getattr(embedder, "model_id", None))
+        settings_connection.commit()
+    admin_auth = AdminAuthService(settings_repository)
     admin_sessions = AdminSessionStore(idle_timeout_seconds=_session_idle_seconds(config))
     original_store = OriginalFileStore(resolved_data_root)
     batch_store = UploadBatchStore()

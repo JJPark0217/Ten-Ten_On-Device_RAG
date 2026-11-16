@@ -431,10 +431,10 @@ def test_ignored_report_leaves_no_open_transaction(env):
     assert [c.in_transaction_at_close for c in env.opened] == [False]
 
 
-def test_route_waits_for_the_default_lock_timeout(env):
+def test_route_waits_shorter_than_the_device_timeout(env):
     token = env.active()
     assert env.post(token, sync_body()).status_code == 204
-    assert env.timeouts == [SYNC_REPORT_DB_WAIT_S] and SYNC_REPORT_DB_WAIT_S == 10.0
+    assert env.timeouts == [SYNC_REPORT_DB_WAIT_S] and SYNC_REPORT_DB_WAIT_S == 5.0
 
 
 @pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY_SNAPSHOT])
