@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database import connect_database
 from ondevice_rag.ragcore.database_initializer import initialize_database
+from ondevice_rag.server.storage.data_layout import ensure_data_layout
 from ondevice_rag.server.api.admin_routes import router as admin_router
 from ondevice_rag.server.api.device_routes import router as device_router
 from ondevice_rag.server.api.document_routes import router as document_router
@@ -61,6 +62,7 @@ def create_app(
     repository_root = Path(__file__).resolve().parents[2]
     configured_root = Path(data_root or config.get("paths", {}).get("data_root") or "var")
     resolved_data_root = configured_root if configured_root.is_absolute() else repository_root / configured_root
+    ensure_data_layout(resolved_data_root)
     db_path = Path(database_path) if database_path else resolved_data_root / "db" / "server.sqlite3"
     schema_path = Path(__file__).with_name("storage") / "schema.sql"
     initialize_database(db_path, schema_path)
