@@ -49,7 +49,7 @@ INVALID_INPUT이다. 인증 뒤에 단말기가 없어졌으면(DeviceNotRegiste
 동기화 계획(I-08): endpoint는 DeviceEndpoint.SYNC(SUSPENDED 거절). 인증 → DB 경로 확인 → 본문(SyncPlanRequest) 검사 순이며 본문 오류는
 422 INVALID_INPUT이다. 계획은 SyncPlanner.plan_for가 모두 정하고 여기서는 예외만 바꾼다: DeviceNotRegistered(인증 뒤 단말기 없음·ACTIVE 아님)는
 401 TOKEN_INVALID(heartbeat와 같다), DeviceSuspended는 403 DEVICE_SUSPENDED, SyncPlanUnavailable(server_settings.embedding_model_id 없음.
-T-01/S-40이 시작 때 채우기 전까지 모든 동기화가 이 응답)과 DB 잠금 대기 종료(SYNC_PLAN_DB_WAIT_S)는 {"detail": …} 503이다. 단말기는 5xx를
+S-40이 시작 때 채우기 전까지 모든 동기화가 이 응답)과 DB 잠금 대기 종료(SYNC_PLAN_DB_WAIT_S)는 {"detail": …} 503이다. 단말기는 5xx를
 실패 횟수에 세지 않고 다음 주기에 다시 한다. ValueError·계약 검사 RuntimeError·pydantic 오류는 DB 데이터 이상이지 요청 오류가 아니므로 422가
 아니라 500이다(RuntimeError는 error 로그). 요청마다 새 연결을 열고 닫으며 응답에 Cache-Control: no-store를 붙인다. 읽기 전용이다.
 
@@ -74,7 +74,7 @@ DeviceNotRegistered는 401 TOKEN_INVALID, DeviceSuspended는 403 DEVICE_SUSPENDE
 전체를 실패시켜 문서 동기화까지 매 주기 막히므로, 현재 버전 파일은 지우지 말고 잘못 낸 묶음은 N+1로 다시 배포해 회수한다(S-32).
 DeviceNotRegistered는 이 라우트가 인증 뒤 DB를 읽지 않아 나올 수 없다. 서비스 예외(OSError·ValueError·RuntimeError)와 서비스가 요청과 다른
 버전·RuleBundle이 아닌 값을 돌려준 경우(계약 위반)는 error 로그를 남기고 500이다(사전 내용은 로그에 없다. 파일 이름은 있다).
-알려진 한계: rule_bundle_service가 조립되기 전(T-01/S-40)에는 모든 요청이 503이다. 서버 설정에 rules_version이 있는데 서비스가 없으면 매 주기 503이다
+알려진 한계: rule_bundle_service가 조립되기 전(S-40)에는 모든 요청이 503이다. 서버 설정에 rules_version이 있는데 서비스가 없으면 매 주기 503이다
 (단말기는 5xx를 세지 않고 다음 주기에 다시 한다). 단말기가 이 응답({version, dictionaries})을 그대로 저장하는데 규칙 로더(rule_loader.load_rules)는
 평평한 형태를 기대한다. 이 불일치는 단말기 적재 코드(D-21/D-40)가 편다(S-32 설계서).
 
@@ -399,7 +399,7 @@ def request_sync_plan(request: Request, body: Any = Body(None)) -> Any:
     계산은 모두 SyncPlanner.plan_for(S-33)가 한다. 본문은 인증한 뒤에 검사하며, 그 검사 try는 model_validate 한 줄만 감싼다(plan_for
     안의 오류가 422로 둔갑하지 않게). 예외 변환은 모듈 머리말. 단말기가 삭제 대기(wipe_required)여도 ACTIVE면 정상 계획을 준다.
 
-    알려진 한계: 서버 임베딩 모델 ID 설정이 채워지기 전(T-01/S-40)에는 모든 단말기가 503을 받는다. 계획 계약 검사 실패(RuntimeError)는
+    알려진 한계: 서버 임베딩 모델 ID 설정이 채워지기 전(S-40)에는 모든 단말기가 503을 받는다. 계획 계약 검사 실패(RuntimeError)는
     그 등급 단말기 전체에 500이다. 요청 제한과 본문 상한이 없다(인증 뒤 호출이고 doc_ids가 문서 수만큼 커진다).
     """
     device = authenticate_device(request, DeviceEndpoint.SYNC)

@@ -546,7 +546,7 @@ def test_create_app_serves_rules(tmp_path):
         token = client.post(api_paths.DEVICE_CREDENTIAL.format(device_id=DEVICE_ID),
                             json={"reg_secret": SECRET}).json()["device_token"]
         url = "/api/v1/sync/rules/3"
-        # create_app은 아직 rule_bundle_service를 조립하지 않는다(T-01/S-40). 그동안은 모든 요청이 503이다
+        # create_app은 아직 rule_bundle_service를 조립하지 않는다(S-40). 그동안은 모든 요청이 503이다
         assert client.get(url, headers={"Authorization": f"Bearer {token}"}).status_code == 503
         client.app.state.rule_bundle_service = FakeRules(3)
         assert client.get(url, headers={"Authorization": f"Bearer {token}"}).json()["version"] == 3
