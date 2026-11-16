@@ -8,7 +8,8 @@ operating_mode, 통신을 포함한 전체 시간(timing_ms.network)만 담은 �
 
 파일은 단말기 데이터 기준 폴더의 logs/query-YYYYMMDD.jsonl(단말기 현지 날짜)이다. 공통 코어의 QueryLogWriter(C-24)가
 같은 파일에 전체 형식 줄을 덧붙이므로, 두 쪽 모두 한 줄에 JSON 하나를 append로 쓴다. 처리 중 오프라인으로 전환한
-질문의 전체 형식 줄(switched_to_offline=true)은 QueryLogWriter가 남긴다(ISS-125, 아직 공통 코어 미구현).
+질문의 전체 형식 줄(switched_to_offline=true)은 QueryLogWriter가 남긴다(ISS-125. 단말기 조립 D-40이 처리 주체 DEVICE와
+데이터 기준 폴더를 넘기고, coordinator가 운용 모드·전환 여부를 run()에 넘긴다).
 
 남기는 때: 서버가 처리를 마친 질문(작업 DONE)만. 서버가 FAILED로 끝낸 작업, 결과 없는 응답, 단말기로 넘긴 질문,
 취소한 질문은 남기지 않는다(DeviceQueryCoordinator).

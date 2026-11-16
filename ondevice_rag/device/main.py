@@ -38,13 +38,16 @@
     - 답변 검증기는 answer_check.device로 고른다: NONE(기본 구현) → PassThroughAnswerChecker, RECHECK → 검증 확장
       OfflineAnswerRechecker (D-40, 3.4절)
 
-아직 없는 부품 (팀원 담당, 11-13 기준 빈 파일):
-    ChromaVectorStore(C-26~C-29), SentenceTransformerEmbedder, PassThroughAnswerChecker, QueryPipeline(C-20)과 그 안의
-    부품. DefaultDeviceCore가 이 부품을 불러오며, 없거나 D-40이 가정한 생성 방법과 다르면 MissingComponent를 낸다.
-    기본은 그때 시작을 멈춘다. 개발·시연용으로 allow_missing_core=True(--allow-missing-core)를 주면 빠진 부품 없이
-    시작한다: 단말기 답변(오프라인 처리)은 처리 실패로 끝나고, Vector DB가 없으면 시작 정리를 건너뛰고 동기화 워커를
-    시작하지 않는다(동기화·전체 삭제를 할 수 없음). 내부망 질문(서버 답변)과 화면·상태 표시는 동작한다. 빠진 부품은
-    시작할 때 WARNING으로 알린다. 팀원 부품의 생성 방법 가정은 ISS-141에 적었다.
+공통 코어 연결 (D-40, 11-16 PR #31·#42 머지 뒤):
+    QueryPipeline(C-20)에 임베딩·Vector DB·sLLM·답변 검증기·위험도 분류기를 넣고, 처리 주체 DEVICE·설정 원본·데이터 기준
+    폴더(처리 로그 logs/query-YYYYMMDD.jsonl, C-24·D-39)를 넘긴다. 이 파이프라인을 규칙 적재 포장 RuleAwarePipeline(D-21)으로
+    감싸, 데이터 폴더의 동기화 규칙(var/rules/<버전>.json) → 프로그램 폴더에 함께 설치된 rules/v1.json → 내장 기본 키워드
+    순으로 쓴다. 운용 모드·전환 여부·질문 시각·진행 단계·취소·device_id는 질문마다 coordinator가 run()에 넘긴다
+    (ISS-125, ISS-162).
+    부품 모듈이 없거나 D-40이 가정한 생성 방법과 다르면 MissingComponent를 낸다. 기본은 그때 시작을 멈춘다. 개발·시연용으로
+    allow_missing_core=True(--allow-missing-core)를 주면 빠진 부품 없이 시작한다: 단말기 답변(오프라인 처리)은 처리 실패로
+    끝나고, Vector DB가 없으면 시작 정리를 건너뛰고 동기화 워커를 시작하지 않는다(동기화·전체 삭제를 할 수 없음). 내부망
+    질문(서버 답변)과 화면·상태 표시는 동작한다. 빠진 부품은 시작할 때 WARNING으로 알린다. 생성 방법 가정은 ISS-141.
 """
 from __future__ import annotations
 
@@ -73,6 +76,7 @@ import yaml
 from ondevice_rag.device.query.device_query_coordinator import SERVER_TIMEOUT_S, DeviceQueryCoordinator
 from ondevice_rag.device.query.query_progress import QueryProgress
 from ondevice_rag.device.query.query_summary_log import QuerySummaryLog
+from ondevice_rag.device.query.rule_aware_pipeline import RuleAwarePipeline, RulesVersionSetting
 from ondevice_rag.device.remote.device_identity_store import DeviceIdentityStore
 from ondevice_rag.device.remote.server_api_client import TIMEOUT_HEARTBEAT, ServerApiClient
 from ondevice_rag.device.runtime.adaptive_runtime_controller import AdaptiveRuntimeController
@@ -82,6 +86,7 @@ from ondevice_rag.device.runtime.resource_monitor import ResourceMonitor
 from ondevice_rag.device.runtime.system_sensor import SystemSensor
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsView
 from ondevice_rag.device.storage.offline_history_repository import OfflineHistoryRepository
+from ondevice_rag.device.sync.device_rule_store import DeviceRuleStore
 from ondevice_rag.device.sync.device_sync_agent import DeviceSyncAgent
 from ondevice_rag.device.sync.index_lock import IndexLock
 from ondevice_rag.device.sync.local_index_switcher import LocalIndexSwitcher
@@ -90,6 +95,7 @@ from ondevice_rag.device.ui.ui_routes import QueryWorker, UiEndpoints
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database import database_connection
 from ondevice_rag.ragcore.database_initializer import initialize_database
+from ondevice_rag.ragcore.domain.enums import ProcessedBy
 from ondevice_rag.ragcore.domain.objects import QueryResult, ResourceSnapshot, SearchScope
 
 logger = logging.getLogger(__name__)
@@ -348,6 +354,8 @@ class CoreParts:
     vector_store: Any           # VectorStore
     answer_checker: Any         # AnswerChecker
     risk_classifier: Any = None  # RiskClassifier. 모델 파일이 없으면 None(RiskAssessment.classifier_level이 None, 4.3절)
+    # 단말기 DB 연결(규칙 적재가 device_settings.rules_version을 읽는다, D-21). 없으면 동기화 규칙 없이 만든다
+    connect: Callable[[], Any] | None = None
 
 
 class DeviceCore(Protocol):
@@ -397,7 +405,7 @@ def _load_class(module: str, name: str, component: str) -> Any:
 class DefaultDeviceCore:
     """실제 부품을 불러와 만든다. 팀원 부품의 생성 방법은 아래처럼 가정하며, 다르면 MissingComponent로 알린다(ISS-141).
 
-        ChromaVectorStore(persist_dir)            단말기 컬렉션 이름은 호출마다 넘긴다(vector_store 포트 문서)
+        ChromaVectorStore(path)                   단말기 컬렉션 이름은 호출마다 넘긴다(vector_store 포트 문서)
         SentenceTransformerEmbedder(model_path, model_id)
         SklearnRiskClassifier(model_path)         models.risk_classifier_path(파일, 또는 .joblib·.pkl 하나가 든 폴더).
                                                   생성자가 expected_embedding_model_id를 받으면 models.embedding을 넘겨
@@ -407,21 +415,22 @@ class DefaultDeviceCore:
         LlamaCppEngine.from_path(model_path, model_id=models.device_llm, cancel_requested=…, on_generation_end=…)
         PassThroughAnswerChecker()                answer_check.device = NONE
         OfflineAnswerRechecker                    answer_check.device = RECHECK(검증 확장). 생성 방법은 그때 정한다
-        QueryPipeline                             C-20이 생성자를 정하면 pipeline()에서 부품을 잇는다(지금은 MissingComponent)
+        QueryPipeline(embedder, vector_store, engine, answer_checker, classifier, processed_by=DEVICE,
+                      config=설정 원본, data_root, rule_bundle)       RuleAwarePipeline(D-21)이 규칙마다 만든다
     """
 
     def vector_store(self, config: DeviceConfig) -> Any:
         cls = _load_class("ondevice_rag.ragcore.adapters.chroma_vector_store", "ChromaVectorStore",
                           "ChromaVectorStore(C-26~C-29)")
-        return self._construct(cls, "ChromaVectorStore(C-26~C-29)", persist_dir=config.paths.chroma)
+        return self._construct(cls, "ChromaVectorStore(C-26~C-29)", libraries=("chromadb",), path=config.paths.chroma)
 
     def embedder(self, config: DeviceConfig) -> Any:
         cls = _load_class("ondevice_rag.ragcore.adapters.sentence_transformer_embedder",
                           "SentenceTransformerEmbedder", "SentenceTransformerEmbedder")
         if config.embedding_path is None:
             raise MissingComponent("SentenceTransformerEmbedder", "models.embedding_path가 없습니다")
-        return self._construct(cls, "SentenceTransformerEmbedder", model_path=config.embedding_path,
-                               model_id=config.embedding_id)
+        return self._construct(cls, "SentenceTransformerEmbedder", libraries=("sentence_transformers",),
+                               model_path=config.embedding_path, model_id=config.embedding_id)
 
     def risk_classifier(self, config: DeviceConfig) -> Any | None:
         if config.risk_classifier_path is None:
@@ -470,13 +479,37 @@ class DefaultDeviceCore:
         return self._construct(cls, "PassThroughAnswerChecker")
 
     def pipeline(self, parts: CoreParts) -> _Pipeline:
-        _load_class("ondevice_rag.ragcore.pipeline.query_pipeline", "QueryPipeline", "QueryPipeline(C-20)")
-        raise MissingComponent("QueryPipeline(C-20)", "생성자(부품을 넘기는 방법)가 정해지면 D-40이 잇는다")
+        """QueryPipeline(C-20)에 부품을 넣고 규칙 적재 포장(RuleAwarePipeline, D-21)으로 감싼다.
+
+        - processed_by=DEVICE: 단말기에서 처리한 질문은 처리 로그(C-24)에 DEVICE로 남는다. 운용 모드·전환 여부는 질문마다
+          coordinator가 run()에 넘긴다(처리 중 전환한 질문은 OFFLINE·switched_to_offline=true, D-39)
+        - config: 설정 원본(confidence·mode 등 7.5절 키). data_root: 처리 로그를 단말기 데이터 폴더 logs/에 쓴다.
+          내부망 질의 요약 줄(QuerySummaryLog, D-39)과 같은 파일이다
+        - 규칙: 데이터 폴더의 동기화 규칙 var/rules/<버전>.json(device_settings.rules_version) → 프로그램 폴더에 함께
+          설치된 rules/v1.json → 내장 기본 키워드 순. 규칙 파일이 깨져도 질문과 시작은 멈추지 않는다(RuleAwarePipeline
+          문서). 마지막 후보(내장 기본 키워드)는 QueryPipeline이 rules/v1.json을 다시 읽지 않도록 내장 키워드로 만든
+          규칙을 넘긴다(rule_bundle=None이면 QueryPipeline이 그 파일을 읽어, 그 파일이 깨졌을 때 시작이 멈춘다).
+          DB 연결이 없으면(시험용 부품) 포장 없이 QueryPipeline의 기본 규칙(rules/v1.json)으로 만든다"""
+        cls = _load_class("ondevice_rag.ragcore.pipeline.query_pipeline", "QueryPipeline", "QueryPipeline(C-20)")
+        config = parts.config
+        kwargs: dict[str, Any] = dict(
+            embedder=parts.embedder, vector_store=parts.vector_store, engine=parts.engine,
+            answer_checker=parts.answer_checker, classifier=parts.risk_classifier, processed_by=ProcessedBy.DEVICE,
+            config=dict(config.raw), data_root=config.paths.data_root)
+        if parts.connect is None:
+            return self._construct(cls, "QueryPipeline(C-20)", **kwargs)
+
+        def build(rule_bundle: dict | None) -> Any:
+            bundle = rule_bundle if rule_bundle is not None else builtin_rule_bundle()
+            return self._construct(cls, "QueryPipeline(C-20)", **kwargs, rule_bundle=bundle)
+
+        return RuleAwarePipeline(build, DeviceRuleStore(config.paths.rules), RulesVersionSetting(parts.connect))
 
     @staticmethod
-    def _construct(cls: Any, component: str, **kwargs: Any) -> Any:
+    def _construct(cls: Any, component: str, *, libraries: tuple[str, ...] = (), **kwargs: Any) -> Any:
         """생성자 모양을 먼저 맞춰 보고(다르면 MissingComponent) 만든다. 생성자 안에서 난 오류는 바꾸지 않고 올린다
-        (진짜 결함을 '빠진 부품'으로 덮지 않게). 모델 파일이 없어 난 FileNotFoundError만 빠진 부품으로 본다."""
+        (진짜 결함을 '빠진 부품'으로 덮지 않게). 빠진 부품으로 보는 것은 둘이다: 모델 파일이 없어 난
+        FileNotFoundError, 생성자 안에서 불러오는 libraries(예: chromadb)가 설치되지 않아 난 ModuleNotFoundError."""
         try:
             signature = inspect.signature(cls)
         except (TypeError, ValueError):   # 내장형 하위 클래스처럼 모양을 알 수 없으면 맞춰 보지 않고 만든다
@@ -491,6 +524,19 @@ class DefaultDeviceCore:
             return cls(**kwargs)
         except FileNotFoundError as error:
             raise MissingComponent(component, f"모델·데이터 파일이 없습니다: {error}") from error
+        except ModuleNotFoundError as error:
+            if (error.name or "").split(".")[0] not in libraries:
+                raise
+            raise MissingComponent(component, f"{error.name}이(가) 설치되지 않았습니다"
+                                              "(deploy/device/requirements.txt)") from error
+
+
+def builtin_rule_bundle() -> dict:
+    """규칙 파일 없이 쓰는 내장 기본 규칙. 위험 키워드는 KeywordRiskRule의 기본값이고, 장비·측정 항목·동의어 사전은
+    비워 둔다(QueryPipeline을 규칙 없이 만들 때의 부품과 같다)."""
+    from ondevice_rag.ragcore.analysis.keyword_risk_rule import KeywordRiskRule
+    return {"risk_keywords": {"HIGH": list(KeywordRiskRule.HIGH_KEYWORDS),
+                              "MEDIUM": list(KeywordRiskRule.MEDIUM_KEYWORDS)}}
 
 
 class UnavailablePipeline:
@@ -644,7 +690,7 @@ class DeviceApp:
             self.pipeline: _Pipeline = UnavailablePipeline(self.missing)
         else:
             parts = CoreParts(config, self.engine, self.embedder, self.vector_store, self.answer_checker,
-                              self.risk_classifier)
+                              self.risk_classifier, connect=self.connect)
             pipeline = self._part("질의 파이프라인", lambda: core.pipeline(parts))
             if pipeline is None and not self.missing:     # 부품을 만들었다는데 파이프라인이 없다(조립 결함)
                 raise DeviceStartError(2, "질의 파이프라인을 만들지 못했습니다(pipeline()이 None을 돌려줌)")
@@ -659,7 +705,8 @@ class DeviceApp:
             settings=self.settings, runtime=self.runtime, server=self.api, index=self.switcher,
             pipeline=self.pipeline, history=self.history, connect=self.connect, progress=self.progress,
             server_timeout_s=config.server_timeout_s,
-            summary_log=QuerySummaryLog(config.paths.logs))  # 내부망 질의 요약 줄(D-39): logs/query-YYYYMMDD.jsonl
+            summary_log=QuerySummaryLog(config.paths.logs),  # 내부망 질의 요약 줄(D-39): logs/query-YYYYMMDD.jsonl
+            device_id=lambda: self.identity.device_id)       # 처리 로그의 device_id(ISS-162)
         self.cancel_link.target = self.coordinator           # LlamaCppEngine(cancel_requested=coordinator.cancel_requested)
 
     def _part(self, label: str, make: Callable[[], Any]) -> Any:

@@ -47,8 +47,8 @@
 알아 둘 것:
     - QueryResult에는 위험도가 없어서 offline_history.risk_level은 지금 NULL로 남는다(파이프라인이 결과에 담게
       되면 넘긴다). 질문 원문·시각·당시 권한 등급은 이 클래스가 넘긴다.
-    - 파이프라인(QueryPipeline)은 운용 모드를 모르므로, 단말기에서 처리한 결과의 operating_mode·processed_by는
-      이 클래스가 실제 값으로 고친다.
+    - 파이프라인이 run()에서 운용 모드를 받지 않는 모양이어도 맞도록, 단말기에서 처리한 결과의 operating_mode·
+      processed_by는 이 클래스가 실제 값으로 고친다(받는 파이프라인에는 OPTIONAL_RUN_ARGS로 넘긴다).
     - 403으로 SUSPENDED를 저장한 직후 연결 모니터가 heartbeat 응답으로 상태를 다시 쓸 수 있다(최대 한 주기,
       ISS-006 ①). 서버가 정말 사용 중지했다면 heartbeat도 SUSPENDED를 돌려준다.
 """
@@ -134,7 +134,8 @@ def is_token_rejected(error: ServerApiError) -> bool:
 #       처리 중 오프라인으로 전환한 질문은 이 값으로 단말기 로그에 전체 형식·switched_to_offline=true로 남는다(D-39)
 #   on_stage          단계 키를 받을 때마다 진행 표시를 바꾼다(D-38)
 #   cancel_requested  단계 사이에서 취소를 확인한다(D-20). 생성 중 중단은 엔진의 중단 콜백(C-31)이 맡는다
-OPTIONAL_RUN_ARGS = ("operating_mode", "switched_to_offline", "asked_at", "on_stage", "cancel_requested")
+#   device_id         처리 로그의 device_id(ISS-162). 생성자에 device_id 제공 함수를 준 경우에만 넘긴다
+OPTIONAL_RUN_ARGS = ("operating_mode", "switched_to_offline", "asked_at", "on_stage", "cancel_requested", "device_id")
 
 
 def supported_run_args(run: Callable[..., object]) -> frozenset[str]:
@@ -263,6 +264,7 @@ class DeviceQueryCoordinator:
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         summary_log: QuerySummaryLog | None = None,
+        device_id: Callable[[], str | None] | None = None,
     ) -> None:
         # nan은 비교가 모두 False라 `<= 0` 검사를 지나 영원히 조회하게 되므로, 유한한 양수인지 묻는다
         if not (0 < server_timeout_s < math.inf and 0 < poll_interval_s < math.inf):
@@ -280,10 +282,14 @@ class DeviceQueryCoordinator:
         self._clock = clock
         self._now = now
         self.summary_log = summary_log           # 내부망 질의 요약 로그(D-39). None이면 남기지 않는다
+        self._device_id = device_id              # 처리 로그의 device_id(ISS-162). 신원 저장소의 값을 그때그때 읽는다
         self._cancel = threading.Event()
         self._busy = threading.Lock()
         self._run_args = supported_run_args(pipeline.run)
-        missing = [name for name in OPTIONAL_RUN_ARGS if name not in self._run_args]
+        if device_id is None:
+            self._run_args -= {"device_id"}
+        missing = [name for name in OPTIONAL_RUN_ARGS if name not in self._run_args and
+                   (name != "device_id" or device_id is not None)]
         if missing:
             logger.info("질의 파이프라인의 run이 %s를 받지 않아 넘기지 않습니다(ISS-125)", ", ".join(missing))
 
@@ -453,7 +459,18 @@ class DeviceQueryCoordinator:
             "operating_mode": mode, "switched_to_offline": switched_to_offline, "asked_at": asked_at,
             "on_stage": self._on_stage, "cancel_requested": self.cancel_requested,
         }
+        if "device_id" in self._run_args:
+            values["device_id"] = self._current_device_id()
         return {name: value for name, value in values.items() if name in self._run_args}
+
+    def _current_device_id(self) -> str | None:
+        """신원 저장소의 device_id. 읽지 못하면 None(로그에 null로 남을 뿐 질문 처리는 막지 않는다)."""
+        try:
+            value = self._device_id() if self._device_id is not None else None
+        except Exception:
+            logger.debug("device_id를 읽지 못해 처리 로그에 null로 남깁니다", exc_info=True)
+            return None
+        return value if isinstance(value, str) and value else None
 
     def _on_stage(self, stage: object) -> None:
         """파이프라인이 알린 단계 키로 진행 표시를 바꾼다. 진행 표시가 실패해도 질문 처리는 막지 않는다."""
