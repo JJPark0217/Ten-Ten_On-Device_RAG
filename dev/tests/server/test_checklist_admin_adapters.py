@@ -431,6 +431,7 @@ def test_equipment_resolver_prefers_filename_then_uses_body_as_fallback():
     assert resolve("803A-정비_v1.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
     assert resolve("정비-MEP-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
     assert resolve("정비-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("MEP-803A-정비.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
     assert resolve("MEP-803A_1호기.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
     assert resolve("MEP-803A_PUMP-01_v1.pdf", ["unrelated body"]) == "공통"
 
