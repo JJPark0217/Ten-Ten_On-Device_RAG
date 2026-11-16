@@ -37,8 +37,12 @@ class _AdminAlwaysOk:
 
 
 class RealDeviceServer:
-    def __init__(self, db_path: Path, server_db_version: int = 7, stale_warning_days: int = 30) -> None:
+    def __init__(self, db_path: Path, server_db_version: int = 7, stale_warning_days: int = 30,
+                 query_pipeline=None) -> None:
+        """query_pipeline은 공통 코어(QueryPipeline)다. 없으면 질의 라우트가 실제로 503을 낸다(내부망 질의 미조립)."""
         self.db_path = Path(db_path)
+        self.allow_5xx = False              # 서버의 5xx를 일부러 보는 시험만 켠다(아니면 close()가 삼켜진 오류로 본다)
+        self._faults: list[dict] = []
         root = self.db_path.parent
         config_dir = root / "config"
         config_dir.mkdir(parents=True, exist_ok=True)
@@ -46,6 +50,7 @@ class RealDeviceServer:
                                  "ingest:", "  min_chars_per_page: 20", ""])
         (config_dir / "config.yaml").write_text(config_text, encoding="utf-8")
         self.app = create_app(config_dir=config_dir, database_path=self.db_path, data_root=root / "var",
+                              query_pipeline=query_pipeline,
                               device_token_verifier=PerRequestDeviceTokenVerifier(self._connect))
         self._client = TestClient(self.app, raise_server_exceptions=False)
         self._client.__enter__()        # lifespan(시작 복구·워커)을 돌린다
@@ -59,7 +64,31 @@ class RealDeviceServer:
         self.stale_warning_days = stale_warning_days
 
     def close(self) -> None:
+        """서버를 끈다. 서버가 5xx로 답한 적이 있으면(allow_5xx가 아니면) 예외가 응답으로 삼켜진 것으로 보고 실패시킨다."""
         self._client.__exit__(None, None, None)
+        errors = [r for r in self.responses if r[2] >= 500]
+        assert self.allow_5xx or not errors, f"서버가 5xx로 답했습니다(예외가 응답으로 삼켜졌을 수 있음): {errors}"
+
+    # ------------------------------------------------------------ 질의 (I-05~I-07)
+
+    @property
+    def query_jobs(self):
+        """작업판(QueryJobBoard). 없으면 None(질의 파이프라인을 넣지 않은 서버). 작업 목록 API는 없고 active_count()만 있다."""
+        return self.app.state.query_jobs
+
+    def add_document(self, doc_id: int, access_level: int, *, version: str = "1", name: str | None = None) -> None:
+        """서버 documents에 REGISTERED 문서를 직접 넣는다(질의 범위 계산용). version은 숫자 형식이어야 최신 판정에 든다."""
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO documents (doc_id, doc_name, version, access_level, status, chunk_count, original_path,"
+                " file_hash, uploaded_at, registered_at) VALUES (?, ?, ?, ?, 'REGISTERED', 1, ?, ?, ?, ?)",
+                (doc_id, name or f"매뉴얼{doc_id}", version, access_level, f"originals/{doc_id}.pdf", "0" * 64,
+                 "2026-11-16T00:00:00+00:00", "2026-11-16T00:00:00+00:00"))
+
+    def fault(self, method: str, path_prefix: str, status: int, *, times: int = 1) -> None:
+        """이 메서드·경로로 오는 다음 요청 times건에 서버가 상태 코드 status(본문 {"detail": …})로 답하게 한다.
+        실제 서버가 만들 수 없는 사건(429, 조회 중 404, 4xx)에만 쓴다. 나머지는 실제 동작으로 만든다."""
+        self._faults.append({"method": method, "prefix": path_prefix, "status": status, "times": times})
 
     # ------------------------------------------------------------ DB
 
@@ -119,6 +148,16 @@ class RealDeviceServer:
         device = self._pick(device_id)
         self._admin(lambda s: s.reset_credential(device.device_id, ADMIN_PASSWORD))
 
+    def change_access_level(self, access_level: int, device_id: str | None = None) -> None:
+        device = self._pick(device_id)
+        self._admin(lambda s: s.change_access_level(device.device_id, access_level, ADMIN_PASSWORD))
+
+    def register_other_device(self, device_id: str, secret: str, access_level: int = 2) -> str:
+        """다른 단말기를 등록·승인하고 토큰을 돌려준다(단말기 소유 확인 시험용)."""
+        self._admin(lambda s: s.request_registration(device_id, "다른 단말기", secret))
+        self._admin(lambda s: s.approve(device_id, "다른 단말기", access_level, ADMIN_PASSWORD))
+        return self._admin(lambda s: s.issue_credential(device_id, secret)).device_token
+
     def _pick(self, device_id: str | None) -> DeviceRecord:
         if device_id is None:
             return self.only_device()
@@ -131,6 +170,11 @@ class RealDeviceServer:
         self.requests.append((method, path))
         if self.down:
             raise httpx.ConnectError("서버가 꺼져 있습니다", request=request)
+        for fault in self._faults:
+            if fault["times"] > 0 and fault["method"] == method and path.startswith(fault["prefix"]):
+                fault["times"] -= 1
+                self.responses.append((method, path, fault["status"]))
+                return httpx.Response(fault["status"], json={"detail": "주입한 오류"})
         if method == "GET" and path == api_paths.DEVICE_HEARTBEAT:
             self.heartbeats.append({k: v[0] for k, v in parse_qs(request.url.query.decode()).items()})
         response = self._client.request(

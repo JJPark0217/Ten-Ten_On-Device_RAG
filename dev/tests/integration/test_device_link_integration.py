@@ -8,62 +8,21 @@ S-21~S-28 서비스, 서버 DB)다.
 """
 from __future__ import annotations
 
-import httpx
 import pytest
 
-from ondevice_rag.device.main import SCHEMA_PATH, SqliteConnector
 from ondevice_rag.device.models import ServerApiError
-from ondevice_rag.device.remote.device_identity_store import DeviceIdentityStore
-from ondevice_rag.device.remote.server_api_client import ServerApiClient
-from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor
-from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsView
-from ondevice_rag.ragcore.database_initializer import initialize_database
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
-
 from ondevice_rag.server.devices.credential_hash import hash_credential
 
+from .device_harness import Device, approved
 from .real_device_server import RealDeviceServer
-
-
-class Device:
-    """D-40처럼 엮은 단말기 한 대. restart()는 같은 DB로 부품을 새로 만든다(재부팅)."""
-
-    def __init__(self, db_path, server: RealDeviceServer) -> None:
-        self.db_path = db_path
-        self.server = server
-        initialize_database(db_path, SCHEMA_PATH)
-        self.connect = SqliteConnector(db_path)
-        self._build()
-
-    def _build(self) -> None:
-        holder: dict[str, DeviceIdentityStore] = {}
-        self.api = ServerApiClient("http://server.test", token_provider=lambda: holder["identity"].token,
-                                   transport=httpx.MockTransport(self.server.handle))
-        self.identity = holder["identity"] = DeviceIdentityStore(self.connect, self.api, device_name="단말기-시험")
-        self.settings = DeviceSettingsView(self.connect)
-        self.identity.ensure_identity()
-        self.monitor = ConnectionMonitor(self.settings, self.api, self.identity, interval_s=60.0)
-
-    def restart(self) -> None:
-        self.api.close()
-        self._build()
-
-    def check(self, times: int = 1):
-        for _ in range(times):
-            self.monitor._check_once()
-        return self.monitor.current()
-
-    def close(self) -> None:
-        self.api.close()
 
 
 @pytest.fixture
 def server(tmp_path):
     s = RealDeviceServer(tmp_path / "server.sqlite3", server_db_version=7, stale_warning_days=30)
     yield s
-    s.close()
-    errors = [r for r in s.responses if r[2] >= 500]
-    assert not errors, f"서버가 5xx로 답했습니다(예외가 응답으로 삼켜졌을 수 있음): {errors}"
+    s.close()                       # 서버가 5xx로 답했으면(예외가 응답으로 삼켜졌으면) 여기서 실패한다
 
 
 @pytest.fixture
@@ -76,14 +35,6 @@ def device(tmp_path, server):
 def server_holds(server: RealDeviceServer, token: str | None) -> bool:
     """서버가 이 토큰을 단말기의 현재 토큰으로 기억하는지. 실제 서버는 토큰 원문이 아니라 해시만 저장한다."""
     return token is not None and server.only_device().device_token_hash == hash_credential(token)
-
-
-def approved(device: Device) -> None:
-    """등록 → 관리자 승인 → 토큰 수령까지 마친다."""
-    device.check()
-    device.server.approve(access_level=2)
-    link = device.check()
-    assert link.device_status is DeviceStatus.ACTIVE
 
 
 # ---------------------------------------------------------------- 등록·승인 (5.5절)
