@@ -1,0 +1,116 @@
+"""Extract the key facts used by answer-agreement checks (design §4.9)."""
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass
+from collections.abc import Mapping
+
+from ondevice_rag.ragcore.safe.numeric_fact_extractor import NumericFact, NumericFactExtractor
+
+
+_NO_ANSWER = (
+    # Match only the design document's explicit abstention wording.
+    re.compile(r"찾을\s*수\s*없습니다", re.IGNORECASE),
+)
+_STEP_LINE = re.compile(
+    r"^\s*(?:(?P<number>\d{1,2}[.)、])|(?P<bullet>[-*•●▪]))\s+(?P<body>.+?)\s*$",
+    re.MULTILINE,
+)
+_STEP_VERBS = (
+    "정지", "차단", "확인", "분리", "교체", "점검", "잠금", "해제", "개방", "폐쇄",
+    "조정", "측정", "기록", "연결", "분해", "설치", "제거", "청소", "보정", "재시작",
+    "가동", "중지", "시동", "정비", "검사", "배출", "충전", "윤활", "조립",
+    "stop", "isolate", "verify", "check", "disconnect", "replace", "inspect", "lock",
+    "unlock", "open", "close", "adjust", "measure", "record", "connect", "remove",
+    "clean", "calibrate", "restart", "start", "shutdown", "drain", "fill", "lubricate",
+    "install", "assemble",
+)
+
+
+@dataclass(frozen=True)
+class KeyFacts:
+    numeric_facts: tuple[NumericFact, ...]
+    step_numbers: tuple[str, ...]
+    equipment_names: tuple[str, ...]
+    procedure_verbs: tuple[str, ...]
+    cannot_answer: bool
+    measurement_targets: tuple[str, ...]
+
+
+class KeyFactExtractor:
+    """Extract measurements, equipment names, procedure order and refusal state."""
+
+    def __init__(
+        self,
+        *,
+        equipment_dictionary: Mapping[str, object] | None = None,
+        measured_terms=None,
+        qualifier_groups=None,
+    ) -> None:
+        self.numeric_extractor = NumericFactExtractor(
+            known_terms=measured_terms,
+            qualifier_groups=qualifier_groups,
+        )
+        self._equipment_patterns: list[tuple[str, re.Pattern[str]]] = []
+        for official, entry in (equipment_dictionary or {}).items():
+            aliases = entry.get("aliases", []) if isinstance(entry, dict) else entry
+            if aliases is None:
+                aliases = []
+            if isinstance(aliases, str):
+                aliases = [aliases]
+            for alias in (str(official), *(str(item) for item in aliases)):
+                if not alias:
+                    continue
+                if re.search(r"[A-Za-z0-9]", alias):
+                    expression = (
+                        r"(?<![A-Za-z0-9_-])" + re.escape(alias) +
+                        r"(?![A-Za-z0-9_-])"
+                    )
+                else:
+                    expression = re.escape(alias)
+                self._equipment_patterns.append(
+                    (str(official), re.compile(expression, re.IGNORECASE))
+                )
+
+    @staticmethod
+    def _step_verb(step: str) -> str | None:
+        lowered = step.casefold()
+        matches = []
+        for verb in _STEP_VERBS:
+            position = lowered.find(verb.casefold())
+            if position >= 0:
+                matches.append((position, -len(verb), verb.casefold()))
+        return min(matches)[2] if matches else None
+
+    def extract(self, answer_text: str) -> KeyFacts:
+        if not isinstance(answer_text, str):
+            raise TypeError("answer_text must be a string")
+        text = unicodedata.normalize("NFC", answer_text)
+
+        targets = self.numeric_extractor.discover_evidence_terms([text])
+        numeric = tuple(self.numeric_extractor.extract_facts(text, targets))
+        equipment = {
+            official
+            for official, pattern in self._equipment_patterns
+            if pattern.search(text)
+        }
+
+        numbered_steps: list[str] = []
+        procedure_verbs: list[str] = []
+        for match in _STEP_LINE.finditer(text):
+            number = match.group("number")
+            numbered_steps.append(number[:-1] if number else match.group("bullet") or "")
+            verb = self._step_verb(match.group("body"))
+            if verb is not None:
+                procedure_verbs.append(verb)
+
+        cannot_answer = any(pattern.search(text) for pattern in _NO_ANSWER)
+        return KeyFacts(
+            numeric_facts=numeric,
+            step_numbers=tuple(numbered_steps),
+            equipment_names=tuple(sorted(equipment)),
+            procedure_verbs=tuple(procedure_verbs),
+            cannot_answer=cannot_answer,
+            measurement_targets=tuple(targets),
+        )

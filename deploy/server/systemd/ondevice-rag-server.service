@@ -1,0 +1,35 @@
+# Server management/API process. Ollama is wanted but not required: the API and
+# administrator functions remain available while the local model service is offline.
+[Unit]
+Description=Ten-Ten On-Device RAG management server
+Documentation=file:///opt/ondevice-rag/deploy/server/README.md
+After=network-online.target ollama.service
+Wants=network-online.target ollama.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=ondevice-rag
+Group=ondevice-rag
+WorkingDirectory=/opt/ondevice-rag
+Environment=PYTHONPATH=/opt/ondevice-rag
+Environment=PYTHONUNBUFFERED=1
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=ANONYMIZED_TELEMETRY=False
+CacheDirectory=ondevice-rag
+Environment=XDG_CACHE_HOME=/var/cache/ondevice-rag
+ExecStart=/opt/ondevice-rag/.venv/bin/python -m ondevice_rag.server.run
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ondevice-rag/var
+
+[Install]
+WantedBy=multi-user.target
