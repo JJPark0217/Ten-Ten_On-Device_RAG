@@ -39,15 +39,21 @@ At startup the server creates `db/`, `chroma/`, `originals/1/`, `originals/2/`, 
 
 ## Equipment identification in document filenames
 
-The server checks the document filename before falling back to extracted PDF text. To keep equipment codes distinct from version labels and other identifiers, follow these naming rules:
+The server checks the parsed document name before falling back to extracted PDF text. Uploaded PDF filenames must always follow `<문서명>_v<판>.pdf` (the version may contain dot-separated numbers, such as `v1` or `v1.2`). The upload parser removes the final `_v<판>.pdf` suffix before equipment identification.
 
-- Keep hyphens that are part of the official equipment code, for example `MEP-803A` and `PUMP-01`.
-- Use an underscore or whitespace to separate a code from a version or unit label: `MEP-803A_v1.pdf`, `MEP-803A_1호기.pdf`.
-- Use an underscore or whitespace between multiple equipment codes: `MEP-803A_PUMP-01_v1.pdf`. When more than one equipment is identified in the filename, it is classified as `공통`.
-- A Korean descriptor may be hyphenated next to the code, for example `정비-MEP-803A.pdf` or `MEP-803A-정비.pdf`.
-- Do not use ASCII hyphens to join a code to an ASCII version/number suffix or another equipment code (for example `MEP-803A-v1.pdf` or `MEP-803A-PUMP-01.pdf`). These are intentionally not parsed as filename separators because a hyphen may be part of an equipment model code.
+Use examples that follow the upload rule:
 
-When the filename does not identify an equipment, the server checks PDF text using stricter token boundaries. Embedded identifiers such as `SN_803A` or `TAG_PUMP-01` are not treated as equipment names.
+- `MEP-803A_v1.pdf`
+- `MEP-803A_1호기_v1.pdf`
+- `정비-MEP-803A_v1.pdf`
+- `MEP-803A-정비_v1.pdf`
+- `MEP-803A_PUMP-01_v1.pdf` (more than one equipment code is detected, so the document is classified as `공통`)
+
+Keep hyphens that are part of an official equipment code, such as `MEP-803A` and `PUMP-01`. Use an underscore or whitespace to separate a code from a version label, unit label, or another equipment code. A Korean descriptor may be hyphenated next to the code, as in `정비-MEP-803A_v1.pdf` or `MEP-803A-정비_v1.pdf`.
+
+The filename matcher does not treat an ASCII-alphanumeric prefix joined to the equipment code by a hyphen as a separator. For example, `maintenance-MEP-803A_v1.pdf` and `2026-11-17-MEP-803A_v1.pdf` do not identify `MEP-803A` from the filename; use `maintenance_MEP-803A_v1.pdf` or `2026-11-17_MEP-803A_v1.pdf` instead. This avoids treating arbitrary identifier suffixes as equipment aliases.
+
+Filename and PDF-body matching intentionally use different boundaries. In a parsed filename, an underscore separates tokens, so `SN_803A_v1.pdf` can be identified as `MEP-803A` through the `803A` alias. In PDF text, identifiers such as `SN_803A` and `TAG_PUMP-01` remain intact and are not treated as equipment names.
 
 ## Self-signed certificate (A-03)
 

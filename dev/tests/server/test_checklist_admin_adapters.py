@@ -442,10 +442,23 @@ def test_equipment_resolver_prefers_filename_then_uses_body_as_fallback():
     assert resolve("MEP-803A-PUMP-01.pdf", ["unrelated body"]) == "공통"
     assert resolve("X-803A.pdf", ["unrelated body"]) == "공통"
 
+    # The filename resolver receives doc_name after the required _v<version>.pdf suffix is removed.
+    # In filenames, "_" is a delimiter, so the short equipment alias is recognized.
+    assert resolve("SN_803A", ["unrelated text"]) == "MEP-803A"
+
+    # ASCII-alphanumeric prefixes joined with "-" are not filename boundaries.
+    # Use "_" when a prefix must be included in the document name.
+    assert resolve("maintenance-MEP-803A", ["PUMP-01 occurs in the body"]) == "PUMP-01"
+    assert resolve("2026-11-17-MEP-803A", ["PUMP-01 occurs in the body"]) == "PUMP-01"
+    assert resolve("maintenance_MEP-803A", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("2026-11-17_MEP-803A", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+
     # PDF body matching keeps stricter boundaries to avoid matches inside identifiers.
-    assert resolve("maintenance_v1.pdf", ["SN_803A TAG_PUMP-01"]) == "공통"
-    assert resolve("maintenance_v1.pdf", [{"text": "PUMP-01 service procedure"}]) == "PUMP-01"
-    assert resolve("803A-REV_v1.pdf", ["PUMP-01 service procedure"]) == "PUMP-01"
+    assert resolve("maintenance_v1", ["SN_803A"]) == "공통"
+    assert resolve("maintenance_v1", ["TAG_PUMP-01"]) == "공통"
+    assert resolve("maintenance_v1", ["803A-정비 PUMP-01 점검"]) == "PUMP-01"
+    assert resolve("maintenance_v1", [{"text": "PUMP-01 service procedure"}]) == "PUMP-01"
+    assert resolve("803A-REV_v1", ["PUMP-01 service procedure"]) == "PUMP-01"
 
 
 def test_ollama_readiness_retries_without_failing_the_api_startup(monkeypatch):
