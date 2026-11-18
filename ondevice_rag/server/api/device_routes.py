@@ -57,7 +57,7 @@ chunk 내려받기(I-09): endpoint는 DeviceEndpoint.SYNC. 인증 → DB 경로�
 받아 인증 뒤에 직접 읽는다(int로 선언하면 FastAPI가 인증 전에 기본 형식 422를 낸다). doc_id(ASCII 숫자, 1~2**63-1)와 offset(0 이상)·limit(1 이상, 둘 다
 필수)의 오류는 422 INVALID_INPUT이다. 한 번에 보내는 chunk 수는 서버 상한(1000)으로 줄이며 거절하지 않는다(S-34). 응답은 encode_page_gzip의
 본문에 Content-Encoding: gzip·Content-Type: application/json·Cache-Control: no-store를 붙인다(ISS-021: 단말기는 이 헤더가 있을 때만 읽는다).
-줄 수 없는 문서(없음·PROCESSING·DELETING·단말기 등급 밖)는 사유를 구분하지 않고 404 NOT_FOUND 하나다(ChunkNotAvailable, 설계서 12장 37번).
+줄 수 없는 문서(없음·PROCESSING·DELETING·단말기 등급 밖)는 사유를 구분하지 않고 404 NOT_FOUND 하나다(ChunkNotAvailable, 설계서 12장 40번).
 DeviceNotRegistered는 401 TOKEN_INVALID, DeviceSuspended는 403 DEVICE_SUSPENDED, DB 잠금(SYNC_CHUNK_DB_WAIT_S)·database_path·vector_store 없음은
 {"detail": …} 503이다. ChunkDataInvalid(저장된 chunk가 전송 약속 위반, S-34가 error 로그)·Vector DB 오류·ValueError·RuntimeError는 500이다(ValueError는
 요청 값이 아니라 DB 데이터 이상이다. 요청 값은 이미 이 라우트가 검사했다). 요청마다 새 연결을 열고 닫으며 읽기 전용이다.
