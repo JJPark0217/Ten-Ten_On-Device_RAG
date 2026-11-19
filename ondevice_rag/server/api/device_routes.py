@@ -354,7 +354,14 @@ def device_heartbeat(request: Request) -> Any:
     다시 판정하지 않는다. 인증 뒤에 단말기 레코드가 사라졌으면 404가 아니라 401 TOKEN_INVALID다. 단말기는 heartbeat의
     401에서 토큰 복구 → /credential 404 → 재등록으로 간다. 5초마다 오므로 성공 로그를 남기지 않는다.
     """
-    device = authenticate_device(request, DeviceEndpoint.HEARTBEAT)
+    try:
+        # 인증도 기록·계산과 같이 짧게만 기다린다(ISS-175). 기본 연결은 10초까지 기다려 단말기 제한 시간을 넘긴다.
+        device = authenticate_device(request, DeviceEndpoint.HEARTBEAT, db_wait_s=HEARTBEAT_DB_WAIT_S)
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.debug("heartbeat 인증을 DB 잠금 때문에 처리하지 못했습니다")
+        raise HTTPException(status_code=503, detail="서버가 바빠 연결 확인을 처리하지 못했습니다.") from None
     if isinstance(device, JSONResponse):
         return device
     db_path = getattr(request.app.state, "database_path", None)

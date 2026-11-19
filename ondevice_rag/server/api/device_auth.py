@@ -40,6 +40,7 @@ from ondevice_rag.server.devices.device_token_verifier import (
     DeviceEndpoint,
     DeviceSuspended,
     DeviceTokenInvalid,
+    PerRequestDeviceTokenVerifier,
 )
 
 _AUTH_ERROR_CODES = (ErrorCode.TOKEN_INVALID, ErrorCode.DEVICE_SUSPENDED)
@@ -81,8 +82,11 @@ def bearer_token(request: Request) -> str | None:
     return token or None
 
 
-def authenticate_device(request: Request, endpoint: DeviceEndpoint) -> Any:
-    """단말기를 확인한다. 성공하면 단말기 정보, 실패하면 오류 응답(JSONResponse)을 돌려준다."""
+def authenticate_device(request: Request, endpoint: DeviceEndpoint, *, db_wait_s: float | None = None) -> Any:
+    """단말기를 확인한다. 성공하면 단말기 정보, 실패하면 오류 응답(JSONResponse)을 돌려준다.
+
+    db_wait_s는 인증 때 DB 잠금을 기다리는 시간(초)이다. PerRequestDeviceTokenVerifier에만 전달하며(다른 인증기는
+    인자를 받지 않는다) 기다리다 포기한 sqlite3.OperationalError는 그대로 올라간다(ISS-175)."""
     verifier = getattr(request.app.state, "device_token_verifier", None)
     if verifier is None:
         raise HTTPException(status_code=503, detail="단말기 인증이 준비되지 않았습니다.")
@@ -90,7 +94,10 @@ def authenticate_device(request: Request, endpoint: DeviceEndpoint) -> Any:
     if token is None:
         return _auth_error(ErrorCode.TOKEN_INVALID, "단말기 토큰이 없습니다.")
     try:
-        device = verifier.authenticate(token, endpoint)
+        if db_wait_s is not None and isinstance(verifier, PerRequestDeviceTokenVerifier):
+            device = verifier.authenticate(token, endpoint, db_wait_s=db_wait_s)
+        else:
+            device = verifier.authenticate(token, endpoint)
     except DeviceTokenInvalid:
         return _auth_error(ErrorCode.TOKEN_INVALID)
     except DeviceSuspended:
