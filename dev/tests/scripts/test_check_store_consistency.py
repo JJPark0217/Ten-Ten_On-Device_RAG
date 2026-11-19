@@ -133,7 +133,7 @@ def test_단말기_전체_재동기화_중_STAGED는_엄격하면_불일치_허�
 
 
 def make_chroma(chroma_dir: Path, collections: dict[str, list]):
-    import chromadb
+    chromadb = pytest.importorskip("chromadb")   # 없는 환경에서는 건너뛴다(ISS-165)
 
     client = chromadb.PersistentClient(path=str(chroma_dir))
     for name, doc_ids in collections.items():

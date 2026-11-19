@@ -28,6 +28,7 @@ from ondevice_rag.server.api import device_auth, device_routes  # noqa: E402
 from ondevice_rag.server.api.device_routes import HEARTBEAT_DB_WAIT_S, router  # noqa: E402
 from ondevice_rag.server.devices.device_registry_service import DeviceRegistryService  # noqa: E402
 from ondevice_rag.server.devices.device_token_verifier import (  # noqa: E402
+    DeviceEndpoint,
     DeviceIdentity,
     PerRequestDeviceTokenVerifier,
 )
@@ -388,6 +389,62 @@ def test_db_lock_errors_become_503(env, code):
     assert all(c.closed for c in env.opened)
 
 
+def test_heartbeat_auth_waits_only_the_short_time_for_the_db_lock(env, monkeypatch):
+    """ISS-175: 인증 연결도 heartbeat 대기(0.5초)만 기다린다. 다른 라우트는 기본 연결 설정 그대로다."""
+    seen: list[int] = []
+    original = PerRequestDeviceTokenVerifier.authenticate
+
+    def spy(self, token, endpoint, *, db_wait_s=None):
+        seen.append(db_wait_s)
+        return original(self, token, endpoint, db_wait_s=db_wait_s)
+
+    monkeypatch.setattr(PerRequestDeviceTokenVerifier, "authenticate", spy)
+    assert env.heartbeat(env.active()).status_code == 200
+    assert seen == [HEARTBEAT_DB_WAIT_S]
+
+
+def test_verifier_sets_busy_timeout_only_when_asked():
+    connections = []
+
+    class Conn:
+        def __init__(self):
+            self.executed, self.closed = [], False
+            self.in_transaction = False
+
+        def execute(self, sql, *args):
+            self.executed.append(sql)
+            raise RuntimeError("stop")  # 이후 단계는 보지 않는다
+
+        def close(self):
+            self.closed = True
+
+    def connect():
+        connections.append(Conn())
+        return connections[-1]
+
+    verifier = PerRequestDeviceTokenVerifier(connect)
+    with pytest.raises(RuntimeError):
+        verifier.authenticate("t", DeviceEndpoint.HEARTBEAT, db_wait_s=0.5)
+    assert connections[0].executed == ["PRAGMA busy_timeout = 500"] and connections[0].closed
+
+
+def test_db_lock_while_authenticating_heartbeat_is_503(env):
+    token = env.active()
+
+    def busy_connect():
+        raise _busy_error()
+
+    env.app.state.device_token_verifier = PerRequestDeviceTokenVerifier(busy_connect)
+    response = env.heartbeat(token)
+    assert response.status_code == 503 and response.json()["detail"]
+
+
+def _busy_error():
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    return error
+
+
 def test_other_operational_errors_are_500(env):
     token = env.active()
     error = sqlite3.OperationalError("disk I/O error")
@@ -397,6 +454,41 @@ def test_other_operational_errors_are_500(env):
     error = sqlite3.OperationalError("no errorcode attribute")
     env.fail_on_begin = error
     assert env.heartbeat(token).status_code == 500
+
+
+def test_non_busy_error_while_authenticating_heartbeat_is_500(env):
+    """인증 연결을 여는 중의 BUSY가 아닌 오류는 503으로 숨기지 않고 500이다."""
+    token = env.active()
+
+    def broken_connect():
+        error = sqlite3.OperationalError("disk I/O error")
+        error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        raise error
+
+    env.app.state.device_token_verifier = PerRequestDeviceTokenVerifier(broken_connect)
+    assert env.heartbeat(token).status_code == 500
+
+
+def test_verifier_does_not_touch_busy_timeout_without_db_wait(env):
+    executed = []
+
+    class Spy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args):
+            executed.append(sql)
+            return self._inner.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    token = env.active()
+    verifier = PerRequestDeviceTokenVerifier(lambda: Spy(env._raw_connect()))
+    verifier.authenticate(token, DeviceEndpoint.HEARTBEAT)
+    assert not any("busy_timeout" in sql for sql in executed)
+    verifier.authenticate(token, DeviceEndpoint.HEARTBEAT, db_wait_s=0.5)
+    assert "PRAGMA busy_timeout = 500" in executed
 
 
 def test_lock_wait_logs_at_debug_not_warning(env, caplog):

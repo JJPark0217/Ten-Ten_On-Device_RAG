@@ -269,6 +269,12 @@ def test_authentication_comes_before_body_validation(env):
     env.active()
     _assert_error(env.client.post(api_paths.SYNC_PLAN, json={"junk": 1}), 401, ErrorCode.TOKEN_INVALID)
     _assert_error(env.client.post(api_paths.SYNC_PLAN, content=b"{broken"), 401, ErrorCode.TOKEN_INVALID)
+    # FastAPI 판과 무관하게(0.115는 본문을 먼저 해석했다, ISS-165 ②) 깨진 JSON·JSON 아닌 본문도 인증이 먼저다
+    broken = {"content": b"{broken", "headers": {"content-type": "application/json"}}
+    _assert_error(env.client.post(api_paths.SYNC_PLAN, **broken), 401, ErrorCode.TOKEN_INVALID)
+    _assert_error(env.client.post(api_paths.SYNC_PLAN, content=bytes([0xFF, 0xFE]), headers=broken["headers"]),
+                  401, ErrorCode.TOKEN_INVALID)
+    _assert_error(env.client.post(api_paths.QUERIES, **broken), 401, ErrorCode.TOKEN_INVALID)
 
 
 def test_missing_database_path_is_503(env):
@@ -329,6 +335,30 @@ def test_bad_body_is_422_without_opening_a_connection(env, body):
     response = env.client.post(api_paths.SYNC_PLAN, json=body, headers={"Authorization": f"Bearer {token}"})
     _assert_error(response, 422, ErrorCode.INVALID_INPUT)
     assert env.opened == []
+
+
+def test_very_deeply_nested_json_is_401_without_token_and_422_with_it(env):
+    """깊은 중첩은 json.loads가 RecursionError를 낸다. 인증 전에 500이 되지 않고 인증이 먼저다."""
+    token = env.active()
+    deep = b"[" * 200_000
+    headers = {"content-type": "application/json"}
+    _assert_error(env.client.post(api_paths.SYNC_PLAN, content=deep, headers=headers), 401, ErrorCode.TOKEN_INVALID)
+    response = env.client.post(api_paths.SYNC_PLAN, content=deep, headers={**headers, "Authorization": f"Bearer {token}"})
+    _assert_error(response, 422, ErrorCode.INVALID_INPUT)
+
+
+def test_json_suffix_media_type_must_be_application(env):
+    token = env.active()
+    body = b'{"db_version": 0, "doc_ids": [], "applied_level": 2, "rules_version": null, "embedding_model_id": "m"}'
+    auth = {"Authorization": f"Bearer {token}"}
+
+    def post(content_type):
+        return env.client.post(api_paths.SYNC_PLAN, content=body, headers={**auth, "content-type": content_type})
+
+    baseline = post("application/json")
+    assert baseline.status_code != 422                      # 이 본문은 형식상 올바르다
+    assert post("application/foo+json").status_code == baseline.status_code
+    _assert_error(post("text/foo+json"), 422, ErrorCode.INVALID_INPUT)
 
 
 def test_non_json_body_is_422(env):
@@ -566,9 +596,9 @@ def test_server_api_client_contract_and_sync_loop_closes(env):
 # ---------------------------------------------------------------- 라우트 등록·조립
 
 def test_route_is_registered_as_post_only_on_the_authenticated_router():
-    routes = [r for r in router.routes if getattr(r, "path", None) == api_paths.SYNC_PLAN]
+    routes = [r for r in device_routes._json_router.routes if getattr(r, "path", None) == api_paths.SYNC_PLAN]
     assert len(routes) == 1 and routes[0].methods == {"POST"}
-    assert type(routes[0]).__name__ == "APIRoute"        # _BoundedBodyRoute(본문 16KiB 상한)가 아니다
+    assert type(routes[0]).__name__ == "_JsonBodyRoute"  # 본문을 직접 읽는 라우트이고 _BoundedBodyRoute(16KiB 상한)가 아니다
 
 
 def _has_multipart() -> bool:

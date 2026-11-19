@@ -88,6 +88,7 @@ DeviceNotRegistered는 이 라우트가 인증 뒤 DB를 읽지 않아 나올 �
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from typing import Any
@@ -187,6 +188,47 @@ class _BoundedBodyRoute(APIRoute):
         return handler
 
 
+_INVALID_BODY = object()   # JSON이 아니거나 JSON이라고 밝히지 않은 본문. 어떤 모델로도 검증에 실패한다(422)
+
+
+class _JsonBodyRoute(APIRoute):
+    """인증이 있는 라우트용. 본문을 FastAPI가 해석하지 않고 JSON으로 읽어 request.state에 둔다(ISS-165 ②).
+
+    FastAPI는 판(0.115 등)에 따라 `Body(None)` 매개변수를 라우트 함수보다 먼저 해석해, 토큰 없이 깨진 JSON을 보내면 401이
+    아니라 422가 먼저 나갔다. 여기서는 해석 실패를 _INVALID_BODY로 남기기만 하고, 라우트가 인증한 뒤 `_json_body`로 꺼내
+    검증하므로 판과 무관하게 인증이 먼저다. 본문이 없으면 None, Content-Type이 JSON이 아니거나 깨졌으면 _INVALID_BODY다.
+    """
+
+    def get_route_handler(self):
+        inner = super().get_route_handler()
+
+        async def handler(request: Request) -> Response:
+            raw = await request.body()
+            body: Any = None
+            if raw:
+                content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+                # FastAPI와 같게 대분류가 application인 JSON만 받는다(text/foo+json은 받지 않는다)
+                if content_type == "application/json" or (
+                    content_type.startswith("application/") and content_type.endswith("+json")
+                ):
+                    try:
+                        body = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        # ValueError: JSON 문법 오류·UnicodeDecodeError. RecursionError: 아주 깊은 중첩(인증 전에 500이 되지 않게)
+                        body = _INVALID_BODY
+                else:
+                    body = _INVALID_BODY
+            request.state.json_body = body
+            return await inner(request)
+
+        return handler
+
+
+def _json_body(request: Request) -> Any:
+    """_JsonBodyRoute가 읽어 둔 본문. 본문이 없으면 None, 읽을 수 없으면 _INVALID_BODY."""
+    return getattr(request.state, "json_body", None)
+
+
 def _canonical_id(text: str) -> int | None:
     """정규형 십진 정수(ASCII 숫자만, 부호·공백·선행 0 없음)를 1 이상 _MAX_DOC_ID 이하로 읽는다. 아니면 None.
 
@@ -207,6 +249,8 @@ class _ChunkQuery(BaseModel):
 
 
 router = APIRouter()
+# 본문을 JSON으로 직접 읽는 인증 라우트(동기화 계획·완료 보고·질문 제출)는 여기에 단다. 파일 맨 아래에서 router에 합친다.
+_json_router = APIRouter(route_class=_JsonBodyRoute)
 # 인증 없는 라우트는 여기에 단다. 파일 맨 아래에서 router에 합친다(include_router가 라우트 종류를 그대로 옮긴다).
 _open_router = APIRouter(route_class=_BoundedBodyRoute)
 
@@ -354,7 +398,14 @@ def device_heartbeat(request: Request) -> Any:
     다시 판정하지 않는다. 인증 뒤에 단말기 레코드가 사라졌으면 404가 아니라 401 TOKEN_INVALID다. 단말기는 heartbeat의
     401에서 토큰 복구 → /credential 404 → 재등록으로 간다. 5초마다 오므로 성공 로그를 남기지 않는다.
     """
-    device = authenticate_device(request, DeviceEndpoint.HEARTBEAT)
+    try:
+        # 인증도 기록·계산과 같이 짧게만 기다린다(ISS-175). 기본 연결은 10초까지 기다려 단말기 제한 시간을 넘긴다.
+        device = authenticate_device(request, DeviceEndpoint.HEARTBEAT, db_wait_s=HEARTBEAT_DB_WAIT_S)
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.debug("heartbeat 인증을 DB 잠금 때문에 처리하지 못했습니다")
+        raise HTTPException(status_code=503, detail="서버가 바빠 연결 확인을 처리하지 못했습니다.") from None
     if isinstance(device, JSONResponse):
         return device
     db_path = getattr(request.app.state, "database_path", None)
@@ -384,7 +435,7 @@ def device_heartbeat(request: Request) -> Any:
     return JSONResponse(reply.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
 
-@router.post(
+@_json_router.post(
     api_paths.SYNC_PLAN,
     response_model=SyncPlan,
     responses={
@@ -394,7 +445,7 @@ def device_heartbeat(request: Request) -> Any:
         503: {"description": "서버 임베딩 모델 설정 없음·DB 잠금 대기 초과·서버 조립 전. {detail}"},
     },
 )
-def request_sync_plan(request: Request, body: Any = Body(None)) -> Any:
+def request_sync_plan(request: Request) -> Any:
     """동기화 계획 요청(I-08). 단말기가 가진 문서 목록과 서버의 목표 목록을 대조한 계획을 돌려준다(상세설계서 5.7절).
 
     계산은 모두 SyncPlanner.plan_for(S-33)가 한다. 본문은 인증한 뒤에 검사하며, 그 검사 try는 model_validate 한 줄만 감싼다(plan_for
@@ -410,7 +461,7 @@ def request_sync_plan(request: Request, body: Any = Body(None)) -> Any:
     if db_path is None:
         raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
     try:
-        report = SyncPlanRequest.model_validate(body)
+        report = SyncPlanRequest.model_validate(_json_body(request))
     except ValidationError as exc:
         return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
     connection = None
@@ -545,7 +596,7 @@ def download_rules(version: str, request: Request) -> Any:
     return JSONResponse(bundle.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
 
-@router.post(
+@_json_router.post(
     api_paths.SYNC_COMPLETE,
     status_code=204,
     responses={
@@ -555,7 +606,7 @@ def download_rules(version: str, request: Request) -> Any:
         503: {"description": "DB 잠금 대기 초과 또는 서버 조립 전. {detail}"},
     },
 )
-def report_sync_complete(request: Request, body: Any = Body(None)) -> Response:
+def report_sync_complete(request: Request) -> Response:
     """동기화 완료 보고(I-11). wiped=true면 사용 중지 단말기의 전체 삭제 완료 보고다.
 
     endpoint(WIPE_REPORT/SYNC_REPORT)가 본문의 wiped에 달려 있어 본문을 먼저 검사하고 인증한다. 그래서 토큰도 틀리고
@@ -568,7 +619,7 @@ def report_sync_complete(request: Request, body: Any = Body(None)) -> Response:
     못 보내면 단말기가 다시 보낸다(wiped=false는 보류 보고 재전송, wiped=true는 heartbeat의 삭제 지시로 다시 지우고 보고).
     """
     try:
-        payload = SyncCompleteRequest.model_validate(body)
+        payload = SyncCompleteRequest.model_validate(_json_body(request))
     except ValidationError as exc:
         return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
     device = authenticate_device(
@@ -603,8 +654,8 @@ def report_sync_complete(request: Request, body: Any = Body(None)) -> Response:
     return Response(status_code=204)
 
 
-@router.post(api_paths.QUERIES, status_code=202, response_model=QuerySubmitResponse)
-def submit_query(request: Request, body: Any = Body(None)) -> Any:
+@_json_router.post(api_paths.QUERIES, status_code=202, response_model=QuerySubmitResponse)
+def submit_query(request: Request) -> Any:
     """질문 제출(I-05). 처리는 질의 처리 풀이 하고, 여기서는 job_id만 돌려준다.
 
     본문(QuerySubmitRequest)은 인증한 뒤에 검사한다. FastAPI가 먼저 검사하면 토큰 없는 요청에도 검증 상세를 준다.
@@ -614,7 +665,7 @@ def submit_query(request: Request, body: Any = Body(None)) -> Any:
         return device
     board = _job_board(request)
     try:
-        payload = QuerySubmitRequest.model_validate(body)
+        payload = QuerySubmitRequest.model_validate(_json_body(request))
     except ValidationError as exc:
         return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
     try:
@@ -654,3 +705,4 @@ def cancel_query_job(job_id: str, request: Request) -> Response:
 
 
 router.include_router(_open_router)
+router.include_router(_json_router)

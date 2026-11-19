@@ -521,10 +521,10 @@ def test_lock_wait_logs_warning_without_secrets(env, caplog):
 # ---------------------------------------------------------------- 라우트 등록
 
 def test_route_is_post_only_and_not_in_the_open_body_limited_router():
-    routes = [r for r in router.routes if getattr(r, "path", None) == api_paths.SYNC_COMPLETE]
+    routes = [r for r in device_routes._json_router.routes if getattr(r, "path", None) == api_paths.SYNC_COMPLETE]
     assert len(routes) == 1
     assert routes[0].methods == {"POST"} and routes[0].status_code == 204
-    assert type(routes[0]).__name__ == "APIRoute"             # _BoundedBodyRoute(본문 16KiB 상한)가 아니다
+    assert type(routes[0]).__name__ == "_JsonBodyRoute"       # 본문을 직접 읽는 라우트이고 _BoundedBodyRoute(16KiB 상한)가 아니다
 
 
 def test_large_authenticated_body_is_not_cut_off_by_open_route_limit(env):
