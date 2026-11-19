@@ -57,6 +57,11 @@ BACKOFF_FROM_FAILURES = 3
 BACKOFF_BASE_S = 60.0
 BACKOFF_MAX_S = 3600.0
 
+# 전체 삭제 지시 보존(ISS-173): 지시 번호를 device_settings에 이 key로 저장하고, 완료 보고가 성공하면 지운다.
+# LocalIndexSwitcher.wipe_all의 삭제 key 목록에 없으므로 삭제가 끝나도 남는다. 0은 번호 없는(또는 읽을 수 없는) 지시
+WIPE_PENDING_KEY = "wipe_pending_seq"
+_UNLOADED = object()   # 저장값을 아직 읽지 않았다는 표시(None은 '저장된 지시 없음')
+
 
 class SyncStage(str, Enum):
     """동기화 진행 단계(6.5절 단계 번호). 화면이 단계 문구를 고르는 데 쓴다."""
@@ -276,12 +281,15 @@ class DeviceSyncAgent:
     잠금). 같은 데이터 폴더를 쓰는 프로세스는 하나다. 시작 순서(2.3절)의 discard·purge·check_integrity는 워커 시작 전에 끝난다.
 
     연결 주기(run_connected_cycle. 6.5절 1~3·10단계와 가드, 4~9단계는 sync_database):
-        - 가드: PENDING이면 안 함. 오프라인 모드 고정이면 wipe를 포함해 아무것도 안 함(고정 중에는 서버와 통신하지 않는다.
-          고정 중 사용 중지는 고정을 풀고 처음 연결될 때 반영된다). 연결이 끊겼으면 안 함. SUSPENDED면 wipe_required일 때
-          2단계만. sync_database는 이 확인을 다시 하지 않는다. 단계 사이마다 고정·연결을 다시 보고 바뀌었으면 멈춘다
+        - 가드: PENDING이면 안 함. 저장된 삭제 지시(WIPE_PENDING_KEY)가 있으면 오프라인 모드 고정·끊김·토큰 거절이어도 2단계의
+          삭제는 한다(ISS-173. 지시는 heartbeat가 알린 순간 연결 알림에서 저장한다). 그 밖에는 오프라인 모드 고정이면 아무것도
+          안 함(고정 중에는 서버와 통신하지 않는다). 연결이 끊겼으면 안 함. SUSPENDED면 2단계만. sync_database는 이 확인을
+          다시 하지 않는다. 단계 사이마다 고정·연결을 다시 보고 바뀌었으면 멈춘다
           (진행 중인 sync_database는 끊지 않는다).
         - 2단계: switcher.wipe_all()(index_lock은 잡지 않는다. wipe_all이 직접 잡는다) → 정상 반환 뒤에만 wiped=true 완료 보고.
-          실패하면 보고하지 않는다. wipe 뒤에는 보내지 못한 완료 보고를 버리고 백오프를 0으로 돌리며, 주기를 끝낸다.
+          실패하면 보고하지 않는다. 보고할 수 없는 상태(고정·끊김·토큰 거절)면 지우기만 하고 보고는 미룬다. 보고가 성공해야
+          저장된 지시를 지운다(서버는 재승인해도 지시를 거두지 않고 삭제 완료 보고를 받아야 거둔다). PENDING이면 저장된
+          지시도 처리하지 않고, 승인된 뒤 첫 주기에 지운다. wipe 뒤에는 보내지 못한 완료 보고를 버리고 백오프를 0으로 돌리며, 주기를 끝낸다.
           wipe도 이 클래스의 내부 잠금 안에서 한다. 보고 직후 다음 heartbeat 전에 같은 삭제가 한 번 더 돌 수 있으나 지울 것이
           없어 바로 끝나고 보고는 멱등이다.
         - 보내지 못한 완료 보고가 있으면 가드를 통과한 모든 주기에서 4~9단계 앞에 flush_pending_report를 부른다.
@@ -359,6 +367,10 @@ class DeviceSyncAgent:
         self._consecutive_failures = 0     # 자동 동기화 연속 실패(백오프). 메모리에만 둔다
         self._next_auto_at: float | None = None   # 이 clock() 시각 전에는 자동 4~9단계를 건너뛴다
         self._settle_until: float | None = None   # 이 clock() 시각 전에는 link.sync_required를 무시한다
+        # 전체 삭제 지시 보존(ISS-173). 저장값(WIPE_PENDING_KEY)은 연결 알림 스레드와 워커가 함께 만지므로 _wipe_lock으로 지킨다
+        self._wipe_lock = threading.Lock()
+        self._wipe_pending: object = _UNLOADED    # 저장값의 사본: int(지시 번호, 0은 번호 없음) | None | _UNLOADED
+        self._wiped_seq: int | None = None        # 이 프로세스에서 wipe_all이 끝난 지시 번호(보고만 남은 지시의 재삭제를 건너뜀)
 
     # ------------------------------------------------------------ 진행률(D-23)
 
@@ -448,6 +460,11 @@ class DeviceSyncAgent:
         변경이 기다리므로 다른 일은 하지 않는다."""
         if self._stop.is_set():
             return
+        try:
+            # 연결이 끊기면 LinkStatus가 지시를 잊으므로, 본 지시는 여기서 바로 저장한다(ISS-173). 짧은 쓰기 한 번이다
+            self._track_wipe_pending(new)
+        except Exception:   # noqa: BLE001 - 저장하지 못해도 알림은 계속한다. 다음 주기 시작에서 다시 시도한다
+            logger.exception("전체 삭제 지시를 저장하지 못했습니다")
         if not old.reachable and new.reachable:
             self.request(SyncTrigger.RECONNECTED)
         if not old.sync_required and new.sync_required:
@@ -484,9 +501,13 @@ class DeviceSyncAgent:
         """트리거 없이 깨어났을 때 주기를 돌 조건(주기 확인). catalog_damaged는 조건이 아니다(클래스 docstring)."""
         assert self._monitor is not None
         link = self._monitor.current()
+        pending = self._wipe_pending_value()
         return bool(
             (link.sync_required and not self._settling())
             or link.wipe_required
+            # 저장된 삭제 지시: 아직 지우지 않았거나, 지웠고 보고할 수 있는 상태일 때. 지우고 보고만 남았는데 보고할 수
+            # 없으면(끊김·토큰 거절) 30초마다 깨어도 할 일이 없으므로 뺀다(고정은 주기의 가드가 본다)
+            or (pending is not None and (self._wiped_seq != pending or (link.reachable and not link.token_rejected)))
             or link.results_ready
             or self.has_pending_report
             # 첫 연결 동기화는 ACTIVE에서만 할 수 있다. 승인 전·사용 중지로 시작하면 가드가 매번 건너뛰어 이 조건이
@@ -511,15 +532,22 @@ class DeviceSyncAgent:
         status = link.device_status
         if status == DeviceStatus.PENDING:
             return self._skip("pending")
-        if view.offline_locked:
-            return self._skip("offline_locked")
-        if not link.reachable:
-            return self._skip("unreachable")
-        if link.token_rejected:   # 서버가 토큰을 거절 중이다. 요청이 모두 401이므로 연결 모니터가 새 토큰을 받을 때까지 쉰다
-            return self._skip("token_rejected")
-        # --- 2 전체 삭제. 하면 주기 끝
-        if link.wipe_required:
-            return self._wipe(link.wipe_seq)
+        # --- 2 전체 삭제(ISS-173). 저장된 지시가 있으면 고정·끊김·토큰 거절과 무관하게 지운다. 서버와 통신하는 완료 보고만
+        # 그런 상태가 풀릴 때까지 미룬다. 하면 주기 끝
+        pending = self._track_wipe_pending(link)
+        locked = view.offline_locked
+        if locked:
+            blocked = "offline_locked"
+        elif not link.reachable:
+            blocked = "unreachable"
+        elif link.token_rejected:   # 서버가 토큰을 거절 중이다. 요청이 모두 401이므로 연결 모니터가 새 토큰을 받을 때까지 쉰다
+            blocked = "token_rejected"
+        else:
+            blocked = None
+        if pending is not None:
+            return self._wipe(pending, blocked)
+        if blocked is not None:
+            return self._skip(blocked)
         if status == DeviceStatus.SUSPENDED:
             return self._skip("suspended")
 
@@ -611,26 +639,96 @@ class DeviceSyncAgent:
             return "unreachable", link
         return None, link
 
-    def _wipe(self, wipe_seq: int) -> CycleResult:
-        """2단계 전체 삭제. wipe_all이 정상 반환한 뒤에만 wiped=true를 보고하며, 주기를 시작할 때 본 지시 번호
-        wipe_seq를 함께 보낸다(서버는 현재 번호와 다르거나 이미 완료된 낡은·중복 보고를 무시한다). 보고 실패는 WARNING만(서버가
-        wipe_required를 유지하므로 다음 주기에 wipe_all이 다시 돌고, 지울 것이 없어 바로 끝난 뒤 다시 보고한다)."""
+    # ------------------------------------------------------------ 전체 삭제 지시 보존(ISS-173)
+
+    def _load_wipe_pending(self) -> int | None:
+        """저장된 삭제 지시 번호를 읽는다(0은 번호 없음). 없으면 None. 정수가 아니거나 음수면 '번호 없는 지시'(0)로 본다:
+        지울 지시가 있었는지 알 수 없으면 지우는 쪽이 안전하다. 호출 쪽이 _wipe_lock을 쥔다."""
+        if self._wipe_pending is _UNLOADED:
+            with self._connect() as conn:
+                text = self._settings.get(conn, WIPE_PENDING_KEY)
+            value: int | None
+            if text is None:
+                value = None
+            else:
+                try:
+                    value = max(int(text), 0)
+                except ValueError:
+                    logger.warning("device_settings[%r]=%r를 읽을 수 없어 번호 없는 삭제 지시로 봅니다", WIPE_PENDING_KEY, text)
+                    value = 0
+            self._wipe_pending = value
+        return self._wipe_pending   # type: ignore[return-value]
+
+    def _wipe_pending_value(self) -> int | None:
+        with self._wipe_lock:
+            return self._load_wipe_pending()
+
+    def _store_wipe_pending(self, seq: int | None) -> None:
+        """저장값을 바꾼다(None이면 지운다). 저장에 성공한 뒤에만 사본을 바꾼다. 호출 쪽이 _wipe_lock을 쥔다."""
+        with self._connect() as conn:
+            if seq is None:
+                self._settings.delete_many(conn, (WIPE_PENDING_KEY,))
+            else:
+                self._settings.set(conn, WIPE_PENDING_KEY, seq)
+        self._wipe_pending = seq
+
+    def _track_wipe_pending(self, link: LinkStatus) -> int | None:
+        """heartbeat가 알려 준 삭제 지시를 저장하고, 지금 지워야 할 지시 번호(없으면 None)를 돌려준다.
+
+        link.wipe_required가 참이면 번호를 저장한다(번호가 같으면 쓰지 않는다. 번호가 없으면 0). 저장된 지시는 link.wipe_required가
+        거짓이 돼도(연결이 끊겨 값이 사라졌거나, 낡은 link를 들고 있거나) 버리지 않는다. 지우는 것은 완료 보고가 성공했을 때
+        (_finish_wipe_pending)뿐이다. 서버는 재승인해도 wipe_required를 거두지 않고(DeviceRegistryService.approve) 삭제 완료
+        보고(wiped=true)를 받아야 0으로 바꾸므로, 거짓 값에서 지시가 거두어졌다고 추정할 근거가 없다.
+        """
+        with self._wipe_lock:
+            current = self._load_wipe_pending()
+            if link.wipe_required:
+                seq = max(link.wipe_seq, 0)
+                if current != seq:
+                    self._store_wipe_pending(seq)
+                    logger.info("전체 삭제 지시(번호 %d)를 저장했습니다", seq)
+                    current = seq
+            return current
+
+    def _finish_wipe_pending(self, seq: int) -> None:
+        """seq 지시를 끝냈으니 저장값을 지운다. 그 사이에 더 새로운 지시(다른 번호)가 저장됐으면 건드리지 않는다."""
+        with self._wipe_lock:
+            if self._load_wipe_pending() == seq:
+                self._store_wipe_pending(None)
+
+    def _wipe(self, wipe_seq: int, blocked: str | None = None) -> CycleResult:
+        """2단계 전체 삭제. 저장된 삭제 지시 번호 wipe_seq(0은 번호 없음)를 처리한다.
+
+        wipe_all은 서버와 통신하지 않으므로 blocked(오프라인 고정·끊김·토큰 거절)여도 한다. 이 프로세스에서 같은 번호로 이미
+        끝냈으면 다시 하지 않는다. 완료 보고는 wipe_all이 정상 반환한 뒤에만 하고, blocked면 미룬다(저장된 지시를 남기고
+        건너뜀 사유를 blocked로 돌려준다). 보고에 성공했을 때만 저장된 지시를 지우므로, 보고를 못 했으면 다음 주기가
+        (서버의 다음 heartbeat를 기다리지 않고) 다시 보고한다. 서버는 현재 번호와 다르거나 이미 완료된 낡은·중복 보고를
+        무시한다. 번호가 없는 지시(0)는 지우기만 하고 보고하지 않는다(보고해도 거절된다)."""
         if not self._busy.acquire(blocking=False):
             raise RuntimeError("동기화가 이미 진행 중입니다(DeviceSyncAgent는 워커 스레드 하나에서만 부릅니다)")
         try:
-            logger.info("서버의 전체 삭제 지시로 단말기의 문서·이력을 모두 지웁니다")
-            try:
-                self._switcher.wipe_all()
-            except Exception as e:   # noqa: BLE001 - 보고하지 않으면 서버가 지시를 유지한다
-                logger.error("전체 삭제에 실패해 보고하지 않습니다. 다음 주기에 다시 지웁니다: %s", e, exc_info=True)
-                return CycleResult(("wipe",), skipped_reason="wipe_failed")
-            # 지운 단말기의 이전 완료 보고·실패 기록은 의미가 없다
-            self._pending_report = None
-            self._consecutive_failures = 0
-            self._next_auto_at = None
-            if wipe_seq < 1:   # 서버가 번호 없는 삭제 지시를 보냈다. 보고해도 거절되므로 보내지 않는다
+            ran: tuple[str, ...] = ()
+            if self._wiped_seq != wipe_seq:
+                logger.info("전체 삭제 지시로 단말기의 문서·이력을 모두 지웁니다")
+                ran = ("wipe",)
+                try:
+                    self._switcher.wipe_all()
+                except Exception as e:   # noqa: BLE001 - 보고하지 않으면 서버가 지시를 유지하고, 저장된 지시도 남는다
+                    logger.error("전체 삭제에 실패해 보고하지 않습니다. 다음 주기에 다시 지웁니다: %s", e, exc_info=True)
+                    return CycleResult(ran, skipped_reason="wipe_failed")
+                self._wiped_seq = wipe_seq
+                # 지운 단말기의 이전 완료 보고·실패 기록은 의미가 없다
+                self._pending_report = None
+                self._consecutive_failures = 0
+                self._next_auto_at = None
+            if wipe_seq < 1:   # 번호 없는 삭제 지시. 보고해도 거절되므로 보내지 않고 지시를 끝낸다
                 logger.warning("전체 삭제 지시 번호(%s)가 올바르지 않아 완료를 보고하지 않습니다", wipe_seq)
-                return CycleResult(("wipe",))
+                self._finish_wipe_pending(wipe_seq)
+                self._wiped_seq = None
+                return CycleResult(ran)
+            if blocked is not None:
+                logger.info("전체 삭제는 끝났고 완료 보고는 미룹니다(%s). 연결되면 보고합니다", blocked)
+                return CycleResult(ran, skipped_reason=blocked)
             try:
                 self._api.report_sync_complete(
                     SyncCompleteRequest(
@@ -641,7 +739,10 @@ class DeviceSyncAgent:
                 logger.warning("전체 삭제 완료를 보고하지 못했습니다. 다음 주기에 다시 보고합니다: %s", e)
             else:
                 logger.info("전체 삭제를 마치고 서버에 보고했습니다")
-            return CycleResult(("wipe",))
+                self._finish_wipe_pending(wipe_seq)
+                # 보고 직후 다음 heartbeat 전까지 같은 지시가 한 번 더 올 수 있다. 그때는 다시 지운다(지울 것이 없어 바로 끝남)
+                self._wiped_seq = None
+            return CycleResult(("wipe",) if ran else ())
         finally:
             self._busy.release()
 
