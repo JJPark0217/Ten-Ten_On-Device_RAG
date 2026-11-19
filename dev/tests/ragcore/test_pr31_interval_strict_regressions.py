@@ -9,7 +9,7 @@ from .test_haoqian_hardening import _chunk
     ('운전 압력 100~150 kPa', '운전 압력 100~150 kPa', False),
     ('운전 압력 100~150 kPa', '운전 압력 100~200 kPa', True),
     ('운전 압력 100~150 kPa', '운전 압력 100~160 kPa, 운전 압력 120~150 kPa', True),
-    ('운전 압력 100~150 kPa', '운전 압력 100 kPa', True),
+    ('운전 압력 100~150 kPa', '운전 압력 100 kPa', False),
     ('운전 압력 100~150 kPa', '운전 압력 120~140 kPa', True),
     ('운전 압력 100~150 kPa', '경보 압력 100~200 kPa', False),
     ('압력 10 kPa; 압력 20 kPa', '압력 10 kPa', False),

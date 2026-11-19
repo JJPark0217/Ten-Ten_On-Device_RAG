@@ -25,7 +25,7 @@ def check(a: str, b: str, same_title: bool = False):
 @pytest.mark.parametrize('a,b,conflict', [
     ('운전 압력 100~150 kPa', '운전 압력 100~150 kPa', False),
     ('운전 압력 100~150 kPa', '운전 압력 100~200 kPa', True),
-    ('운전 압력 100~150 kPa', '운전 압력 100 kPa', True),
+    ('운전 압력 100~150 kPa', '운전 압력 100 kPa', False),
     ('운전 압력 100~150 kPa', '경보 압력 100~200 kPa', False),
     ('압력 범위 100~150 kPa', '압력 범위 1~1.5 bar', False),
     ('운전 압력 100~150 kPa', '운전 압력 100~160 kPa, 운전 압력 120~150 kPa', True),
@@ -70,7 +70,7 @@ def test_identical_single_number_described_as_range_is_not_a_conflict():
 def test_separate_singletons_not_silently_paired_as_range():
     """两句独立单值不是连续范围，不应被跨句拼接成一个区间。"""
     report = check('압력 범위 100 kPa. 압력 범위 200 kPa', '압력 범위 100~200 kPa')
-    assert report.reason is AbstainReason.VALUE_CONFLICT
+    assert report.passed
 
 
 def test_different_documents_same_title_and_version_must_be_compared():

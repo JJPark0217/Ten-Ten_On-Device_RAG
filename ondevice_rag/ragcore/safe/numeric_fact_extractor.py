@@ -56,7 +56,7 @@ _UNITS_BY_TERM = {
 }
 
 # These are defaults for direct NumericFactExtractor use. The production rule
-# bundle has the same groups; teams can extend its rules/v1.json without code
+# bundle has the same groups; teams can extend a new versioned rule bundle
 # changes. Keep measurement locations separate from operating/alarm states.
 DEFAULT_QUALIFIER_GROUPS = {
     "운전값": ("정상", "운전", "기준", "상용"),
@@ -114,9 +114,14 @@ class NumericFactExtractor:
         self.known_terms = tuple(dict.fromkeys(
             unicodedata.normalize("NFC", str(t)) for t in (known_terms or _DEFAULT_TERMS)
         ))
-        source = DEFAULT_QUALIFIER_GROUPS if qualifier_groups is None else qualifier_groups
-        if not isinstance(source, Mapping):
+        if qualifier_groups is not None and not isinstance(qualifier_groups, Mapping):
             raise ValueError("numeric_qualifier_groups must be an object")
+        # A partial rule update must not silently discard measurement-location
+        # distinctions (e.g. suction vs discharge).  Explicit overrides for a
+        # particular group still take precedence over the built-in synonyms.
+        source = dict(DEFAULT_QUALIFIER_GROUPS)
+        if qualifier_groups is not None:
+            source.update(qualifier_groups)
         groups = {}
         for group, synonyms in source.items():
             if not isinstance(group, str) or not isinstance(synonyms, (tuple, list)) or not all(
@@ -191,13 +196,14 @@ class NumericFactExtractor:
         # In "150 kPa에서 경보하고 100 kPa에서 운전", the post-value
         # predicate is tied to that value; it outranks preceding states.
         post_states = []
-        if re.match(r"\s*(?:에서|에|가|이|일\s*때|시)", after):
+        if re.match(r"\s*(?:에서|에\s*도달하면|가\s*되면|이\s*되면|이면|일\s*때|시)", after):
             for group, words in self.qualifier_groups.items():
                 if group in _LOCATION_GROUPS or group == "범위":
                     continue
                 for word in words:
-                    if re.search(re.escape(word), after, re.IGNORECASE):
-                        post_states.append(group)
+                    found = re.search(re.escape(word), after, re.IGNORECASE)
+                    if found:
+                        post_states.append((found.start(), group))
         locations = [m for m in matches if m[2] in _LOCATION_GROUPS]
         modifiers = [m for m in matches if m[2] not in _LOCATION_GROUPS]
         location = min(locations)[2] if locations else None
@@ -205,7 +211,14 @@ class NumericFactExtractor:
         # such as 기준 or 설정, but not a qualifier belonging to a previous value.
         state = min(modifiers, key=lambda m: (priorities.get(m[2], 2), m[0], m[1]))[2] if modifiers else "운전값"
         if post_states:
-            state = min(post_states, key=lambda g: priorities.get(g, 2))
+            # A clause can mention a *later* threshold after the current one:
+            # '100 kPa이면 정상이며 경보는 150 kPa'.  The first post-value state
+            # belongs to 100, regardless of later alarm-priority keywords.
+            state = min(post_states, key=lambda item: item[0])[1]
+        if state == "범위":
+            # '압력 범위 100~150' and '압력 100~150' describe the same state.
+            # The explicit separator, not the word 범위, marks an interval.
+            state = "운전값"
         if is_range and state != "범위":
             state += "/범위"
         return location if location and state == "운전값" else (f"{location}/{state}" if location else state)
@@ -235,6 +248,21 @@ class NumericFactExtractor:
                 labels.append((match.start(), match.end(), term))
         labels.sort(key=lambda item: item[0])
         return labels
+
+    def discover_evidence_terms(self, texts) -> tuple[str, ...]:
+        """Expose measured labels in evidence to SAFE and verification callers.
+
+        Retain this API for KeyFactExtractor (introduced by server PR #47).
+        It does not infer a label from numbers or units alone.
+        """
+        # Accept both a single document string and an iterable of strings.
+        # Iterating directly over a str would produce one-character fragments
+        # and silently report no evidence terms to downstream verification.
+        if isinstance(texts, str):
+            texts = (texts,)
+        evidence = tuple(unicodedata.normalize("NFC", text).casefold() for text in texts)
+        return tuple(term for term in self.known_terms
+                     if any(term.casefold() in text for text in evidence))
 
     def extract_facts(self, text: str, terms) -> list[NumericFact]:
         requested = tuple(dict.fromkeys(unicodedata.normalize("NFC", str(t)) for t in terms))

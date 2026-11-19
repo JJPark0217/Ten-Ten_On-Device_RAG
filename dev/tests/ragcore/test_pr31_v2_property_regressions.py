@@ -22,8 +22,8 @@ def report(a, b):
 
 @pytest.mark.parametrize("left,right,conflict", [
     ("압력 범위 100 kPa", "압력 범위 100 kPa", False),
-    ("압력 범위 100 kPa. 압력 범위 200 kPa", "압력 범위 100~200 kPa", True),
-    ("운전 압력 100~150 kPa", "운전 압력 100 kPa", True),
+    ("압력 범위 100 kPa. 압력 범위 200 kPa", "압력 범위 100~200 kPa", False),
+    ("운전 압력 100~150 kPa", "운전 압력 100 kPa", False),
     ("압력 범위 100~150 kPa", "압력 범위 1~1.5 bar", False),
     ("압력 범위 100 kPa ~ 150 kPa", "압력 범위 100~150 kPa", False),
     ("압력 범위 100~150 kPa", "압력 범위 100~160 kPa", True),

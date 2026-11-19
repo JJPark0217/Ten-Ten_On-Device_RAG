@@ -207,11 +207,11 @@ class QueryPipeline:
     @staticmethod
     def _code_in_chunks(code, hits):
         text_code = unicodedata.normalize("NFC", code)
-        pieces = re.findall(r"[A-Za-z]+|[0-9]+", text_code)
+        pieces = re.findall(r"[A-Za-z가-힣]+|[0-9]+", text_code)
         if not pieces:
             return False
-        pattern = re.compile(r"(?<![A-Za-z0-9])" + r"[\s._-]*".join(map(re.escape, pieces)) +
-                             r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9])", re.IGNORECASE)
+        pattern = re.compile(r"(?<![A-Za-z0-9가-힣])" + r"[\s._-]*".join(map(re.escape, pieces)) +
+                             r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9가-힣])", re.IGNORECASE)
         return any(pattern.search(unicodedata.normalize("NFC", hit.text)) for hit in hits)
 
     def _run_safe_path(self, ctx, scope, on_stage=None, cancel_requested=None):

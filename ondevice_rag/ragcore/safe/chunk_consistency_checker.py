@@ -35,9 +35,16 @@ class ChunkConsistencyChecker:
         return self._close(left.value, right.value)
 
     def _equivalent(self, left: _Measurement, right: _Measurement) -> bool:
-        if left.kind != right.kind:
-            return False
-        return self._close(left.lower, right.lower) and self._close(left.upper, right.upper)
+        if left.kind == right.kind:
+            return self._close(left.lower, right.lower) and self._close(left.upper, right.upper)
+        # An independently stated operating point inside a documented range
+        # is compatible with that interval; a point outside it is not.
+        if left.kind == "scalar" and right.kind == "interval":
+            return ((left.lower >= right.lower or self._close(left.lower, right.lower))
+                    and (left.lower <= right.upper or self._close(left.lower, right.upper)))
+        if left.kind == "interval" and right.kind == "scalar":
+            return self._equivalent(right, left)
+        return False
 
     def _conflicting_values(self, left: _Measurement, right: _Measurement):
         """Report the changed boundary rather than two identical lower bounds."""
@@ -70,8 +77,10 @@ class ChunkConsistencyChecker:
         # A document's stable ID, not its display name, identifies its content.
         # Chunks belonging to the same document are gathered into one set.
         by_term = defaultdict(lambda: defaultdict(list))
+        terms = (tuple(meta.measured_terms) if meta.measured_terms else
+             self.numeric_extractor.discover_evidence_terms(hit.text for hit in hits))
         for hit in hits:
-            facts = self.numeric_extractor.extract_facts(hit.text, meta.measured_terms or self.numeric_extractor.known_terms)
+            facts = self.numeric_extractor.extract_facts(hit.text, terms)
             range_groups = defaultdict(list)
             for idx, fact in enumerate(facts):
                 if fact.range_id is not None:
@@ -81,6 +90,10 @@ class ChunkConsistencyChecker:
                 if idx in consumed:
                     continue
                 context = fact.context.removesuffix("/범위")
+                # An operating value with an explicit measurement location is
+                # equivalent to its range of operating values at that location.
+                if context.endswith("/운전값"):
+                    context = context.removesuffix("/운전값")
                 key = (fact.term, fact.unit, context)
                 source = ConflictingValue(hit.doc_name, hit.version, fact.value,
                                           fact.unit, hit.chunk_id)
