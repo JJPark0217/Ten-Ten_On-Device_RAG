@@ -121,9 +121,15 @@ class PerRequestDeviceTokenVerifier:
     def __init__(self, db_connect: Callable[[], sqlite3.Connection]) -> None:
         self._db_connect = db_connect
 
-    def authenticate(self, token: object, endpoint: DeviceEndpoint) -> DeviceIdentity:
+    def authenticate(
+        self, token: object, endpoint: DeviceEndpoint, *, db_wait_s: float | None = None,
+    ) -> DeviceIdentity:
+        """db_wait_s를 주면 이 호출의 연결만 잠금을 그만큼만 기다린다(기본 연결의 대기 시간보다 짧게 할 때).
+        기다리다 포기하면 sqlite3.OperationalError(BUSY)가 그대로 올라가므로 부르는 쪽이 503 등으로 바꾼다."""
         connection = self._db_connect()
         try:
+            if db_wait_s is not None:
+                connection.execute(f"PRAGMA busy_timeout = {max(0, int(db_wait_s * 1000))}")
             return DeviceTokenVerifier(connection).authenticate(token, endpoint)
         finally:
             connection.close()
