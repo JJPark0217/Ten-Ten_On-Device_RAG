@@ -269,6 +269,12 @@ def test_authentication_comes_before_body_validation(env):
     env.active()
     _assert_error(env.client.post(api_paths.SYNC_PLAN, json={"junk": 1}), 401, ErrorCode.TOKEN_INVALID)
     _assert_error(env.client.post(api_paths.SYNC_PLAN, content=b"{broken"), 401, ErrorCode.TOKEN_INVALID)
+    # FastAPI 판과 무관하게(0.115는 본문을 먼저 해석했다, ISS-165 ②) 깨진 JSON·JSON 아닌 본문도 인증이 먼저다
+    broken = {"content": b"{broken", "headers": {"content-type": "application/json"}}
+    _assert_error(env.client.post(api_paths.SYNC_PLAN, **broken), 401, ErrorCode.TOKEN_INVALID)
+    _assert_error(env.client.post(api_paths.SYNC_PLAN, content=bytes([0xFF, 0xFE]), headers=broken["headers"]),
+                  401, ErrorCode.TOKEN_INVALID)
+    _assert_error(env.client.post(api_paths.QUERIES, **broken), 401, ErrorCode.TOKEN_INVALID)
 
 
 def test_missing_database_path_is_503(env):
@@ -566,9 +572,9 @@ def test_server_api_client_contract_and_sync_loop_closes(env):
 # ---------------------------------------------------------------- 라우트 등록·조립
 
 def test_route_is_registered_as_post_only_on_the_authenticated_router():
-    routes = [r for r in router.routes if getattr(r, "path", None) == api_paths.SYNC_PLAN]
+    routes = [r for r in device_routes._json_router.routes if getattr(r, "path", None) == api_paths.SYNC_PLAN]
     assert len(routes) == 1 and routes[0].methods == {"POST"}
-    assert type(routes[0]).__name__ == "APIRoute"        # _BoundedBodyRoute(본문 16KiB 상한)가 아니다
+    assert type(routes[0]).__name__ == "_JsonBodyRoute"  # 본문을 직접 읽는 라우트이고 _BoundedBodyRoute(16KiB 상한)가 아니다
 
 
 def _has_multipart() -> bool:
