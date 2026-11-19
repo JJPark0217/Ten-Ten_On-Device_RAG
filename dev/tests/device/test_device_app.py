@@ -271,6 +271,7 @@ def test_start_wires_components_as_promised(app_factory):
     # 연결 모니터는 DB 대기 시간이 짧은 View를 쓴다(ISS-075)
     assert app.connection_monitor._settings is app.monitor_settings
     assert (app.monitor_connect.timeout, app.connect.timeout) == (m.MONITOR_DB_TIMEOUT_S, m.DB_TIMEOUT_S)
+    assert app.sync_agent._link_connect is app.monitor_connect   # 연결 알림 안의 삭제 지시 저장은 짧은 대기 연결로(ISS-173)
     assert app.monitor_connect.timeout < app.config.heartbeat_interval_s
 
     # 공통 코어(D-40): 파이프라인이 엔진·임베더·Vector DB·답변 검증기를 받는다

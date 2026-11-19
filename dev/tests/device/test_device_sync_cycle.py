@@ -44,6 +44,12 @@ from .test_device_sync_agent import (
 T = SyncTrigger
 ACTIVE, SUSPENDED, PENDING = DeviceStatus.ACTIVE, DeviceStatus.SUSPENDED, DeviceStatus.PENDING
 WIPED = SyncCompleteRequest(db_version=0, applied_level=None, doc_count=0, wiped=True, wipe_seq=1)
+
+
+def wiped(seq: int) -> SyncCompleteRequest:
+    return WIPED.model_copy(update={"wipe_seq": seq})
+
+
 WAIT_S = 5.0   # 워커 테스트에서 기다리는 상한(보통은 곧바로 끝난다)
 
 
@@ -344,12 +350,13 @@ def test_sync_database와_겹치면_RuntimeError(agent, monitor):
 def expected_guard(status, locked, reachable, wipe):
     if status is PENDING:
         return (), "pending"
+    # 삭제 지시(ISS-173)는 고정·끊김이어도 지우고, 서버와 통신하는 완료 보고만 미룬다
+    if wipe:
+        return ("wipe",), "offline_locked" if locked else None if reachable else "unreachable"
     if locked:
         return (), "offline_locked"
     if not reachable:
         return (), "unreachable"
-    if wipe:
-        return ("wipe",), None
     if status is SUSPENDED:
         return (), "suspended"
     return ("upload", "sync"), None
@@ -360,8 +367,8 @@ def expected_guard(status, locked, reachable, wipe):
 @pytest.mark.parametrize("locked", [False, True])
 @pytest.mark.parametrize("status", [PENDING, ACTIVE, SUSPENDED])
 def test_가드_경우의_수(agent, api, monitor, view, uploader, inbox, switcher, events, status, locked, reachable, wipe):
-    # 끊긴 상태의 wipe_required는 실제 모니터가 만들지 않지만 가드가 연결을 먼저 보는지 확인하려고 넣는다
-    monitor.put(device_status=status, reachable=reachable, wipe_required=wipe)
+    # 끊긴 상태의 wipe_required는 실제 모니터가 만들지 않지만 고정·끊김이어도 지우는지 확인하려고 넣는다
+    monitor.put(device_status=status, reachable=reachable, wipe_required=wipe, wipe_seq=1 if wipe else 0)
     view.locked = locked
     result = agent.run_connected_cycle(())
     ran, reason = expected_guard(status, locked, reachable, wipe)
@@ -370,15 +377,21 @@ def test_가드_경우의_수(agent, api, monitor, view, uploader, inbox, switch
     assert uploader.calls == (1 if "upload" in ran else 0) and inbox.calls == 0
     if not ran:
         assert events == [] and api.reports == []
+    if wipe and status is not PENDING:
+        assert (api.reports == [WIPED]) == (reason is None)   # 보고는 막히지 않았을 때만
 
 
-def test_고정이면_wipe_required여도_아무것도_부르지_않는다(agent, api, monitor, view, uploader, inbox, events):
+def test_고정이면_wipe_required여도_지우기만_하고_서버와_통신하지_않는다(
+    agent, api, monitor, view, uploader, inbox, events, connect
+):
     monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
     view.locked = True
     result = agent.run_connected_cycle({T.WIPE_REQUIRED, T.MANUAL, T.RECONNECTED})
-    assert result == CycleResult(skipped_reason="offline_locked")
-    assert events == [] and api.reports == [] and uploader.calls == 0 and inbox.calls == 0
-    assert rows(agent._connect)   # 지우지 않았다
+    assert result == CycleResult(ran=("wipe",), skipped_reason="offline_locked")
+    assert events == ["wipe"] and api.reports == [] and api.requests == []
+    assert uploader.calls == 0 and inbox.calls == 0
+    assert rows(connect) == []                      # 로컬은 지웠다
+    assert agent._wipe_pending_value() == 1         # 보고를 못 했으니 삭제 대기는 남는다
 
 
 def test_고정_해제_뒤_첫_연결은_wipe만_하고_업로드_동기화_수신은_안_한다(agent, api, monitor, uploader, inbox, events, connect):
@@ -444,6 +457,7 @@ def test_wipe_보고가_실패해도_예외_없이_끝난다(agent, api, monitor
     api.report_error = ServerUnreachable("끊김")
     assert agent.run_connected_cycle(()) == CycleResult(ran=("wipe",))
     assert rows(connect) == [] and api.reports == []
+    assert agent._wipe_pending_value() == 1         # 보고에 성공할 때까지 삭제 대기를 유지한다
 
 
 def test_wipe_뒤에는_보내지_못한_완료_보고와_백오프가_없다(agent, api, monitor, events):
@@ -769,10 +783,12 @@ def test_TOKEN_INVALID가_아닌_계획_오류는_지금처럼_센다(agent, api
 def test_연결_모니터가_토큰_거절을_알리면_주기를_건너뛴다(agent, api, monitor, uploader, inbox, events):
     monitor.put(token_rejected=True, wipe_required=True, wipe_seq=1)
     result = agent.run_connected_cycle({T.MANUAL, T.WIPE_REQUIRED})
-    assert result == CycleResult(skipped_reason="token_rejected")
-    assert events == [] and api.requests == [] and uploader.calls == 0 and inbox.calls == 0
-    monitor.put(token_rejected=False)                        # 복구되면 삭제 지시를 바로 처리한다
-    assert agent.run_connected_cycle(T.MANUAL).ran == ("wipe",)
+    # 11-14 (a) 결정을 바꿈(ISS-173): 삭제 지시를 저장해 두므로 토큰 거절 중에도 지우고, 보고만 복구 뒤로 미룬다
+    assert result == CycleResult(ran=("wipe",), skipped_reason="token_rejected")
+    assert events == ["wipe"] and api.requests == [] and api.reports == [] and uploader.calls == 0 and inbox.calls == 0
+    monitor.put(token_rejected=False)                        # 복구되면 보고만 한다(다시 지우지 않는다)
+    assert agent.run_connected_cycle(T.MANUAL).ran == ()
+    assert api.reports == [WIPED] and events == ["wipe", "report"] and agent._wipe_pending_value() is None
 
 
 def test_업로드_일반_예외는_다음_단계로(agent, api, uploader, inbox):
@@ -1232,3 +1248,243 @@ def test_고쳐지지_않은_손상_뒤에도_settle_동안_sync_required를_무
     monitor.put(sync_required=True)
     assert agent.run_connected_cycle(T.MANUAL).summary.integrity_damaged_after is True
     assert "sync" not in agent.run_connected_cycle(()).ran
+
+
+# ------------------------------------------------------------ 전체 삭제 지시 보존(ISS-173)
+
+def pending_seq(connect) -> str | None:
+    """device_settings에 저장된 삭제 대기 번호(문자열). 없으면 None."""
+    with connect() as conn:
+        row = conn.execute("SELECT value FROM device_settings WHERE key = 'wipe_pending_seq'").fetchone()
+    return None if row is None else row[0]
+
+
+def test_삭제_지시를_알리면_그_자리에서_번호를_저장한다(agent, monitor, connect):
+    old = monitor.link
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=4)
+    agent._on_link_change(old, monitor.link)
+    assert pending_seq(connect) == "4"
+
+
+def test_삭제_대기는_wipe_all이_지우는_설정에_들지_않아_삭제_뒤에도_남는다(agent, api, monitor, connect, view):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=2)
+    view.locked = True                                     # 보고는 미뤄지므로 저장값이 wipe_all 뒤에도 남아야 한다
+    agent.run_connected_cycle(())
+    assert rows(connect) == [] and pending_seq(connect) == "2"
+
+
+def test_wipe_all이_실패한_뒤_연결이_끊겨도_다음_주기에_다시_지운다(agent, api, monitor, switcher, connect, events):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=3)
+    switcher.fail["wipe"] = RuntimeError("drop 실패")
+    assert agent.run_connected_cycle(()).skipped_reason == "wipe_failed"
+    # 연결이 끊기면 LinkStatus가 지시를 잊는다(wipe_required=False, wipe_seq=0)
+    monitor.put(reachable=False, wipe_required=False, wipe_seq=0)
+    switcher.fail.clear()
+    result = agent.run_connected_cycle(())
+    assert result == CycleResult(ran=("wipe",), skipped_reason="unreachable")
+    assert rows(connect) == [] and api.reports == [] and pending_seq(connect) == "3"
+    monitor.put(reachable=True)                            # 재연결: 다시 지우지 않고 보고만
+    result = agent.run_connected_cycle(())
+    assert result.ran == () and api.reports == [wiped(3)]
+    assert pending_seq(connect) is None
+
+
+def test_토큰을_잃어도_저장된_지시를_지운다(agent, api, monitor, connect):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    agent._track_wipe_pending(monitor.link)
+    monitor.put(wipe_required=False, wipe_seq=0, token_rejected=True)
+    result = agent.run_connected_cycle(())
+    assert result == CycleResult(ran=("wipe",), skipped_reason="token_rejected")
+    assert rows(connect) == [] and pending_seq(connect) == "1" and api.reports == []
+
+
+def test_재시작해도_삭제_대기가_남아_지운다(make, connect, monitor, view, api):
+    first = make()
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=6)
+    first._track_wipe_pending(monitor.link)               # 알림이 한 일. 그 뒤 프로세스가 죽는다
+    monitor.put(wipe_required=False, wipe_seq=0, reachable=False)
+    second = make(prime=False)                            # 새 프로세스: 메모리 사본·지운 번호 표시가 없다
+    assert second._periodic_due() is True
+    monitor.put(reachable=True)
+    result = second.run_connected_cycle(())
+    assert result.ran == ("wipe",) and api.reports == [wiped(6)]
+    assert rows(connect) == [] and pending_seq(connect) is None
+
+
+def test_재승인되어도_서버가_지시를_유지하면_지운다(agent, api, monitor, connect):
+    """서버는 재승인해도 wipe_required를 거두지 않는다(삭제 완료 보고를 받아야 거둔다). 그대로 지우고 보고한다."""
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=2)
+    agent._track_wipe_pending(monitor.link)
+    monitor.put(device_status=ACTIVE)                      # 재승인. wipe_required는 그대로 참
+    result = agent.run_connected_cycle(())
+    assert result.ran == ("wipe",) and rows(connect) == []
+    assert api.reports == [wiped(2)] and pending_seq(connect) is None
+
+
+@pytest.mark.parametrize("changes", [
+    {},                                            # 서버가 완료를 이미 기록했으나 응답을 잃어 단말기는 모르는 경우
+    {"reachable": False},                          # 끊겼을 때의 거짓 값
+    {"token_rejected": True},                      # 서버의 최신 값을 모른다
+    {"device_status": SUSPENDED},
+])
+def test_link가_지시를_알리지_않아도_저장된_지시는_버리지_않는다(agent, monitor, connect, changes):
+    """낡은 link(워커가 읽은 뒤 알림이 새 지시를 저장한 경우)나 끊김 값으로 저장된 지시를 지우면 ISS-173이 다시 생긴다."""
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=2)
+    agent._track_wipe_pending(monitor.link)
+    monitor.put(**{"device_status": ACTIVE, "wipe_required": False, "wipe_seq": 0, **changes})
+    assert agent._track_wipe_pending(monitor.link) == 2
+    assert pending_seq(connect) == "2"
+
+
+def test_ACTIVE이고_지시가_없는데_저장값이_남았으면_보고만_다시_하고_지운다(agent, api, monitor, connect):
+    """서버는 완료를 기록했는데 응답이 유실돼 저장값이 남은 경우. 서버는 낡은·중복 보고를 무시(204)하고 저장값이 지워진다."""
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=2)
+    agent._track_wipe_pending(monitor.link)
+    monitor.put(device_status=ACTIVE, wipe_required=False, wipe_seq=0)
+    result = agent.run_connected_cycle(())
+    assert result.ran == ("wipe",) and api.reports == [wiped(2)] and pending_seq(connect) is None
+    assert agent.run_connected_cycle(()).ran != ("wipe",)   # 끝났으면 다시 지우지 않는다
+
+
+def test_PENDING이면_저장된_지시를_처리하지_않고_승인된_뒤_지운다(agent, api, monitor, connect):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    agent._track_wipe_pending(monitor.link)
+    monitor.put(device_status=PENDING, wipe_required=False, wipe_seq=0)   # 서버 DB 초기화 뒤 재등록
+    assert agent.run_connected_cycle(()) == CycleResult(skipped_reason="pending")
+    assert rows(connect) != [] and pending_seq(connect) == "1"
+    monitor.put(device_status=ACTIVE)                      # 승인
+    assert agent.run_connected_cycle(()).ran == ("wipe",)
+    assert rows(connect) == [] and api.reports == [WIPED] and pending_seq(connect) is None
+
+
+def test_번호가_바뀐_재중지는_새_지시로_본다(agent, api, monitor, connect):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    agent.run_connected_cycle(())
+    assert api.reports == [WIPED]
+    monitor.put(wipe_seq=2)                                # 재승인 뒤 다시 중지, 서버가 번호를 올림
+    agent.run_connected_cycle(())
+    assert api.reports == [WIPED, wiped(2)] and pending_seq(connect) is None
+
+
+def test_낡은_번호를_보고하는_사이_온_새_지시는_지우지_않는다(agent, api, monitor, connect):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    original = api.report_sync_complete
+
+    def report_then_new_instruction(request):
+        original(request)
+        agent._track_wipe_pending(replace(monitor.link, wipe_seq=2))   # 보고 중 알림이 새 지시를 저장
+
+    api.report_sync_complete = report_then_new_instruction
+    agent.run_connected_cycle(())
+    assert api.reports == [WIPED] and pending_seq(connect) == "2"
+
+
+def test_보고가_실패하면_서버의_다음_지시를_기다리지_않고_다시_보고한다(agent, api, monitor, connect, events):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    api.report_error = ServerUnreachable("끊김")
+    agent.run_connected_cycle(())
+    monitor.put(wipe_required=False, wipe_seq=0)           # 서버 지시가 LinkStatus에서 사라졌다
+    assert agent._periodic_due()                           # 저장된 지시가 주기를 깨운다
+    api.report_error = None
+    result = agent.run_connected_cycle(())
+    assert result.ran == () and api.reports == [WIPED] and pending_seq(connect) is None
+    assert events.count("wipe") == 1                       # 지운 것을 다시 지우지 않는다
+
+
+def test_번호_없는_지시는_지우기만_하고_대기를_끝낸다(agent, api, monitor, connect):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=0)
+    agent.run_connected_cycle(())
+    assert rows(connect) == [] and api.reports == [] and pending_seq(connect) is None
+
+
+def test_저장값이_깨졌으면_번호_없는_지시로_보고_지운다(agent, api, monitor, connect):
+    with connect() as conn:
+        conn.execute("INSERT INTO device_settings (key, value) VALUES ('wipe_pending_seq', 'abc')")
+    monitor.put(device_status=SUSPENDED)
+    result = agent.run_connected_cycle(())
+    assert result.ran == ("wipe",) and rows(connect) == [] and pending_seq(connect) is None
+    assert api.reports == []
+
+
+def test_지우고_보고만_남은_채_보고할_수_없으면_주기를_깨우지_않는다(agent, api, monitor, view):
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    view.locked = True
+    agent.run_connected_cycle(())
+    monitor.put(wipe_required=False, wipe_seq=0, reachable=False)
+    assert agent._periodic_due() is False                  # 30초마다 깨봐야 할 일이 없다
+    monitor.put(reachable=True)
+    assert agent._periodic_due() is True                   # 보고할 수 있게 되면 깬다
+
+
+def test_저장하지_못해도_알림은_이어지고_다음_주기에_다시_저장한다(agent, api, monitor, connect, caplog):
+    old = monitor.link
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    original = agent._store_wipe_pending
+
+    def broken(*args):
+        raise RuntimeError("DB 잠김")
+
+    agent._store_wipe_pending = broken
+    agent._on_link_change(old, monitor.link)               # 예외 없이 끝난다
+    assert pending_seq(connect) is None and "저장하지 못했습니다" in caplog.text
+    agent._store_wipe_pending = original
+    agent.run_connected_cycle(())                          # 주기 시작에서 다시 저장하고 지운다
+    assert rows(connect) == [] and api.reports == [WIPED]
+
+
+def test_알림에서의_저장은_알림용_연결을_쓰고_워커_경로는_기존_연결을_쓴다(make, monitor, connect):
+    """알림은 ConnectionMonitor의 잠금을 쥔 채 불리므로 짧은 대기 연결(link_connect)로 저장한다."""
+    used: list[str] = []
+
+    def tagged(name):
+        def _connect():
+            used.append(name)
+            return connect()
+        return _connect
+
+    agent = make(link_connect=tagged("link"))
+    agent._connect = tagged("main")
+    old = monitor.link
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=4)
+    agent._on_link_change(old, monitor.link)
+    assert pending_seq(connect) == "4" and set(used) == {"link"}
+    used.clear()
+    monitor.put(wipe_seq=5)
+    agent._track_wipe_pending(monitor.link)                # 워커 경로
+    assert pending_seq(connect) == "5" and set(used) == {"main"}
+
+
+def test_삭제_지시가_없는_알림은_저장값_잠금을_기다리지_않는다(agent, monitor):
+    old = monitor.link
+    monitor.put(reachable=False)                           # 끊김·오프라인 고정 같은 지시와 무관한 알림
+    agent._wipe_lock.acquire()                             # 워커가 잠금을 쥐고 있어도
+    notified = threading.Thread(target=agent._on_link_change, args=(old, monitor.link), daemon=True)
+    try:
+        notified.start()
+        notified.join(1.0)                                 # 기본 잠금 대기(2초)를 기다리지 않고 바로 돌아온다
+        assert not notified.is_alive()
+    finally:
+        agent._wipe_lock.release()
+        notified.join(3.0)
+
+
+def test_알림에서_저장_잠금을_못_잡으면_기다리지_않고_건너뛰고_다음_주기에_저장한다(
+    agent, api, monitor, connect, caplog, monkeypatch
+):
+    from ondevice_rag.device.sync import device_sync_agent
+
+    monkeypatch.setattr(device_sync_agent, "LINK_LOCK_WAIT_S", 0.05)
+    old = monitor.link
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    agent._wipe_lock.acquire()                             # 워커가 저장값 잠금을 쥔 채 DB를 기다리는 상황
+    notified = threading.Thread(target=agent._on_link_change, args=(old, monitor.link), daemon=True)
+    try:
+        notified.start()
+        notified.join(1.0)                                 # 잠금 대기(여기서는 0.05초)보다 충분히 길고 상수 2초보다는 짧다
+        assert not notified.is_alive()
+    finally:
+        agent._wipe_lock.release()
+        notified.join(2.0)
+    assert pending_seq(connect) is None and "건너뜁니다" in caplog.text
+    agent.run_connected_cycle(())                          # 주기 시작에서 저장하고 지운다
+    assert rows(connect) == [] and api.reports == [WIPED]
