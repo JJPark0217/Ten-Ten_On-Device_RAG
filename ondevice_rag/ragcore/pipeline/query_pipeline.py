@@ -1,6 +1,8 @@
 """Shared server/device question-processing pipeline (design sections 4.4-4.10)."""
 from __future__ import annotations
 from contextlib import contextmanager
+import inspect
+from dataclasses import replace
 from datetime import datetime
 import logging
 import re
@@ -28,6 +30,20 @@ from .stage_timer import StageTimer
 from .query_log_writer import QueryLogWriter
 
 logger = logging.getLogger(__name__)
+
+
+def _call_with_optional_cancel(method, *args, cancel_requested=None):
+    """Pass this query's cancellation callback only to components that support it."""
+    if cancel_requested is None:
+        return method(*args)
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return method(*args)
+    supports_cancel = "cancel_requested" in parameters or any(
+        item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+    )
+    return method(*args, cancel_requested=cancel_requested) if supports_cancel else method(*args)
 
 
 class QueryPipeline:
@@ -165,10 +181,17 @@ class QueryPipeline:
                 if evidence is None:
                     return self._finish(ctx)
             with self._stage(ctx, "generate", on_stage, cancel_requested):
-                ctx.answer = self.answer_generator.generate(question, evidence, ctx.decided_mode, self.engine)
+                ctx.answer = _call_with_optional_cancel(
+                    self.answer_generator.generate,
+                    question, evidence, ctx.decided_mode, self.engine,
+                    cancel_requested=cancel_requested,
+                )
                 ctx.evidence = tuple(evidence[:ctx.answer.k])
             with self._stage(ctx, "answer_check", on_stage, cancel_requested):
-                ctx.answer_check = self.answer_checker.check(ctx, ctx.answer)
+                ctx.answer_check = _call_with_optional_cancel(
+                    self.answer_checker.check, ctx, ctx.answer,
+                    cancel_requested=cancel_requested,
+                )
             if not ctx.answer_check.passed:
                 return self._finish_abstain(ctx, ctx.answer_check.fail_reason or AbstainReason.OFFLINE_UNCERTAIN)
             return self._finish(ctx)
@@ -255,13 +278,20 @@ class QueryPipeline:
     def _finish(self, ctx):
         is_abstain = ctx.abstain is not None
         ctx.processing_mode = (FinalProcessingMode.ABSTAIN if is_abstain else FinalProcessingMode(ctx.decided_mode.value))
+        if not is_abstain and ctx.answer is not None and ctx.answer_check is not None:
+            chosen_text = ctx.answer_check.chosen_answer
+            if chosen_text is not None:
+                changes = {"text": chosen_text}
+                if ctx.answer_check.chosen_model_id is not None:
+                    changes["model_id"] = ctx.answer_check.chosen_model_id
+                    changes["token_logprobs"] = ctx.answer_check.chosen_token_logprobs
+                ctx.answer = replace(ctx.answer, **changes)
+        # Keep the chosen model metadata in the JSONL log as well as the returned answer.
         self._write_log(ctx)
         if is_abstain:
             return QueryResult(ctx.query_id, QueryStatus.ABSTAINED, ctx.processing_mode,
                                ctx.processed_by, ctx.operating_mode, ctx.db_version, abstain=ctx.abstain,
                                answer_check=ctx.answer_check)
-        chosen = ctx.answer_check.chosen_answer if ctx.answer_check else None
-        answer = getattr(chosen, "text", chosen) if chosen else ctx.answer.text
         return QueryResult(ctx.query_id, QueryStatus.ANSWERED, ctx.processing_mode,
-                           ctx.processed_by, ctx.operating_mode, ctx.db_version, answer=answer,
+                           ctx.processed_by, ctx.operating_mode, ctx.db_version, answer=ctx.answer.text,
                            sources=ctx.answer.sources, answer_check=ctx.answer_check)

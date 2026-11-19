@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Iterable
 
-from ondevice_rag.server.models import UploadBatchResponse, UploadFileProgress
+from ondevice_rag.server.models import DocKey, UploadBatchResponse, UploadFileProgress
 
 _FILENAME = re.compile(r"^(.+)_v(\d+(?:\.\d+)*)\.pdf$", re.IGNORECASE)
 
@@ -26,8 +26,10 @@ class UploadBatchStore:
             }
         return batch_id
 
-    def update_file(self, batch_id: str, index: int, status: str,
-                    reason: str | None, progress: float | None = None) -> None:
+    def update_file(
+        self, batch_id: str, index: int, status: str, reason: str | None,
+        progress: float | None = None, result: str | None = None,
+    ) -> None:
         with self._lock:
             batch = self._batches.get(batch_id)
             if batch is None or index < 0 or index >= len(batch["files"]):
@@ -37,7 +39,7 @@ class UploadBatchStore:
                 "status": status,
                 "reason": reason,
                 "progress_percent": old.progress_percent if progress is None else progress,
-                "result": "등록 완료" if status == "SUCCESS" else old.result,
+                "result": result if result is not None else ("등록 완료" if status == "SUCCESS" else old.result),
             })
 
     def get(self, batch_id: str) -> UploadBatchResponse | None:
@@ -60,6 +62,10 @@ class UploadBatchStore:
         )
 
 
+class FilenameInvalid(ValueError):
+    """The uploaded filename does not follow '<doc_name>_v<version>.pdf'."""
+
+
 class DocumentRegistrationService:
     def __init__(self, *, db_connect, original_store, ingestion_worker, batch_store: UploadBatchStore) -> None:
         self.db_connect = db_connect
@@ -71,13 +77,13 @@ class DocumentRegistrationService:
         self._intake_lock = threading.RLock()
 
     @staticmethod
-    def parse_doc_key(filename: str) -> tuple[str, str]:
+    def parse_doc_key(filename: str) -> DocKey:
         if PathLike_has_separator(filename):
-            raise ValueError("파일명에 경로 문자를 사용할 수 없습니다.")
+            raise FilenameInvalid("파일명 규칙에 맞지 않습니다.")
         match = _FILENAME.fullmatch(filename)
         if not match or not match.group(1).strip():
-            raise ValueError("파일명은 '문서명_v버전.pdf' 형식이어야 합니다.")
-        return match.group(1).strip(), match.group(2)
+            raise FilenameInvalid("파일명 규칙에 맞지 않습니다.")
+        return DocKey(match.group(1).strip(), match.group(2))
 
     def accept_uploads(self, files: Iterable[tuple[str, bytes]], access_level: int) -> str:
         if access_level not in (1, 2, 3):
@@ -104,9 +110,21 @@ class DocumentRegistrationService:
                     finally:
                         connection.close()
                     if existing is not None:
-                        status = "DUPLICATE" if existing["status"] == "REGISTERED" else "FAILED"
-                        reason = "이미 등록된 문서입니다." if status == "DUPLICATE" else "동일한 문서가 처리 중이거나 삭제 중입니다."
-                        self.batch_store.update_file(batch_id, index, status, reason, 100.0)
+                        if existing["status"] == "DELETING":
+                            self.batch_store.update_file(
+                                batch_id, index, "FAILED", "DELETING_IN_PROGRESS", 100.0,
+                                result="삭제 진행 중인 문서입니다.",
+                            )
+                        elif existing["status"] == "REGISTERED":
+                            self.batch_store.update_file(
+                                batch_id, index, "DUPLICATE", "DUPLICATE", 100.0,
+                                result="이미 등록된 문서입니다.",
+                            )
+                        else:
+                            self.batch_store.update_file(
+                                batch_id, index, "DUPLICATE", "DUPLICATE", 100.0,
+                                result="이미 등록 처리 중인 문서입니다.",
+                            )
                         continue
     
                     original_path, digest = self.original_store.save_original(filename, content, access_level)
@@ -130,7 +148,13 @@ class DocumentRegistrationService:
                         connection.close()
                     self.worker.enqueue(doc_id, original_path, batch_id, index)
                 except Exception as exc:
-                    self.batch_store.update_file(batch_id, index, "FAILED", str(exc), 100.0)
+                    if isinstance(exc, FilenameInvalid):
+                        code, message = "FILENAME_INVALID", "파일명 규칙에 맞지 않습니다."
+                    else:
+                        code, message = "INDEXING_ERROR", "문서 등록 중 오류가 발생했습니다."
+                    self.batch_store.update_file(
+                        batch_id, index, "FAILED", code, 100.0, result=message
+                    )
     
         return batch_id
 

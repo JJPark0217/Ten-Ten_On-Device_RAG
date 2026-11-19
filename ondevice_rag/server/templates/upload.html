@@ -1,22 +1,56 @@
 {% extends "base.html" %}
 {% block content %}
 <section class="page-heading"><div><p class="eyebrow">DOCUMENT INGESTION</p><h1>문서 등록</h1><p class="muted">파일명은 문서명_v버전.pdf 형식을 사용합니다. 한 번에 최대 100MB까지 등록할 수 있습니다.</p></div></section>
-<section class="panel"><form id="upload-form" class="stack"><label>권한 등급<select name="access_level" required><option value="1">일반 (1)</option><option value="2">제한 (2)</option><option value="3">기밀 (3)</option></select></label>
-<label>PDF 파일 선택<input type="file" name="files" accept="application/pdf,.pdf" multiple required></label><button class="primary" type="submit">등록 시작</button></form>
-<p id="upload-message" class="message"></p><div id="progress-wrap" hidden><h2>등록 진행 상황</h2><div id="progress-list" class="stack"></div></div></section>
+<section class="panel">
+<form id="upload-form" class="stack">
+<label>권한 등급<select name="access_level" required><option value="1">일반 (1)</option><option value="2">제한 (2)</option><option value="3">기밀 (3)</option></select></label>
+<label for="upload-files">PDF 파일 선택</label>
+<div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="PDF 파일을 끌어 놓거나 눌러 선택">
+<strong>PDF 파일을 여기에 끌어 놓으세요</strong><span class="muted">또는 눌러서 파일 선택</span>
+<input id="upload-files" type="file" name="files" accept="application/pdf,.pdf" multiple required>
+</div>
+<p id="selected-files" class="muted">선택된 파일이 없습니다.</p>
+<button class="primary" type="submit">등록 시작</button>
+</form>
+<p id="upload-message" class="message" role="status"></p>
+<div id="progress-wrap" hidden><h2>등록 진행 상황</h2><p id="upload-summary" class="muted"></p><div id="progress-list" class="stack"></div></div>
+</section>
 {% endblock %}
 {% block scripts %}<script>
-const form=document.getElementById("upload-form");
-form.addEventListener("submit",async e=>{e.preventDefault();const message=document.getElementById("upload-message");
-const r=await fetch("/admin/api/uploads",{method:"POST",body:new FormData(form)});const d=await r.json().catch(()=>({message:"업로드 요청에 실패했습니다."}));
-if(!r.ok){message.textContent=d.message||"등록 요청에 실패했습니다.";return;}message.textContent="업로드를 접수했습니다.";
-document.getElementById("progress-wrap").hidden=false;poll(d.batch_id);});
-async function poll(id){const r=await fetch("/admin/api/uploads/"+encodeURIComponent(id));if(!r.ok)return;const b=await r.json();
-const list=document.getElementById("progress-list");list.innerHTML="";
-(b.files||[]).forEach(file=>{const item=document.createElement("div");item.className="progress-item";
-const label=document.createElement("strong");label.textContent=file.file_name+" — "+file.status;
-const reason=document.createElement("span");reason.className="muted";reason.textContent=file.reason||"";
-const progress=document.createElement("progress");progress.max=100;progress.value=Number(file.progress_percent)||0;
-item.append(label,reason,progress);list.append(item);});
-if(!b.completed)setTimeout(()=>poll(id),2000);}
+const form=document.getElementById("upload-form"),fileInput=document.getElementById("upload-files");
+const dropZone=document.getElementById("drop-zone"),selected=document.getElementById("selected-files");
+const failureMessages={FILENAME_INVALID:"파일명 규칙에 맞지 않습니다.",DELETING_IN_PROGRESS:"삭제 진행 중인 문서입니다.",ENCRYPTED:"암호화된 문서입니다.",CORRUPTED:"손상된 파일입니다.",NO_TEXT:"텍스트를 추출할 수 없습니다.",INDEXING_ERROR:"문서 등록 중 오류가 발생했습니다.",DUPLICATE:"이미 등록된 문서입니다."};
+function showSelectedFiles(){selected.textContent=fileInput.files.length?Array.from(fileInput.files).map(f=>f.name).join(", "):"선택된 파일이 없습니다.";}
+dropZone.addEventListener("click",e=>{if(e.target!==fileInput)fileInput.click();});
+dropZone.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();fileInput.click();}});
+fileInput.addEventListener("change",showSelectedFiles);
+["dragenter","dragover"].forEach(name=>dropZone.addEventListener(name,e=>{e.preventDefault();dropZone.classList.add("drag-over");}));
+["dragleave","drop"].forEach(name=>dropZone.addEventListener(name,e=>{e.preventDefault();dropZone.classList.remove("drag-over");}));
+dropZone.addEventListener("drop",e=>{
+ const files=Array.from(e.dataTransfer.files).filter(f=>f.name.toLowerCase().endsWith(".pdf"));
+ const transfer=new DataTransfer();files.forEach(f=>transfer.items.add(f));fileInput.files=transfer.files;showSelectedFiles();
+});
+form.addEventListener("submit",async e=>{
+ e.preventDefault();const message=document.getElementById("upload-message");
+ if(!fileInput.files.length){message.textContent="PDF 파일을 선택해 주세요.";return;}
+ const r=await fetch("/admin/api/uploads",{method:"POST",body:new FormData(form)});
+ const d=await r.json().catch(()=>({message:"업로드 요청에 실패했습니다."}));
+ if(!r.ok){message.textContent=d.message||"등록 요청에 실패했습니다.";return;}
+ message.textContent="업로드를 접수했습니다.";
+ document.getElementById("progress-wrap").hidden=false;poll(d.batch_id);
+});
+async function poll(id){
+ const r=await fetch("/admin/api/uploads/"+encodeURIComponent(id));if(!r.ok)return;
+ const b=await r.json();
+ document.getElementById("upload-summary").textContent="성공 "+b.success_count+"건 · 중복 "+b.duplicate_count+"건 · 실패 "+b.failure_count+"건";
+ const list=document.getElementById("progress-list");list.innerHTML="";
+ (b.files||[]).forEach(file=>{
+  const item=document.createElement("div");item.className="progress-item";
+  const label=document.createElement("strong");label.textContent=file.file_name+" — "+file.status;
+  const reason=document.createElement("span");reason.className="muted";reason.textContent=failureMessages[file.reason]||file.result||"";
+  const progress=document.createElement("progress");progress.max=100;progress.value=Number(file.progress_percent)||0;
+  item.append(label,reason,progress);list.append(item);
+ });
+ if(!b.completed)setTimeout(()=>poll(id),2000);
+}
 </script>{% endblock %}
