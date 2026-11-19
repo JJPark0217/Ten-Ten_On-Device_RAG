@@ -62,7 +62,9 @@ BACKOFF_MAX_S = 3600.0
 WIPE_PENDING_KEY = "wipe_pending_seq"
 _UNLOADED = object()   # 저장값을 아직 읽지 않았다는 표시(None은 '저장된 지시 없음')
 # 연결 알림 안에서 저장값 잠금(_wipe_lock)을 기다리는 최대 시간(초). 알림은 ConnectionMonitor의 잠금을 쥔 채 불리므로 오래
-# 기다리면 heartbeat·오프라인 고정(pause)이 같이 밀린다. 못 잡으면 건너뛰고 다음 주기 시작에서 저장한다
+# 기다리면 heartbeat·오프라인 고정(pause)이 같이 밀린다. 못 잡으면 건너뛰고 다음 주기 시작에서 저장한다. 알림 경로의 대기는
+# 대개 잠금 2초 + 쓰기 2초(link_connect의 busy_timeout) 안이다. 저장값 사본이 아직 없는 첫 알림은 읽기용 연결이 하나 더 필요해
+# 엄밀한 상한은 아니다(수정 전 일반 연결의 10초 이상보다는 짧다)
 LINK_LOCK_WAIT_S = 2.0
 
 
@@ -468,11 +470,12 @@ class DeviceSyncAgent:
         변경이 기다리므로 다른 일은 하지 않는다."""
         if self._stop.is_set():
             return
-        try:
-            # 연결이 끊기면 LinkStatus가 지시를 잊으므로, 본 지시는 여기서 바로 저장한다(ISS-173). 짧은 쓰기 한 번이다
-            self._track_wipe_pending(new, in_notification=True)
-        except Exception:   # noqa: BLE001 - 저장하지 못해도 알림은 계속한다. 다음 주기 시작에서 다시 시도한다
-            logger.exception("전체 삭제 지시를 저장하지 못했습니다")
+        if new.wipe_required:   # 지시가 없는 알림(끊김·오프라인 고정 등)은 저장값 잠금을 기다리지 않는다
+            try:
+                # 연결이 끊기면 LinkStatus가 지시를 잊으므로, 본 지시는 여기서 바로 저장한다(ISS-173). 짧은 쓰기 한 번이다
+                self._track_wipe_pending(new, in_notification=True)
+            except Exception:   # noqa: BLE001 - 저장하지 못해도 알림은 계속한다. 다음 주기 시작에서 다시 시도한다
+                logger.exception("전체 삭제 지시를 저장하지 못했습니다")
         if not old.reachable and new.reachable:
             self.request(SyncTrigger.RECONNECTED)
         if not old.sync_required and new.sync_required:

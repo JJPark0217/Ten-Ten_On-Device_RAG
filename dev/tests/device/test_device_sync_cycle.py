@@ -1454,6 +1454,20 @@ def test_알림에서의_저장은_알림용_연결을_쓰고_워커_경로는_�
     assert pending_seq(connect) == "5" and set(used) == {"main"}
 
 
+def test_삭제_지시가_없는_알림은_저장값_잠금을_기다리지_않는다(agent, monitor):
+    old = monitor.link
+    monitor.put(reachable=False)                           # 끊김·오프라인 고정 같은 지시와 무관한 알림
+    agent._wipe_lock.acquire()                             # 워커가 잠금을 쥐고 있어도
+    notified = threading.Thread(target=agent._on_link_change, args=(old, monitor.link), daemon=True)
+    try:
+        notified.start()
+        notified.join(1.0)                                 # 기본 잠금 대기(2초)를 기다리지 않고 바로 돌아온다
+        assert not notified.is_alive()
+    finally:
+        agent._wipe_lock.release()
+        notified.join(3.0)
+
+
 def test_알림에서_저장_잠금을_못_잡으면_기다리지_않고_건너뛰고_다음_주기에_저장한다(
     agent, api, monitor, connect, caplog, monkeypatch
 ):
@@ -1466,7 +1480,7 @@ def test_알림에서_저장_잠금을_못_잡으면_기다리지_않고_건너�
     notified = threading.Thread(target=agent._on_link_change, args=(old, monitor.link), daemon=True)
     try:
         notified.start()
-        notified.join(2.0)                                 # 잠금을 기다리며 멈추지 않고 곧 돌아와야 한다
+        notified.join(1.0)                                 # 잠금 대기(여기서는 0.05초)보다 충분히 길고 상수 2초보다는 짧다
         assert not notified.is_alive()
     finally:
         agent._wipe_lock.release()
