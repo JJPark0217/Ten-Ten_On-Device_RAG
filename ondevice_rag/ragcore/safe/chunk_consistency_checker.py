@@ -89,7 +89,10 @@ class ChunkConsistencyChecker:
             for idx, fact in enumerate(facts):
                 if idx in consumed:
                     continue
-                context = fact.context.removesuffix("/범위")
+                # Only a real interval drops its '/범위' mark; a single '허용'-type
+                # value must not merge into the plain location bundle.
+                context = (fact.context.removesuffix("/범위")
+                           if fact.range_id is not None else fact.context)
                 # An operating value with an explicit measurement location is
                 # equivalent to its range of operating values at that location.
                 if context.endswith("/운전값"):

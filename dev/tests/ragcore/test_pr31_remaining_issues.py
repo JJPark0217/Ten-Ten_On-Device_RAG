@@ -59,7 +59,7 @@ def test_m1_reviewer_table(a_text, b_text, conflict):
     ('입력 압력 100 kPa', '입력'),
     ('출력 압력 100 kPa', '출력'),
     ('경고 흡입 압력 100 kPa', '흡입/경보값'),
-    ('허용 압력 범위 100 kPa', '운전값'),
+    ('허용 압력 범위 100 kPa', '범위'),
 ])
 def test_m1_qualifier_normalization(text, expected):
     assert NumericFactExtractor().extract_facts(text, ('압력',))[0].context == expected
