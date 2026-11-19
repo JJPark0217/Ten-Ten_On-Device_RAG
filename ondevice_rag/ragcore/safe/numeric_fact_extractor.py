@@ -69,9 +69,15 @@ DEFAULT_QUALIFIER_GROUPS = {
     "토출": ("토출",),
     "입력": ("입력",),
     "출력": ("출력",),
-    "범위": ("허용 범위", "허용", "범위"),
+    # An allowed limit is not an operating value: the allowed range normally
+    # contains the operating range, so the two must not be compared (rules v3).
+    "허용값": ("허용 범위", "허용"),
+    "범위": ("범위",),
 }
 _LOCATION_GROUPS = frozenset(("흡입", "토출", "입력", "출력"))
+# '허용 오차'·'허용 편차' name a tolerance, not an allowed limit. Rules v1/v2 put
+# every '허용' in the 범위 bundle, so the tolerance stays there for any rule version.
+_TOLERANCE_AFTER_ALLOWED = re.compile(r"\s*(?:오차|편차)")
 _RANGE_SEPARATOR = re.compile(r"[~∼～–—-]")
 
 
@@ -181,7 +187,7 @@ class NumericFactExtractor:
         after = section[number_end:suffix_end]
         matches = []
         priorities = {"경보값": 0, "차단값": 0, "상한": 0, "하한": 0,
-                      "설정값": 1, "운전값": 2, "범위": 3}
+                      "설정값": 1, "허용값": 1, "운전값": 2, "범위": 3}
         for group, words in self.qualifier_groups.items():
             for word in words:
                 for part, offset in ((before, prefix_start), (between, end),
@@ -192,13 +198,17 @@ class NumericFactExtractor:
                         distance = (number_start - absolute_end if absolute_end <= number_start
                                     else absolute_start - number_end if absolute_start >= number_end
                                     else 0)
-                        matches.append((distance, -len(word), group))
+                        matched_group = group
+                        if (group == "허용값" and
+                                _TOLERANCE_AFTER_ALLOWED.match(section, absolute_end)):
+                            matched_group = "범위"
+                        matches.append((distance, -len(word), matched_group))
         # In "150 kPa에서 경보하고 100 kPa에서 운전", the post-value
         # predicate is tied to that value; it outranks preceding states.
         post_states = []
         if re.match(r"\s*(?:에서|에\s*도달하면|가\s*되면|이\s*되면|이면|일\s*때|시)", after):
             for group, words in self.qualifier_groups.items():
-                if group in _LOCATION_GROUPS or group == "범위":
+                if group in _LOCATION_GROUPS or group in ("범위", "허용값"):
                     continue
                 for word in words:
                     found = re.search(re.escape(word), after, re.IGNORECASE)
@@ -218,7 +228,7 @@ class NumericFactExtractor:
         if is_range and state == "범위":
             # '압력 범위 100~150' and '압력 100~150' describe the same state.
             # The explicit separator, not the word 범위, marks an interval.
-            # A single value such as '허용 압력 200' stays in its own bundle.
+            # '허용' limits are the separate 허용값 bundle, never merged here.
             state = "운전값"
         if is_range and state != "범위":
             state += "/범위"

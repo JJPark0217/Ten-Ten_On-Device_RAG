@@ -28,7 +28,6 @@ def test_scalars_inside_explicit_interval_do_not_trigger_conflict(left, right):
 @pytest.mark.parametrize("left,right", [
     ("압력 100~150 kPa", "압력 범위 100~200 kPa"),
     ("운전 압력 범위 100~150 kPa", "압력 범위 100~200 kPa"),
-    ("허용 압력 범위는 100~150 kPa", "운전 압력 100~200 kPa"),
     ("흡입 압력 100~120 kPa", "흡입 압력 200 kPa"),
     ("운전 압력 200 kPa", "운전 압력 100~150 kPa"),
 ])
@@ -61,3 +60,35 @@ def test_single_allowed_value_is_not_compared_with_operating_value(left, right, 
 
 def test_single_allowed_values_still_conflict_with_each_other():
     assert _result("허용 압력 200 kPa", "허용 압력 300 kPa").reason is AbstainReason.VALUE_CONFLICT
+
+
+@pytest.mark.parametrize("left,right", [
+    # 허용 범위가 운전 범위를 포함하는 것은 정상이다.
+    ("허용 압력 80~200 kPa", "운전 압력 100~150 kPa"),
+    ("허용 압력 범위는 100~150 kPa", "운전 압력 100~200 kPa"),
+    # 한 문서만 허용 범위를 더 적은 경우
+    ("운전 압력 100~150 kPa. 허용 압력 80~200 kPa", "운전 압력 100~150 kPa"),
+    # 허용 구간 안·끝의 단일 허용값은 같은 값
+    ("허용 압력 80~200 kPa", "허용 압력 200 kPa"),
+    ("허용 압력 80~200 kPa", "허용 압력 150 kPa"),
+    ("허용 압력 범위 80~200 kPa", "허용 압력 80~200 kPa"),
+    # 허용 오차·편차는 한계 값이 아니라 범위 묶음: 허용 구간과 같은 문서에 있어도 충돌 없음
+    ("허용 압력 80~200 kPa. 압력 허용 오차 2 kPa", "허용 압력 80~200 kPa"),
+    ("허용 압력 80~200 kPa. 압력 허용오차 2 kPa", "허용 압력 80~200 kPa"),
+])
+def test_allowed_range_is_not_compared_with_operating_range(left, right):
+    assert _result(left, right).passed
+
+
+def test_single_range_word_value_with_location_is_not_merged_into_the_location_bundle():
+    """Only a real interval drops '/범위'; '흡입 압력 범위 100 kPa' is no suction value."""
+    assert _result("흡입 압력 범위 100 kPa", "흡입 압력 120 kPa").passed
+
+
+@pytest.mark.parametrize("left,right", [
+    ("허용 압력 80~200 kPa", "허용 압력 80~250 kPa"),
+    ("허용 압력 300 kPa", "허용 압력 80~250 kPa"),
+    ("압력 범위 100~200 kPa", "운전 압력 100~150 kPa"),
+])
+def test_allowed_ranges_differing_from_each_other_still_conflict(left, right):
+    assert _result(left, right).reason is AbstainReason.VALUE_CONFLICT
