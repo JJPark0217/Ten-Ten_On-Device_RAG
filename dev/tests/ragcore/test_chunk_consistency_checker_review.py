@@ -1,0 +1,48 @@
+"""Strict cross-document interval comparisons and SAFE evidence term discovery."""
+import pytest
+
+from ondevice_rag.ragcore.domain.enums import AbstainReason
+from ondevice_rag.ragcore.domain.objects import QueryMeta
+from ondevice_rag.ragcore.safe.chunk_consistency_checker import ChunkConsistencyChecker
+from .test_haoqian_hardening import _chunk
+
+
+def _result(left, right, *, terms=("압력",)):
+    return ChunkConsistencyChecker().check(
+        (_chunk(1, "A", left), _chunk(2, "B", right)),
+        QueryMeta(measured_terms=terms),
+    )
+
+
+@pytest.mark.parametrize("left,right", [
+    ("운전 압력 100 kPa 이상 150 kPa 이하", "운전 압력 100~150 kPa"),
+    ("운전 압력 100 kPa에서 150 kPa 사이", "운전 압력 100~150 kPa"),
+    ("운전 압력 100 kPa부터 150 kPa까지", "운전 압력 100~150 kPa"),
+    ("정상 압력 100~150 kPa", "정상 압력 100~150 kPa. 정상 압력 120 kPa"),
+    ("운전 압력 120 kPa", "운전 압력 100~150 kPa"),
+])
+def test_scalars_inside_explicit_interval_do_not_trigger_conflict(left, right):
+    assert _result(left, right).passed
+
+
+@pytest.mark.parametrize("left,right", [
+    ("압력 100~150 kPa", "압력 범위 100~200 kPa"),
+    ("운전 압력 범위 100~150 kPa", "압력 범위 100~200 kPa"),
+    ("허용 압력 범위는 100~150 kPa", "운전 압력 100~200 kPa"),
+    ("흡입 압력 100~120 kPa", "흡입 압력 200 kPa"),
+    ("운전 압력 200 kPa", "운전 압력 100~150 kPa"),
+])
+def test_different_range_boundary_or_outside_scalar_rejected(left, right):
+    assert _result(left, right).reason is AbstainReason.VALUE_CONFLICT
+
+
+def test_location_remains_distinct_between_suction_and_discharge():
+    assert _result("흡입 압력 100~150 kPa", "토출 압력 300 kPa").passed
+
+
+def test_question_without_measurement_term_still_checks_evidence():
+    assert _result("AL05 경보 압력 150 kPa", "AL05 경보 압력 160 kPa", terms=()).reason is AbstainReason.VALUE_CONFLICT
+
+
+def test_explicit_pressure_does_not_compare_unrelated_temperature():
+    assert _result("압력 100 kPa 온도 30°C", "압력 100 kPa 온도 50°C").passed

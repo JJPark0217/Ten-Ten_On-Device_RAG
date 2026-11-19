@@ -75,7 +75,7 @@ def validate_rules(data: object) -> dict:
 
 def default_rules_path() -> Path:
     """Use the repository dictionary for local development."""
-    return Path(__file__).resolve().parents[3] / "rules" / "v1.json"
+    return Path(__file__).resolve().parents[3] / "rules" / "v2.json"
 
 
 def make_rule_components(bundle: dict):

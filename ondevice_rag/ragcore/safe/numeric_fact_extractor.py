@@ -1,4 +1,4 @@
-"""Find measured values, normalize their units, and classify measurement context.
+﻿"""Find measured values, normalize their units, and classify measurement context.
 
 The SAFE path compares *equivalent* measurements across document versions.
 A normal operating value must not be compared with an alarm threshold, and
@@ -6,14 +6,14 @@ ranges with multiple endpoints must not conflict with an identical range.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import unicodedata
 from collections.abc import Mapping
 
 
 _NUMBER = r"[-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
-_UNIT = r"°[FC]|℃|℉|kPa|psi|bar|m³/h|m3/h|L/min|N·m|Nm|mm/s|rpm|Hz|sec|min|초|분|s|V|A"
+_UNIT = r"°[FC]|℃|℉|kgf/cm(?:²|2)|MPa|kPa|psi|bar|m³/h|m3/h|L/min|N·m|Nm|mm/s|rpm|Hz|sec|min|초|분|s|V|A"
 _VALUE = re.compile(rf"(?<![\w.])({_NUMBER})\s*({_UNIT})(?![A-Za-z])", re.IGNORECASE)
 # Paragraph/semicolon boundaries always reset the measurement label. A period
 # permits chained continuation only when EACH following sentence explicitly
@@ -56,7 +56,7 @@ _UNITS_BY_TERM = {
 }
 
 # These are defaults for direct NumericFactExtractor use. The production rule
-# bundle has the same groups; teams can extend its rules/v1.json without code
+# bundle has the same groups; teams can extend a new versioned rule bundle
 # changes. Keep measurement locations separate from operating/alarm states.
 DEFAULT_QUALIFIER_GROUPS = {
     "운전값": ("정상", "운전", "기준", "상용"),
@@ -64,7 +64,7 @@ DEFAULT_QUALIFIER_GROUPS = {
     "상한": ("최대", "최고", "상한"),
     "하한": ("최소", "최저", "하한"),
     "설정값": ("설정", "목표"),
-    "차단값": ("차단", "트립", "안전", "정지"),
+    "차단값": ("차단", "트립", "정지"),
     "흡입": ("흡입",),
     "토출": ("토출",),
     "입력": ("입력",),
@@ -81,6 +81,9 @@ class NumericFact:
     value: float
     unit: str
     context: str = "운전값"
+    # Assigned only to two endpoints visibly connected by a range separator.
+    # compare=False preserves the legacy public NumericFact equality contract.
+    range_id: int | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -111,9 +114,14 @@ class NumericFactExtractor:
         self.known_terms = tuple(dict.fromkeys(
             unicodedata.normalize("NFC", str(t)) for t in (known_terms or _DEFAULT_TERMS)
         ))
-        source = DEFAULT_QUALIFIER_GROUPS if qualifier_groups is None else qualifier_groups
-        if not isinstance(source, Mapping):
+        if qualifier_groups is not None and not isinstance(qualifier_groups, Mapping):
             raise ValueError("numeric_qualifier_groups must be an object")
+        # A partial rule update must not silently discard measurement-location
+        # distinctions (e.g. suction vs discharge).  Explicit overrides for a
+        # particular group still take precedence over the built-in synonyms.
+        source = dict(DEFAULT_QUALIFIER_GROUPS)
+        if qualifier_groups is not None:
+            source.update(qualifier_groups)
         groups = {}
         for group, synonyms in source.items():
             if not isinstance(group, str) or not isinstance(synonyms, (tuple, list)) or not all(
@@ -134,6 +142,10 @@ class NumericFactExtractor:
             return (val - 32) * 5 / 9, "°C"
         if key in ("°c", "℃"):
             return val, "°C"
+        if key == "mpa":
+            return val * 1000, "kPa"
+        if key in ("kgf/cm²", "kgf/cm2"):
+            return val * 98.0665, "kPa"
         if key == "psi":
             return val * 6.894757293, "kPa"
         if key == "bar":
@@ -159,15 +171,17 @@ class NumericFactExtractor:
         return val, unit
 
     def _context(self, section: str, start: int, end: int, number_start: int,
-                 number_end: int, *, suffix_end: int, is_range: bool = False) -> str:
-        # Look before the label, between the label and number, and after
-        # the number for phrases such as "100 kPa 이상이면 정상". Only inspect
-        # the current clause and do not read into the next labelled value.
-        prefix_start = max(0, start - 18)
+                 number_end: int, *, suffix_end: int, is_range: bool = False,
+                 clause_start: int = 0) -> str:
+        # Qualifiers belong to the *current* measurement, never the previous
+        # value. Post-value qualifiers are bounded by the next measurement.
+        prefix_start = max(clause_start, start - 18)
         before = section[prefix_start:start]
         between = section[end:number_start] if end <= number_start else ""
         after = section[number_end:suffix_end]
         matches = []
+        priorities = {"경보값": 0, "차단값": 0, "상한": 0, "하한": 0,
+                      "설정값": 1, "운전값": 2, "범위": 3}
         for group, words in self.qualifier_groups.items():
             for word in words:
                 for part, offset in ((before, prefix_start), (between, end),
@@ -179,11 +193,34 @@ class NumericFactExtractor:
                                     else absolute_start - number_end if absolute_start >= number_end
                                     else 0)
                         matches.append((distance, -len(word), group))
-        locations = [match for match in matches if match[2] in _LOCATION_GROUPS]
-        modifiers = [match for match in matches if match[2] not in _LOCATION_GROUPS]
+        # In "150 kPa에서 경보하고 100 kPa에서 운전", the post-value
+        # predicate is tied to that value; it outranks preceding states.
+        post_states = []
+        if re.match(r"\s*(?:에서|에\s*도달하면|가\s*되면|이\s*되면|이면|일\s*때|시)", after):
+            for group, words in self.qualifier_groups.items():
+                if group in _LOCATION_GROUPS or group == "범위":
+                    continue
+                for word in words:
+                    found = re.search(re.escape(word), after, re.IGNORECASE)
+                    if found:
+                        post_states.append((found.start(), group))
+        locations = [m for m in matches if m[2] in _LOCATION_GROUPS]
+        modifiers = [m for m in matches if m[2] not in _LOCATION_GROUPS]
         location = min(locations)[2] if locations else None
-        state = "범위" if is_range else (min(modifiers)[2] if modifiers else "운전값")
-        # A measurement position never gets conflated with another position.
+        # A strong qualifier in the same noun phrase overrides generic words
+        # such as 기준 or 설정, but not a qualifier belonging to a previous value.
+        state = min(modifiers, key=lambda m: (priorities.get(m[2], 2), m[0], m[1]))[2] if modifiers else "운전값"
+        if post_states:
+            # A clause can mention a *later* threshold after the current one:
+            # '100 kPa이면 정상이며 경보는 150 kPa'.  The first post-value state
+            # belongs to 100, regardless of later alarm-priority keywords.
+            state = min(post_states, key=lambda item: item[0])[1]
+        if state == "범위":
+            # '압력 범위 100~150' and '압력 100~150' describe the same state.
+            # The explicit separator, not the word 범위, marks an interval.
+            state = "운전값"
+        if is_range and state != "범위":
+            state += "/범위"
         return location if location and state == "운전값" else (f"{location}/{state}" if location else state)
 
     @staticmethod
@@ -213,13 +250,16 @@ class NumericFactExtractor:
         return labels
 
     def discover_evidence_terms(self, texts) -> tuple[str, ...]:
-        """Find measurement labels in retrieved SAFE evidence using the rule dictionary.
+        """Expose measured labels in evidence to SAFE and verification callers.
 
-        The query can omit a label (for example, ask only about an alarm code),
-        while the actual manuals specify alarm pressure/temperature. Limit
-        discovery to configured names, rather than inferring a measurement
-        solely from an unlabeled number or unit.
+        Retain this API for KeyFactExtractor (introduced by server PR #47).
+        It does not infer a label from numbers or units alone.
         """
+        # Accept both a single document string and an iterable of strings.
+        # Iterating directly over a str would produce one-character fragments
+        # and silently report no evidence terms to downstream verification.
+        if isinstance(texts, str):
+            texts = (texts,)
         evidence = tuple(unicodedata.normalize("NFC", text).casefold() for text in texts)
         return tuple(term for term in self.known_terms
                      if any(term.casefold() in text for text in evidence))
@@ -230,6 +270,7 @@ class NumericFactExtractor:
             return []
         text = unicodedata.normalize("NFC", text)
         facts = []
+        next_range_id = 0
         vocabulary = tuple(dict.fromkeys((*self.known_terms, *requested)))
 
         for block in _BLOCK_SECTION.split(text):
@@ -266,6 +307,11 @@ class NumericFactExtractor:
                     if labels:
                         nearest = [min(labels, key=lambda item: proximity(item, match))
                                    for match in values]
+                        # Range endpoints share a measurement label even if
+                        # another label follows the first endpoint.
+                        for j in range(1, len(values)):
+                            if re.fullmatch(r"\s*[~∼～–—-]\s*", section[values[j - 1].end():values[j].start()]):
+                                nearest[j] = nearest[j - 1]
                         inherited_label = labels[-1][2]
                     elif inherited_label:
                         # Comma clauses can omit the label. The beginning of
@@ -273,6 +319,27 @@ class NumericFactExtractor:
                         nearest = [(0, 0, inherited_label) for _ in values]
                     else:
                         continue
+
+                    # Build range pairs from the *source separator*, not from
+                    # adjacency in the final facts list. Independently written
+                    # scalars (even ones labelled 범위) are never joined across
+                    # sentences, punctuation or missing/filtered values.
+                    range_ids = {}
+                    pair_index = 0
+                    while pair_index + 1 < len(values):
+                        first, second = values[pair_index:pair_index + 2]
+                        joined = re.fullmatch(
+                            r"\s*[~∼～–—-]\s*", section[first.end():second.start()]
+                        )
+                        first_unit = self.normalize(1, first.group(2))[1]
+                        second_unit = self.normalize(1, second.group(2))[1]
+                        if joined and nearest[pair_index] == nearest[pair_index + 1] and first_unit == second_unit:
+                            next_range_id += 1
+                            range_ids[pair_index] = next_range_id
+                            range_ids[pair_index + 1] = next_range_id
+                            pair_index += 2
+                        else:
+                            pair_index += 1
 
                     for i, match in enumerate(values):
                         start, end, term = nearest[i]
@@ -284,18 +351,40 @@ class NumericFactExtractor:
                         allowed = _UNITS_BY_TERM.get(term)
                         if allowed is not None and unit not in allowed:
                             continue
-                        range_pair = any(
-                            nearest[j] == nearest[i] and
-                            ((j == i - 1 and _RANGE_SEPARATOR.search(section[values[j].end():match.start()]))
-                             or (j == i + 1 and _RANGE_SEPARATOR.search(section[match.end():values[j].start()])))
-                            for j in (i - 1, i + 1) if 0 <= j < len(values)
+                        range_pair = i in range_ids
+                        # A range's right endpoint shares the first endpoint's
+                        # measurement context, regardless of the next label.
+                        previous_is_range = (
+                            i > 0 and i in range_ids and
+                            range_ids.get(i - 1) == range_ids[i]
                         )
-                        later_label = any(label_start >= match.end() for label_start, _, _ in labels)
-                        suffix_end = (match.end() if later_label else
-                                      values[i + 1].start() if i + 1 < len(values) else len(section))
-                        context = self._context(section, start, end, match.start(), match.end(),
-                                                suffix_end=suffix_end, is_range=range_pair)
-                        facts.append(NumericFact(term, value, unit, context))
+                        if previous_is_range:
+                            context = facts[-1].context if facts else "운전값/범위"
+                        else:
+                            next_label = min((label_start for label_start, _, _ in labels
+                                              if label_start >= match.end()), default=len(section))
+                            next_value = values[i + 1].start() if i + 1 < len(values) else len(section)
+                            # If a range follows, allow its second endpoint
+                            # but stop at the next *label* and measurement.
+                            suffix_end = min(next_label, next_value)
+                            if next_label < len(section):
+                                # A qualifier immediately preceding the next
+                                # measurement label belongs to that label.
+                                tail = section[match.end():next_label]
+                                for words in self.qualifier_groups.values():
+                                    for word in words:
+                                        found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
+                                        if found:
+                                            suffix_end = min(suffix_end, match.end() + found.start(1))
+                            # The previous measurement is a hard left boundary.
+                            prior_end = values[i - 1].end() if i else 0
+                            prior_label_end = max((le for ls, le, _ in labels
+                                                   if ls < start and le <= start), default=0)
+                            clause_start = max(prior_end, prior_label_end if prior_end else 0)
+                            context = self._context(section, start, end, match.start(), match.end(),
+                                                    suffix_end=suffix_end, is_range=range_pair,
+                                                    clause_start=clause_start)
+                        facts.append(NumericFact(term, value, unit, context, range_ids.get(i)))
                         if labels:
                             has_explicit_fact = True
                         elif from_prior_sentence and term == from_prior_sentence:
@@ -309,3 +398,5 @@ class NumericFactExtractor:
                 elif has_inherited_fact and not distinct:
                     active_label = from_prior_sentence
         return facts
+
+

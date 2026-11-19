@@ -32,7 +32,7 @@ def test_single_trailing_unit_range_extracts_both_endpoints(text, values, unit):
     assert len(facts) == 2, facts
     assert [f.value for f in facts] == pytest.approx(values)
     assert [f.unit for f in facts] == [unit, unit]
-    assert [f.context for f in facts] == ['범위', '범위']
+    assert [f.context for f in facts] == ['운전값/범위', '운전값/범위']
 
 
 @pytest.mark.parametrize('a_text,b_text,conflict', [
@@ -41,7 +41,7 @@ def test_single_trailing_unit_range_extracts_both_endpoints(text, values, unit):
     ('압력 범위 100~150 kPa', '압력 범위 100~150 kPa', False),
     ('압력 범위 100~150 kPa', '압력 범위 100 kPa ~ 150 kPa', False),
     ('압력 범위 100~150 kPa', '압력 범위 100 kPa', False),
-    ('압력 범위 100~150 kPa', '압력 범위 100~160 kPa, 압력 범위 120~150 kPa', False),  # A is a subset
+    ('압력 범위 100~150 kPa', '압력 범위 100~160 kPa, 압력 범위 120~150 kPa', True),  # extra range is not equivalent
     ('압력 범위 100~150 kPa', '압력 범위 1~1.5 bar', False),
 ])
 def test_range_comparison_matches_reviewer_set_rules(a_text, b_text, conflict):

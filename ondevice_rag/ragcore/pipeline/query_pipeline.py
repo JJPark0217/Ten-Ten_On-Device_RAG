@@ -11,7 +11,7 @@ import unicodedata
 import uuid
 
 from ..domain.enums import (AbstainReason, FinalProcessingMode, OperatingMode,
-                            ProcessedBy, ProcessingMode, QueryStatus)
+                            ProcessedBy, ProcessingMode, QueryStatus, ConfidenceLevel)
 from ..domain.exceptions import GenerationCancelled
 from ..domain.objects import QueryContext, QueryResult
 from ..analysis.query_metadata_extractor import QueryMetadataExtractor
@@ -168,8 +168,11 @@ class QueryPipeline:
                 missing = tuple(code for code in ctx.meta.unknown_codes
                                 if not self._code_in_chunks(code, ctx.first.hits))
                 if missing:
-                    ctx.decided_mode = ProcessingMode.SAFE
+                    if ctx.decided_mode in (ProcessingMode.NORMAL, ProcessingMode.ECO):
+                        ctx.decided_mode = ProcessingMode.SAFE
                     ctx.decision_reason = "UNKNOWN_CODE_MISSING_IN_FIRST_EVIDENCE"
+            if ctx.first.hits and ctx.confidence.level is ConfidenceLevel.VERY_LOW:
+                ctx.decided_mode = ProcessingMode.ABSTAIN
             if ctx.decided_mode is ProcessingMode.ABSTAIN:
                 return self._finish_abstain(ctx, AbstainReason.LOW_CONFIDENCE)
             evidence = ctx.first.hits
@@ -204,8 +207,11 @@ class QueryPipeline:
     @staticmethod
     def _code_in_chunks(code, hits):
         text_code = unicodedata.normalize("NFC", code)
-        pattern = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(text_code) +
-                             r"(?![A-Za-z0-9_-])", re.IGNORECASE)
+        pieces = re.findall(r"[A-Za-z가-힣]+|[0-9]+", text_code)
+        if not pieces:
+            return False
+        pattern = re.compile(r"(?<![A-Za-z0-9가-힣])" + r"[\s._-]*".join(map(re.escape, pieces)) +
+                             r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9가-힣])", re.IGNORECASE)
         return any(pattern.search(unicodedata.normalize("NFC", hit.text)) for hit in hits)
 
     def _run_safe_path(self, ctx, scope, on_stage=None, cancel_requested=None):
@@ -217,10 +223,20 @@ class QueryPipeline:
             else:
                 vector = self.embedder.embed_texts([ctx.expanded])[0]
             ctx.second = self.retriever.retrieve(vector, ctx.meta, scope, k=10)
-            if ctx.second.hits:
-                ctx.second_score = self.confidence_evaluator.evaluate(ctx.second.hits).score
+            second_confidence = (
+                self.confidence_evaluator.evaluate(ctx.second.hits)
+                if ctx.second.hits else None
+            )
+            if second_confidence is not None:
+                ctx.second_score = second_confidence.score
         if not ctx.second.hits:
             ctx.abstain = self.abstain_responder.build_notice(AbstainReason.NO_RESULT)
+            return None
+        # SAFE answers use *second* retrieval evidence, so its confidence
+        # must be checked even if the first search was highly confident.
+        if second_confidence.level is ConfidenceLevel.VERY_LOW:
+            ctx.abstain = self.abstain_responder.build_notice(
+                AbstainReason.LOW_CONFIDENCE, {"evidence": ctx.second.hits})
             return None
         with self._stage(ctx, "consistency", on_stage, cancel_requested):
             result = self.consistency_checker.check(ctx.second.hits, ctx.meta)
