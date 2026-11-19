@@ -489,7 +489,9 @@ class DeviceSyncAgent:
             or link.wipe_required
             or link.results_ready
             or self.has_pending_report
-            or not self._first_sync_done
+            # 첫 연결 동기화는 ACTIVE에서만 할 수 있다. 승인 전·사용 중지로 시작하면 가드가 매번 건너뛰어 이 조건이
+            # 30초마다 참이 되므로 뺀다(ISS-171). ACTIVE가 되면 다음 확인 때 다시 조건이 된다.
+            or (not self._first_sync_done and link.device_status == DeviceStatus.ACTIVE)
         )
 
     # ------------------------------------------------------------ 연결 주기(D-21)

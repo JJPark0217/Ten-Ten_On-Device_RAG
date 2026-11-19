@@ -1165,6 +1165,22 @@ def test_주기_확인_조건을_하나씩(make, api, monitor, clock, events):
     assert agent._periodic_due()
 
 
+@pytest.mark.parametrize("status", [SUSPENDED, DeviceStatus.PENDING])
+def test_ACTIVE가_아니면_첫_연결_동기화를_이유로_주기를_돌지_않는다(make, monitor, status):
+    """ISS-171: 가드가 매번 건너뛰는 상태에서 30초마다 주기를 도는 것을 막는다. ACTIVE가 되면 다시 조건이 된다."""
+    agent = make()
+    monitor.put(device_status=status)
+    assert not agent._first_sync_done and not agent._periodic_due()
+    monitor.put(device_status=ACTIVE)
+    assert agent._periodic_due()
+
+
+def test_사용_중지여도_삭제_지시는_주기_조건이다(make, monitor):
+    agent = make()
+    monitor.put(device_status=SUSPENDED, wipe_required=True)
+    assert agent._periodic_due()
+
+
 def test_stop으로_깨어나면_쌓인_트리거로_주기를_돌지_않는다(worker):
     worker.start()
     worker.wait_until(lambda: worker.results)
