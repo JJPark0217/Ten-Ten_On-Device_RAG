@@ -215,9 +215,10 @@ class NumericFactExtractor:
             # '100 kPa이면 정상이며 경보는 150 kPa'.  The first post-value state
             # belongs to 100, regardless of later alarm-priority keywords.
             state = min(post_states, key=lambda item: item[0])[1]
-        if state == "범위":
+        if is_range and state == "범위":
             # '압력 범위 100~150' and '압력 100~150' describe the same state.
             # The explicit separator, not the word 범위, marks an interval.
+            # A single value such as '허용 압력 200' stays in its own bundle.
             state = "운전값"
         if is_range and state != "범위":
             state += "/범위"

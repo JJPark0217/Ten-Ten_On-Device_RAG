@@ -211,7 +211,7 @@ class QueryPipeline:
         if not pieces:
             return False
         pattern = re.compile(r"(?<![A-Za-z0-9가-힣])" + r"[\s._-]*".join(map(re.escape, pieces)) +
-                             r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9가-힣])", re.IGNORECASE)
+                             r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9])", re.IGNORECASE)
         return any(pattern.search(unicodedata.normalize("NFC", hit.text)) for hit in hits)
 
     def _run_safe_path(self, ctx, scope, on_stage=None, cancel_requested=None):

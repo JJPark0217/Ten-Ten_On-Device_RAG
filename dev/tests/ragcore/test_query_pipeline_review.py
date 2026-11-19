@@ -32,6 +32,42 @@ def test_real_device_and_alarm_code_variants_are_recognized(code, evidence):
     assert QueryPipeline._code_in_chunks(code, (_hit(evidence),))
 
 
+@pytest.mark.parametrize("code,evidence", [
+    ("AL05", "AL05가 발생하면 전원을 확인"),
+    ("MEP-803A", "MEP-803A의 점검 주기"),
+    ("RS485", "RS485로 연결"),
+    ("펌프 2호기", "펌프 2호기는 정지 상태"),
+    ("2호 펌프", "2호 펌프를 점검"),
+    ("P-101", "P-101은 정상"),
+])
+def test_code_followed_by_korean_particle_is_recognized(code, evidence):
+    """PR #48 regression: a particle right after the code must not hide it."""
+    assert QueryPipeline._code_in_chunks(code, (_hit(evidence),))
+
+
+@pytest.mark.parametrize("code,evidence", [
+    ("AL05", "AL050 발생"),
+    ("PUMP-01", "PUMP-012 점검"),
+    ("2호기", "12호기 점검"),
+    ("2호기", "제2호기 점검"),
+])
+def test_code_inside_longer_alphanumeric_run_is_not_confirmed(code, evidence):
+    assert not QueryPipeline._code_in_chunks(code, (_hit(evidence),))
+
+
+def test_code_with_particle_in_evidence_answers_in_complete_query_pipeline():
+    class Store:
+        def search_similar(self, vector, k, where, collection=None):
+            return [replace(_chunk(1, "A", "AL05가 발생하면 전원을 확인", "PUMP-01"),
+                            similarity=0.95)]
+
+    with TemporaryDirectory() as folder:
+        pipeline = QueryPipeline(embedder=FakeEmbedder(), vector_store=Store(),
+                                 engine=FakeEngine(), log_writer=QueryLogWriter(folder))
+        outcome = pipeline.run("AL05 경보 조치 방법", _scope())
+    assert outcome.status is QueryStatus.ANSWERED
+
+
 def test_korean_device_mismatch_abstains_in_complete_query_pipeline():
     """Another pump's numbered instruction is not evidence for pump #2."""
     class Store:

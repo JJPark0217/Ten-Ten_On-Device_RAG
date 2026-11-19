@@ -11,7 +11,9 @@ V1_SHA256 = "05302d4a8f5c311cad82daa733afecc737f4ee9d476afbda2e2034ce0b84bda6"
 
 
 def test_published_rule_v1_has_unchanged_bytes():
-    assert hashlib.sha256((RULES / "v1.json").read_bytes()).hexdigest() == V1_SHA256
+    # core.autocrlf=true checkouts (Windows) turn the committed LF into CRLF.
+    published = (RULES / "v1.json").read_bytes().replace(b"\r\n", b"\n")
+    assert hashlib.sha256(published).hexdigest() == V1_SHA256
 
 
 def test_rule_v2_bumps_version_without_republishing_v1_payload():

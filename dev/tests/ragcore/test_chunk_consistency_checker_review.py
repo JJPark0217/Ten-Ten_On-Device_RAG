@@ -46,3 +46,18 @@ def test_question_without_measurement_term_still_checks_evidence():
 
 def test_explicit_pressure_does_not_compare_unrelated_temperature():
     assert _result("압력 100 kPa 온도 30°C", "압력 100 kPa 온도 50°C").passed
+
+
+@pytest.mark.parametrize("left,right,terms", [
+    ("허용 압력 200 kPa", "운전 압력 100 kPa", ("압력",)),
+    ("허용 압력 200 kPa", "압력 100 kPa", ("압력",)),
+    ("허용 전류 10 A", "정격 전류 5 A", ("전류",)),
+    ("흡입 허용 압력 200 kPa", "흡입 압력 100 kPa", ("압력",)),
+])
+def test_single_allowed_value_is_not_compared_with_operating_value(left, right, terms):
+    """PR #48 regression: only an explicit interval joins the operating-value bundle."""
+    assert _result(left, right, terms=terms).passed
+
+
+def test_single_allowed_values_still_conflict_with_each_other():
+    assert _result("허용 압력 200 kPa", "허용 압력 300 kPa").reason is AbstainReason.VALUE_CONFLICT
