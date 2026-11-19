@@ -78,6 +78,21 @@ def test_h2_honors_real_token_count_and_real_sources():
     assert counter(answer.prompt) + 512 <= 1100
 
 
+def test_h2_reserves_chat_template_tokens_besides_output_limit():
+    # count_tokens() ignores what the chat template adds at generation time, so the
+    # prompt must leave room for it, or llama.cpp silently shortens the output.
+    chunks = [hit(text='압력 테스트 ' * 25) for _ in range(6)]
+    counter = lambda text: len(text)
+    class Engine(FakeEngine):
+        count_tokens = staticmethod(counter)
+    n_ctx = 1100
+    answer = AnswerGenerator(prompt_builder=EvidencePromptBuilder(n_ctx=n_ctx)).generate(
+        '압력?', chunks, ProcessingMode.SAFE, Engine())
+    template = AnswerGenerator.CHAT_TEMPLATE_RESERVE
+    assert template >= 64
+    assert counter(answer.prompt) + 512 + template <= n_ctx
+
+
 def test_h2_no_evidence_fits_only_then_is_error():
     builder = EvidencePromptBuilder(n_ctx=80, reserve_tokens=10,
                                     token_counter=lambda text: len(text))

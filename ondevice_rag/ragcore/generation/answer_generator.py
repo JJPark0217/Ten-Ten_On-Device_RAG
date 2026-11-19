@@ -10,6 +10,11 @@ from .evidence_prompt_builder import EvidencePromptBuilder
 class AnswerGenerator:
     DEFAULT_K = {"ECO": 3, "NORMAL": 6, "SAFE": 10}
     DEFAULT_MAX_TOKENS = {"ECO": 256, "NORMAL": 384, "SAFE": 512}
+    # count_tokens() counts only the prompt text. The chat template adds tokens at
+    # generation time (Qwen2.5: default system sentence + role markers, about 30),
+    # and when the prompt grows past n_ctx, llama-cpp-python silently shortens the
+    # output limit. Keep headroom (twice the measured amount) in the reserve.
+    CHAT_TEMPLATE_RESERVE = 64
 
     def __init__(self, prompt_builder=None, k_by_mode=None, tokens_by_mode=None, seed: int = 42):
         self.k_by_mode = {**self.DEFAULT_K, **(k_by_mode or {})}
@@ -33,7 +38,8 @@ class AnswerGenerator:
         if not callable(counter):
             counter = None
         prompt, actual_hits = self.prompt_builder.build_with_evidence(
-            question, chosen, reserve_tokens=limit, token_counter=counter)
+            question, chosen, reserve_tokens=limit + self.CHAT_TEMPLATE_RESERVE,
+            token_counter=counter)
         options = GenerationOptions(max_tokens=limit, temperature=0, seed=self.seed, want_logprobs=False)
         generate = engine.generate
         kwargs = {}
