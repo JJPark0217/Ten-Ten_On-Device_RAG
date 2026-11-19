@@ -61,6 +61,9 @@ BACKOFF_MAX_S = 3600.0
 # LocalIndexSwitcher.wipe_all의 삭제 key 목록에 없으므로 삭제가 끝나도 남는다. 0은 번호 없는(또는 읽을 수 없는) 지시
 WIPE_PENDING_KEY = "wipe_pending_seq"
 _UNLOADED = object()   # 저장값을 아직 읽지 않았다는 표시(None은 '저장된 지시 없음')
+# 연결 알림 안에서 저장값 잠금(_wipe_lock)을 기다리는 최대 시간(초). 알림은 ConnectionMonitor의 잠금을 쥔 채 불리므로 오래
+# 기다리면 heartbeat·오프라인 고정(pause)이 같이 밀린다. 못 잡으면 건너뛰고 다음 주기 시작에서 저장한다
+LINK_LOCK_WAIT_S = 2.0
 
 
 class SyncStage(str, Enum):
@@ -274,6 +277,9 @@ class DeviceSyncAgent:
                         TIMEOUT_HEARTBEAT 2 + 여유 3). 커밋 직전에 떠난 heartbeat의 낡은 참 값으로 한 번 더 돌지 않게 한다.
                         시작 조립(D-40)이 ConnectionMonitor의 interval_s와 같은 설정값에서 계산해 넘긴다.
     clock               백오프·settle 시각을 재는 함수(기본 time.monotonic. 테스트가 가짜 시계를 넣는다).
+    link_connect        연결 알림 안에서 삭제 지시를 저장할 때 쓰는 DB 연결 함수(ISS-173). 알림은 ConnectionMonitor의 잠금을
+                        쥔 채 불리므로, 시작 조립(D-40)이 연결 모니터와 같은 짧은 대기 연결(MONITOR_DB_TIMEOUT_S)을 넘겨
+                        heartbeat 주기를 DB 대기로 넘기지 않게 한다. 비우면 connect를 쓴다.
 
     전제(LocalIndexSwitcher의 전제와 같다): sync_database·flush_pending_report·run_connected_cycle은 동기화 워커 스레드
     하나에서만 차례로 부른다. 화면의 '지금 동기화'도 이 메서드를 직접 부르지 않고 워커에 요청한다(request(MANUAL)): 직접
@@ -328,6 +334,7 @@ class DeviceSyncAgent:
         poll_interval_s: float = 30.0,
         settle_s: float = 10.0,
         clock: Callable[[], float] = time.monotonic,
+        link_connect: Callable[[], AbstractContextManager[sqlite3.Connection]] | None = None,
     ) -> None:
         if not isinstance(page_size, int) or isinstance(page_size, bool) or page_size < 1:
             raise ValueError(f"page_size는 1 이상의 정수여야 합니다: {page_size!r}")
@@ -369,6 +376,7 @@ class DeviceSyncAgent:
         self._settle_until: float | None = None   # 이 clock() 시각 전에는 link.sync_required를 무시한다
         # 전체 삭제 지시 보존(ISS-173). 저장값(WIPE_PENDING_KEY)은 연결 알림 스레드와 워커가 함께 만지므로 _wipe_lock으로 지킨다
         self._wipe_lock = threading.Lock()
+        self._link_connect = link_connect or connect
         self._wipe_pending: object = _UNLOADED    # 저장값의 사본: int(지시 번호, 0은 번호 없음) | None | _UNLOADED
         self._wiped_seq: int | None = None        # 이 프로세스에서 wipe_all이 끝난 지시 번호(보고만 남은 지시의 재삭제를 건너뜀)
 
@@ -462,7 +470,7 @@ class DeviceSyncAgent:
             return
         try:
             # 연결이 끊기면 LinkStatus가 지시를 잊으므로, 본 지시는 여기서 바로 저장한다(ISS-173). 짧은 쓰기 한 번이다
-            self._track_wipe_pending(new)
+            self._track_wipe_pending(new, in_notification=True)
         except Exception:   # noqa: BLE001 - 저장하지 못해도 알림은 계속한다. 다음 주기 시작에서 다시 시도한다
             logger.exception("전체 삭제 지시를 저장하지 못했습니다")
         if not old.reachable and new.reachable:
@@ -641,11 +649,11 @@ class DeviceSyncAgent:
 
     # ------------------------------------------------------------ 전체 삭제 지시 보존(ISS-173)
 
-    def _load_wipe_pending(self) -> int | None:
+    def _load_wipe_pending(self, connect: Callable[[], AbstractContextManager[sqlite3.Connection]] | None = None) -> int | None:
         """저장된 삭제 지시 번호를 읽는다(0은 번호 없음). 없으면 None. 정수가 아니거나 음수면 '번호 없는 지시'(0)로 본다:
         지울 지시가 있었는지 알 수 없으면 지우는 쪽이 안전하다. 호출 쪽이 _wipe_lock을 쥔다."""
         if self._wipe_pending is _UNLOADED:
-            with self._connect() as conn:
+            with (connect or self._connect)() as conn:
                 text = self._settings.get(conn, WIPE_PENDING_KEY)
             value: int | None
             if text is None:
@@ -663,32 +671,48 @@ class DeviceSyncAgent:
         with self._wipe_lock:
             return self._load_wipe_pending()
 
-    def _store_wipe_pending(self, seq: int | None) -> None:
+    def _store_wipe_pending(
+        self, seq: int | None, connect: Callable[[], AbstractContextManager[sqlite3.Connection]] | None = None
+    ) -> None:
         """저장값을 바꾼다(None이면 지운다). 저장에 성공한 뒤에만 사본을 바꾼다. 호출 쪽이 _wipe_lock을 쥔다."""
-        with self._connect() as conn:
+        with (connect or self._connect)() as conn:
             if seq is None:
                 self._settings.delete_many(conn, (WIPE_PENDING_KEY,))
             else:
                 self._settings.set(conn, WIPE_PENDING_KEY, seq)
         self._wipe_pending = seq
 
-    def _track_wipe_pending(self, link: LinkStatus) -> int | None:
+    def _track_wipe_pending(self, link: LinkStatus, *, in_notification: bool = False) -> int | None:
         """heartbeat가 알려 준 삭제 지시를 저장하고, 지금 지워야 할 지시 번호(없으면 None)를 돌려준다.
 
         link.wipe_required가 참이면 번호를 저장한다(번호가 같으면 쓰지 않는다. 번호가 없으면 0). 저장된 지시는 link.wipe_required가
         거짓이 돼도(연결이 끊겨 값이 사라졌거나, 낡은 link를 들고 있거나) 버리지 않는다. 지우는 것은 완료 보고가 성공했을 때
         (_finish_wipe_pending)뿐이다. 서버는 재승인해도 wipe_required를 거두지 않고(DeviceRegistryService.approve) 삭제 완료
         보고(wiped=true)를 받아야 0으로 바꾸므로, 거짓 값에서 지시가 거두어졌다고 추정할 근거가 없다.
+
+        in_notification  연결 알림(ConnectionMonitor의 잠금을 쥔 스레드)에서 부를 때 참. link_connect(짧은 대기)로 저장하고
+                         _wipe_lock도 LINK_LOCK_WAIT_S까지만 기다린다. 워커가 그 잠금을 쥔 채 긴 DB 대기를 할 수 있어서다.
+                         잠금을 못 잡으면 저장하지 않고 None을 돌려준다(다음 주기 시작에서 다시 저장한다).
         """
-        with self._wipe_lock:
-            current = self._load_wipe_pending()
+        if in_notification:
+            connect = self._link_connect
+            if not self._wipe_lock.acquire(timeout=LINK_LOCK_WAIT_S):
+                logger.warning("전체 삭제 지시 저장 잠금을 %.1f초 안에 얻지 못해 건너뜁니다. 다음 주기 시작에서 저장합니다", LINK_LOCK_WAIT_S)
+                return None
+        else:
+            connect = self._connect
+            self._wipe_lock.acquire()
+        try:
+            current = self._load_wipe_pending(connect)
             if link.wipe_required:
                 seq = max(link.wipe_seq, 0)
                 if current != seq:
-                    self._store_wipe_pending(seq)
+                    self._store_wipe_pending(seq, connect)
                     logger.info("전체 삭제 지시(번호 %d)를 저장했습니다", seq)
                     current = seq
             return current
+        finally:
+            self._wipe_lock.release()
 
     def _finish_wipe_pending(self, seq: int) -> None:
         """seq 지시를 끝냈으니 저장값을 지운다. 그 사이에 더 새로운 지시(다른 번호)가 저장됐으면 건드리지 않는다."""

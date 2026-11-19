@@ -1421,7 +1421,7 @@ def test_저장하지_못해도_알림은_이어지고_다음_주기에_다시_�
     monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
     original = agent._store_wipe_pending
 
-    def broken(seq):
+    def broken(*args):
         raise RuntimeError("DB 잠김")
 
     agent._store_wipe_pending = broken
@@ -1429,4 +1429,48 @@ def test_저장하지_못해도_알림은_이어지고_다음_주기에_다시_�
     assert pending_seq(connect) is None and "저장하지 못했습니다" in caplog.text
     agent._store_wipe_pending = original
     agent.run_connected_cycle(())                          # 주기 시작에서 다시 저장하고 지운다
+    assert rows(connect) == [] and api.reports == [WIPED]
+
+
+def test_알림에서의_저장은_알림용_연결을_쓰고_워커_경로는_기존_연결을_쓴다(make, monitor, connect):
+    """알림은 ConnectionMonitor의 잠금을 쥔 채 불리므로 짧은 대기 연결(link_connect)로 저장한다."""
+    used: list[str] = []
+
+    def tagged(name):
+        def _connect():
+            used.append(name)
+            return connect()
+        return _connect
+
+    agent = make(link_connect=tagged("link"))
+    agent._connect = tagged("main")
+    old = monitor.link
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=4)
+    agent._on_link_change(old, monitor.link)
+    assert pending_seq(connect) == "4" and set(used) == {"link"}
+    used.clear()
+    monitor.put(wipe_seq=5)
+    agent._track_wipe_pending(monitor.link)                # 워커 경로
+    assert pending_seq(connect) == "5" and set(used) == {"main"}
+
+
+def test_알림에서_저장_잠금을_못_잡으면_기다리지_않고_건너뛰고_다음_주기에_저장한다(
+    agent, api, monitor, connect, caplog, monkeypatch
+):
+    from ondevice_rag.device.sync import device_sync_agent
+
+    monkeypatch.setattr(device_sync_agent, "LINK_LOCK_WAIT_S", 0.05)
+    old = monitor.link
+    monitor.put(device_status=SUSPENDED, wipe_required=True, wipe_seq=1)
+    agent._wipe_lock.acquire()                             # 워커가 저장값 잠금을 쥔 채 DB를 기다리는 상황
+    notified = threading.Thread(target=agent._on_link_change, args=(old, monitor.link), daemon=True)
+    try:
+        notified.start()
+        notified.join(2.0)                                 # 잠금을 기다리며 멈추지 않고 곧 돌아와야 한다
+        assert not notified.is_alive()
+    finally:
+        agent._wipe_lock.release()
+        notified.join(2.0)
+    assert pending_seq(connect) is None and "건너뜁니다" in caplog.text
+    agent.run_connected_cycle(())                          # 주기 시작에서 저장하고 지운다
     assert rows(connect) == [] and api.reports == [WIPED]

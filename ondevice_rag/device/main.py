@@ -788,7 +788,8 @@ class DeviceApp:
             self.sync_agent = DeviceSyncAgent(
                 self.connect, self.switcher, self.api, embedding_model_id=self.embedding_model_id,
                 rules_dir=self.config.paths.rules, page_size=self.config.page_size, monitor=self.connection_monitor,
-                view=self.settings, settle_s=self.config.settle_s)
+                view=self.settings, settle_s=self.config.settle_s,
+                link_connect=self.monitor_connect)   # 연결 알림 안의 삭제 지시 저장은 모니터와 같은 짧은 대기 연결로(ISS-173)
         else:
             logger.warning("Vector DB가 없어 동기화 워커를 시작하지 않습니다. 이 상태에서는 동기화와 전체 삭제를 할 수 "
                            "없습니다(개발·시연용)")
