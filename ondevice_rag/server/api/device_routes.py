@@ -207,10 +207,14 @@ class _JsonBodyRoute(APIRoute):
             body: Any = None
             if raw:
                 content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
-                if content_type == "application/json" or content_type.endswith("+json"):
+                # FastAPI와 같게 대분류가 application인 JSON만 받는다(text/foo+json은 받지 않는다)
+                if content_type == "application/json" or (
+                    content_type.startswith("application/") and content_type.endswith("+json")
+                ):
                     try:
                         body = json.loads(raw)
-                    except ValueError:      # UnicodeDecodeError(ValueError의 하위)와 JSON 문법 오류
+                    except (ValueError, RecursionError):
+                        # ValueError: JSON 문법 오류·UnicodeDecodeError. RecursionError: 아주 깊은 중첩(인증 전에 500이 되지 않게)
                         body = _INVALID_BODY
                 else:
                     body = _INVALID_BODY

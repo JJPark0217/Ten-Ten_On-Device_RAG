@@ -337,6 +337,30 @@ def test_bad_body_is_422_without_opening_a_connection(env, body):
     assert env.opened == []
 
 
+def test_very_deeply_nested_json_is_401_without_token_and_422_with_it(env):
+    """깊은 중첩은 json.loads가 RecursionError를 낸다. 인증 전에 500이 되지 않고 인증이 먼저다."""
+    token = env.active()
+    deep = b"[" * 200_000
+    headers = {"content-type": "application/json"}
+    _assert_error(env.client.post(api_paths.SYNC_PLAN, content=deep, headers=headers), 401, ErrorCode.TOKEN_INVALID)
+    response = env.client.post(api_paths.SYNC_PLAN, content=deep, headers={**headers, "Authorization": f"Bearer {token}"})
+    _assert_error(response, 422, ErrorCode.INVALID_INPUT)
+
+
+def test_json_suffix_media_type_must_be_application(env):
+    token = env.active()
+    body = b'{"db_version": 0, "doc_ids": [], "applied_level": 2, "rules_version": null, "embedding_model_id": "m"}'
+    auth = {"Authorization": f"Bearer {token}"}
+
+    def post(content_type):
+        return env.client.post(api_paths.SYNC_PLAN, content=body, headers={**auth, "content-type": content_type})
+
+    baseline = post("application/json")
+    assert baseline.status_code != 422                      # 이 본문은 형식상 올바르다
+    assert post("application/foo+json").status_code == baseline.status_code
+    _assert_error(post("text/foo+json"), 422, ErrorCode.INVALID_INPUT)
+
+
 def test_non_json_body_is_422(env):
     token = env.active()
     response = env.plan(token, b"{broken")

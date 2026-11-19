@@ -456,6 +456,41 @@ def test_other_operational_errors_are_500(env):
     assert env.heartbeat(token).status_code == 500
 
 
+def test_non_busy_error_while_authenticating_heartbeat_is_500(env):
+    """인증 연결을 여는 중의 BUSY가 아닌 오류는 503으로 숨기지 않고 500이다."""
+    token = env.active()
+
+    def broken_connect():
+        error = sqlite3.OperationalError("disk I/O error")
+        error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        raise error
+
+    env.app.state.device_token_verifier = PerRequestDeviceTokenVerifier(broken_connect)
+    assert env.heartbeat(token).status_code == 500
+
+
+def test_verifier_does_not_touch_busy_timeout_without_db_wait(env):
+    executed = []
+
+    class Spy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args):
+            executed.append(sql)
+            return self._inner.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    token = env.active()
+    verifier = PerRequestDeviceTokenVerifier(lambda: Spy(env._raw_connect()))
+    verifier.authenticate(token, DeviceEndpoint.HEARTBEAT)
+    assert not any("busy_timeout" in sql for sql in executed)
+    verifier.authenticate(token, DeviceEndpoint.HEARTBEAT, db_wait_s=0.5)
+    assert "PRAGMA busy_timeout = 500" in executed
+
+
 def test_lock_wait_logs_at_debug_not_warning(env, caplog):
     token = env.active()
     error = sqlite3.OperationalError("database is locked")
