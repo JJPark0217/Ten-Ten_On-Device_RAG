@@ -336,14 +336,17 @@ class ServerApiClient:
             body=QuerySubmitRequest(question=question, client_query_id=client_query_id),
         )
 
-    def poll_query(self, job_id: str) -> QueryJobResponse:
-        """GET /queries/{job_id}. 진행 단계와 결과를 조회한다(호출 측이 1초마다)."""
-        return self._call("GET", api_paths.QUERY_JOB.format(job_id=job_id), QueryJobResponse)
+    def poll_query(self, job_id: str, *, timeout: float | None = None) -> QueryJobResponse:
+        """GET /queries/{job_id}. 진행 단계와 결과를 조회한다(호출 측이 1초마다).
 
-    def cancel_query(self, job_id: str) -> None:
+        timeout을 주지 않으면 TIMEOUT_DEFAULT. 호출 측이 남은 마감 시간에 맞춰 줄이는 데 쓴다(ISS-127). httpx에
+        넘기는 값이라 요청 전체가 아니라 연결·읽기 등 단계마다의 한도다."""
+        return self._call("GET", api_paths.QUERY_JOB.format(job_id=job_id), QueryJobResponse, timeout=timeout)
+
+    def cancel_query(self, job_id: str, *, timeout: float | None = None) -> None:
         """DELETE /queries/{job_id}. 작업을 취소한다(204). 재시도하지 않는다: 호출 측이 취소·마감 경로에서 동기로 부르고,
-        못 보내도 서버가 다음 제출 때와 작업 마감으로 스스로 정리한다."""
-        self._call("DELETE", api_paths.QUERY_JOB.format(job_id=job_id), None)
+        못 보내도 서버가 다음 제출 때와 작업 마감으로 스스로 정리한다. timeout은 poll_query와 같다(ISS-127)."""
+        self._call("DELETE", api_paths.QUERY_JOB.format(job_id=job_id), None, timeout=timeout)
 
     # D-14 동기화
 

@@ -145,8 +145,8 @@ def test_R8_조회_직후에_취소해도_받은_서버_결과를_버린다(make
     w = make_world(server_chunks=[chunk(1, 1)], server_docs=[(1, 1)])
     real_poll = w.device.api.poll_query
 
-    def poll_then_cancel(job_id):
-        reply = real_poll(job_id)
+    def poll_then_cancel(job_id, **kwargs):
+        reply = real_poll(job_id, **kwargs)
         if reply.status is not QueryJobStatus.RUNNING:
             w.stack.coordinator.cancel()                                   # 결과를 받은 바로 그 순간 사용자가 취소
         return reply

@@ -33,6 +33,23 @@ logger = logging.getLogger(__name__)
 N_CTX = 4096  # 단말기 sLLM 컨텍스트 길이(4.8절, 6.8절)
 _SPLIT_PART = re.compile(r"-(\d{5})-of-\d{5}$")  # 여러 조각으로 나뉜 GGUF의 이름 끝(예: -00001-of-00002)
 
+# 프롬프트 본문에 든 ChatML 특수 토큰 표기(<|im_end|>, <|im_start|>, <|endoftext|> 등, ISS-163).
+# llama-cpp-python은 채팅 템플릿을 적용한 프롬프트를 특수 토큰을 읽는 방식(special=True)으로 토큰화하므로,
+# 문서나 질문에 이 글자가 그대로 있으면 제어 토큰이 되어 대화 구조(역할·끝 표시)를 흔들 수 있다.
+# '<'와 '|' 사이에 폭 없는 공백(U+200B)을 넣어 일반 글자로 만든다. 템플릿이 붙이는 진짜 제어 토큰은
+# 본문 밖에서 들어가므로 영향이 없다.
+# 전제: 단말기 모델 Qwen2.5(ChatML)의 제어 토큰은 모두 '<|이름|>' 꼴이다(im_start·im_end·endoftext·vision_*·fim_* 등).
+# '<tool_call>' 같은 사용자 정의 토큰은 special=False여도 한 토큰으로 읽히지만 역할·턴 구조와는 관계없어 그대로 둔다.
+# 다른 형식의 모델(예: '</s>', '<start_of_turn>')로 바꾸면 이 규칙도 함께 바꿔야 한다.
+# 생성은 _stream_text 한 곳에서만 하며, 메시지를 여러 개 보내거나 create_completion을 쓰게 되면 그 경로에도 건다.
+_SPECIAL_MARK = re.compile(r"<\|(?=[^<>|\s]{1,64}\|>)")
+_SPECIAL_MARK_BREAK = "<\u200b|"
+
+
+def _neutralize_special_marks(text: str) -> str:
+    """본문의 ChatML 특수 토큰 표기를 일반 글자로 바꾼다(ISS-163). 그 밖의 글자는 그대로 둔다."""
+    return _SPECIAL_MARK.sub(_SPECIAL_MARK_BREAK, text)
+
 # llama.cpp 로그 등급(ggml.h의 ggml_log_level). llama-cpp-python 0.3.36의 _logger.py는 옛 번호표를 써서
 # verbose=False일 때 경고는 stderr에 찍고 오류는 숨긴다. 그래서 이 모듈이 콜백을 바꿔 건다.
 # INFO는 적재할 때 나오는 세부 정보(약 100줄)라 DEBUG로 낮춘다. 대신 적재가 끝나면 이 모듈이 INFO로 요약한다.
@@ -138,6 +155,7 @@ class LlamaCppEngine:
 
         첫 토큰 전의 프롬프트 처리(Pi에서 수십 초)는 토큰 단위 확인으로 끊을 수 없으므로, 이미 취소된 상태면
         시작하지 않고(이때는 생성 종료도 알리지 않는다), 처리 중에는 llama.cpp 중단 콜백으로 끊는다(ISS-002).
+        프롬프트 본문의 '<|im_end|>' 같은 특수 토큰 표기는 제어 토큰이 되지 않게 일반 글자로 바꿔 넣는다(ISS-163).
         """
         if options.want_logprobs:
             raise NotImplementedError("토큰 로그확률(want_logprobs)은 검증 확장 V-06에서 구현합니다")
@@ -160,8 +178,8 @@ class LlamaCppEngine:
         엔진에 이 메서드가 있으면 어림값 대신 쓴다. 한국어는 글자 수만으로는 토큰 수를 알 수 없기 때문이다.
 
         - 문장 앞 BOS 토큰은 세지 않는다(add_bos=False). 채팅 템플릿으로 만든 실제 프롬프트도 BOS를 붙이지 않는다.
-        - '<|im_end|>' 같은 특수 토큰 표기는 일반 글자로 센다(special=False). 생성 때는 이 표기가 제어 토큰 하나가
-          되므로, 본문에 그런 글자가 있으면 실제보다 조금 많이 센다(예산을 넘지 않는 안전한 쪽).
+        - '<|im_end|>' 같은 특수 토큰 표기는 생성 때와 똑같이 일반 글자로 바꾼 뒤 센다(special=False, ISS-163).
+          그래서 본문에 그런 글자가 있어도 생성 때 실제로 넣는 토큰 수와 맞는다.
         - 채팅 템플릿이 생성 때 덧붙이는 토큰(Qwen2.5 기본 system 문장·역할 표시, 약 30토큰)은 세지 않는다.
           호출 쪽이 출력 상한과 함께 이 몫도 예비분(reserve)에 넣어야 한다. 넣지 않으면 llama-cpp-python이 출력
           상한을 말없이 줄여 답이 일찍 잘릴 수 있다(ISS-161).
@@ -171,7 +189,7 @@ class LlamaCppEngine:
             raise TypeError(f"text는 str이어야 합니다: {type(text).__name__}")
         if not text:
             return 0
-        return len(self._llama.tokenize(text.encode("utf-8"), add_bos=False, special=False))
+        return len(self._llama.tokenize(_neutralize_special_marks(text).encode("utf-8"), add_bos=False, special=False))
 
     # ------------------------------------------------------------ 내부 보조
 
@@ -190,7 +208,7 @@ class LlamaCppEngine:
         finish_reason: str | None = None
         try:
             stream = self._llama.create_chat_completion(
-                messages=[{"role": "user", "content": prompt}],
+                messages=[{"role": "user", "content": _neutralize_special_marks(prompt)}],   # ISS-163
                 max_tokens=options.max_tokens,
                 temperature=options.temperature,
                 seed=options.seed,

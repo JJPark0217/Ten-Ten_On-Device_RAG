@@ -343,9 +343,9 @@ class CountingLock(IndexLock):
         super().__init__()
         self.calls: list[str] = []
 
-    def reading(self):
+    def reading(self, **kwargs):
         self.calls.append("reading")
-        return super().reading()
+        return super().reading(**kwargs)
 
     def writing(self, timeout=None):
         self.calls.append("writing")

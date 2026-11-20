@@ -63,7 +63,7 @@ The checklist leaves certificate infrastructure, rotation and expiry management 
 sudo -u ondevice-rag env SERVER_ADDRESS=192.0.2.10 bash /opt/ondevice-rag/deploy/server/scripts/generate-self-signed-cert.sh
 ```
 
-Replace the sample address with the actual server address. The script creates `certs/server/server.crt` and `certs/server/server.key`, uses an IP or DNS subjectAltName, and copies the public certificate to `certs/pinned/server.crt`. The private key is created with mode 0600 and owned by `ondevice-rag`, so the service can read it. If created by root, set its owner to `ondevice-rag:ondevice-rag` and keep mode 0600. Do not commit `certs/`.
+Replace the sample address with the actual server address. The script creates `certs/server/server.crt` and `certs/server/server.key`, uses an IP or DNS subjectAltName, and copies the public certificate to `certs/pinned/server.crt`. The private key is created with mode 0600 and owned by `ondevice-rag`, so the service can read it. If created by root, set its owner to `ondevice-rag:ondevice-rag` and keep mode 0600. Do not commit `certs/`. The script prints the certificate's subjectAltName at the end: it must read `IP Address:<address>` for an IP address (or `DNS:<name>` for a name). For pinning the certificate on the devices, see `deploy/README.md` section 4.
 
 ## HTTPS (A-04)
 
@@ -71,7 +71,7 @@ Set `tls.server_cert_path`, `tls.server_key_path` and the team-decided `server.h
 
 ## Ollama service (R-02)
 
-Create `/opt/ondevice-rag/models/ollama` and grant write access to the account running `ollama.service`. Install `deploy/server/ollama/override.conf` as a systemd drop-in for `ollama.service`, then reload systemd and restart Ollama. The drop-in sets `OLLAMA_MODELS`, allows up to three loaded models with `OLLAMA_MAX_LOADED_MODELS=3`, and limits generation concurrency to one with `OLLAMA_NUM_PARALLEL=1`.
+Create `/opt/ondevice-rag/models/ollama` and grant write access to the account running `ollama.service`. Install `deploy/server/ollama/override.conf` as a systemd drop-in for `ollama.service` (`/etc/systemd/system/ollama.service.d/override.conf`), then reload systemd and restart Ollama. The drop-in sets `OLLAMA_MODELS`, allows up to three loaded models with `OLLAMA_MAX_LOADED_MODELS=3`, and limits generation concurrency to one with `OLLAMA_NUM_PARALLEL=1`.
 
 The management server declares Ollama with `Wants=`, not `Requires=`: the HTTPS API can start when Ollama is unavailable. At server startup, the primary model readiness/warm-up check retries up to five times with a two-second delay. If Ollama is still unavailable, the server logs a warning and continues starting; internal-network inference becomes available after Ollama is restored.
 

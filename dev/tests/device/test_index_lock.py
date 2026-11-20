@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from ondevice_rag.device.sync.index_lock import IndexLock, IndexLockError
+from ondevice_rag.device.sync.index_lock import IndexLock, IndexLockCancelled, IndexLockError
 
 T = 5.0  # 모든 대기의 제한 시간(초)
 
@@ -525,3 +525,142 @@ def test_관찰용_속성은_읽기_전용이다(lock):
     for name in ("readers", "writer_active", "writers_waiting"):
         with pytest.raises(AttributeError):
             setattr(lock, name, 1)
+
+
+# ---------------------------------------------------------------- reading(timeout, cancel) (ISS-108)
+
+
+def _hold_write(lock: IndexLock):
+    """다른 스레드가 쓰기 잠금을 쥐고 있게 한다. (풀기 이벤트, 스레드)를 돌려준다."""
+    held, release = threading.Event(), threading.Event()
+
+    def body():
+        with lock.writing():
+            held.set()
+            release.wait(T)
+
+    t = threading.Thread(target=body, daemon=True)
+    t.start()
+    assert held.wait(T)
+    return release, t
+
+
+def test_reading_timeout_raises_while_writer_holds_the_lock():
+    lock = IndexLock()
+    release, t = _hold_write(lock)
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            with lock.reading(timeout=0.2):
+                pytest.fail("쓰기 중에는 읽기 잠금을 얻으면 안 된다")
+        assert 0.15 <= time.monotonic() - started < 2.0
+    finally:
+        release.set()
+        t.join(T)
+    assert lock.readers == 0
+    with lock.reading(timeout=0.2):          # 시간 초과가 상태를 남기지 않았으니 쓰기가 끝나면 얻는다
+        assert lock.readers == 1
+
+
+def test_reading_timeout_does_not_affect_waiting_writer():
+    # 읽기가 시간 초과로 나가도 쓰기 대기 수·읽기 수는 그대로이고, 쓰기는 읽기가 끝나면 얻는다
+    lock = IndexLock()
+    reader_in, reader_out = threading.Event(), threading.Event()
+
+    def reader():
+        with lock.reading():
+            reader_in.set()
+            reader_out.wait(T)
+
+    r = threading.Thread(target=reader, daemon=True)
+    r.start()
+    assert reader_in.wait(T)
+    got_write = threading.Event()
+
+    def writer():
+        with lock.writing():
+            got_write.set()
+
+    w = threading.Thread(target=writer, daemon=True)
+    w.start()
+    assert wait_until(lambda: lock.writers_waiting == 1)
+    with pytest.raises(TimeoutError):        # 쓰기 우선이라 새 읽기는 기다리다 시간 초과
+        with lock.reading(timeout=0.1):
+            pass
+    assert lock.writers_waiting == 1 and lock.readers == 1
+    reader_out.set()
+    assert got_write.wait(T)
+    r.join(T)
+    w.join(T)
+
+
+def test_reading_timeout_zero_still_acquires_a_free_lock():
+    lock = IndexLock()
+    with lock.reading(timeout=0):
+        assert lock.readers == 1
+
+
+def test_reading_timeout_nan_is_rejected():
+    with pytest.raises(ValueError):
+        with IndexLock().reading(timeout=float("nan")):
+            pass
+
+
+def test_reading_cancel_interrupts_the_wait():
+    lock = IndexLock()
+    release, t = _hold_write(lock)
+    cancel = threading.Event()
+    threading.Timer(0.15, cancel.set).start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(IndexLockCancelled):
+            with lock.reading(cancel=cancel):
+                pytest.fail("취소했으면 잠금을 얻으면 안 된다")
+        assert time.monotonic() - started < 2.0
+    finally:
+        release.set()
+        t.join(T)
+    assert lock.readers == 0
+
+
+def test_reading_cancel_set_does_not_block_a_free_lock():
+    # 기다릴 필요가 없으면 cancel이 켜져 있어도 얻는다(취소는 호출 쪽이 따로 확인한다)
+    lock = IndexLock()
+    cancel = threading.Event()
+    cancel.set()
+    with lock.reading(cancel=cancel):
+        assert lock.readers == 1
+
+
+def test_reading_cancel_set_before_a_blocked_wait_raises_immediately():
+    lock = IndexLock()
+    release, t = _hold_write(lock)
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        started = time.monotonic()
+        with pytest.raises(IndexLockCancelled):
+            with lock.reading(cancel=cancel, timeout=T):
+                pass
+        assert time.monotonic() - started < 1.0
+    finally:
+        release.set()
+        t.join(T)
+
+
+def test_reading_with_cancel_still_gets_the_lock_after_the_writer_finishes():
+    lock = IndexLock()
+    release, t = _hold_write(lock)
+    cancel = threading.Event()
+    threading.Timer(0.15, release.set).start()
+    with lock.reading(cancel=cancel, timeout=T):
+        assert lock.readers == 1
+    t.join(T)
+
+
+def test_reading_timeout_and_cancel_keep_reentrancy_error():
+    lock = IndexLock()
+    with lock.reading():
+        with pytest.raises(IndexLockError):
+            with lock.reading(timeout=1.0, cancel=threading.Event()):
+                pass

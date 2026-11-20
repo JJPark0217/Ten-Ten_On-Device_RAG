@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from ondevice_rag.device.runtime.adaptive_runtime_controller import AdaptiveRuntimeController
+from ondevice_rag.device.runtime.adaptive_runtime_controller import (
+    AdaptiveRuntimeController,
+    snapshot_age_s,
+)
 from ondevice_rag.device.runtime.resource_monitor import ResourceMonitor
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, OperatingMode, ResourceLevel
 from ondevice_rag.ragcore.domain.objects import ResourceSnapshot
@@ -173,3 +176,82 @@ def test_status_read_back_as_plain_string_still_counts():
     # device_settings는 문자열로 저장하므로, 읽어 온 값이 열거형이 아니어도 같게 본다
     link = _FakeConnectionMonitor(reachable=True, device_status="ACTIVE")
     assert _mode_arc(False, link).decide_operating_mode() is OperatingMode.INTERNAL
+
+
+# ---- ISS-005: 낡은 스냅샷은 쓰지 않고 None ----
+
+_MEASURED = datetime(2026, 11, 21, 9, 0, 0, tzinfo=timezone.utc)
+
+
+def _stale_arc(monitor, age_s, **kwargs):
+    """measured_at이 _MEASURED이고 지금이 그로부터 age_s초 뒤인 ARC."""
+    return AdaptiveRuntimeController(
+        settings=None, connection_monitor=None, resource_monitor=monitor,
+        now=lambda: _MEASURED + timedelta(seconds=age_s), **kwargs,
+    )
+
+
+def _measured(level=ResourceLevel.CRITICAL, at=_MEASURED):
+    return ResourceSnapshot(cpu_percent=95.0, ram_percent=50.0, cpu_temp_c=55.0,
+                            level=level, measured_at=at)
+
+
+@pytest.mark.parametrize("age,fresh", [(0.0, True), (9.9, True), (10.0, True), (10.1, False), (600.0, False)])
+def test_no_generation_yet_checks_snapshot_age(age, fresh, caplog):
+    latest = _measured()
+    arc = _stale_arc(_FakeMonitor(latest), age)
+    with caplog.at_level(logging.WARNING):
+        result = arc.current_resource()
+    assert (result is latest) is fresh and (result is None) is not fresh
+    assert ("기준" in caplog.text) is not fresh
+
+
+def test_stale_snapshot_found_by_the_wait_is_not_used_either(caplog):
+    """대기가 성공해도(이미 조건에 맞는 스냅샷) 센서가 죽어 낡았을 수 있다."""
+    after = _measured(ResourceLevel.GOOD)
+    arc = _stale_arc(_FakeMonitor(latest=_measured(), after=after), 898.0)
+    arc.mark_generation_finished(at=100.0)
+    with caplog.at_level(logging.WARNING):
+        assert arc.current_resource() is None
+    assert "GOOD" in caplog.text and "898" in caplog.text
+
+
+def test_wait_timeout_with_recent_latest_still_uses_it(caplog):
+    latest = _measured()
+    arc = _stale_arc(_FakeMonitor(latest=latest, after=None), 5.0)
+    arc.mark_generation_finished(at=100.0)
+    with caplog.at_level(logging.WARNING):
+        assert arc.current_resource() is latest
+    assert "초 전 값" in caplog.text and "기준" not in caplog.text
+
+
+def test_wait_timeout_with_stale_latest_returns_none():
+    arc = _stale_arc(_FakeMonitor(latest=_measured(), after=None), 30.0)
+    arc.mark_generation_finished(at=100.0)
+    assert arc.current_resource() is None
+
+
+def test_custom_max_age_is_used():
+    latest = _measured()
+    assert _stale_arc(_FakeMonitor(latest), 4.0, max_snapshot_age_s=3.0).current_resource() is None
+    assert _stale_arc(_FakeMonitor(latest), 4.0, max_snapshot_age_s=5.0).current_resource() is latest
+
+
+def test_measured_at_in_the_future_counts_as_age_zero():
+    latest = _measured()
+    assert _stale_arc(_FakeMonitor(latest), -30.0).current_resource() is latest
+
+
+def test_snapshot_age_handles_naive_and_aware_measured_at():
+    naive = datetime(2026, 11, 21, 9, 0, 0)
+    aware = naive.astimezone()
+    now = aware + timedelta(seconds=7)
+    assert snapshot_age_s(_measured(at=naive), now) == pytest.approx(7.0)
+    assert snapshot_age_s(_measured(at=aware), now) == pytest.approx(7.0)
+    assert snapshot_age_s(_measured(at=now + timedelta(seconds=3)), now) == 0.0
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("inf"), float("nan"), True, "10", None])
+def test_max_snapshot_age_is_validated(bad):
+    with pytest.raises(ValueError):
+        _stale_arc(_FakeMonitor(_measured()), 0.0, max_snapshot_age_s=bad)
