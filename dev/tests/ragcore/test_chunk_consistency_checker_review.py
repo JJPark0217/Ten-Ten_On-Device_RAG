@@ -69,7 +69,6 @@ def test_single_allowed_values_still_conflict_with_each_other():
     ("운전 압력 100~150 kPa. 허용 압력 80~200 kPa", "운전 압력 100~150 kPa"),
     # 허용 구간 안·끝의 단일 허용값은 같은 값
     ("허용 압력 80~200 kPa", "허용 압력 200 kPa"),
-    ("허용 압력 80~200 kPa", "허용 압력 150 kPa"),
     ("허용 압력 범위 80~200 kPa", "허용 압력 80~200 kPa"),
     # 허용 오차·편차는 한계 값이 아니라 범위 묶음: 허용 구간과 같은 문서에 있어도 충돌 없음
     ("허용 압력 80~200 kPa. 압력 허용 오차 2 kPa", "허용 압력 80~200 kPa"),
@@ -140,12 +139,6 @@ def test_allowed_value_direction_and_tolerance_words(allowed, operating):
     terms = ("압력", "전압")
     for left, right in ((allowed, operating), (operating, allowed)):
         assert _result(left, right, terms=terms).passed
-
-
-@pytest.mark.xfail(strict=True, reason="알려진 한계(ISS-186): 이상이 붙은 허용값(하한)은 운전값과 비교하지 않는다")
-def test_known_gap_lower_allowed_value_is_not_compared_with_operating_value():
-    # 하한 위반(30 < 50)인데 지금은 통과한다. 고치면 xfail을 뗀다.
-    assert _result("흡입 허용 압력 50 kPa 이상", "흡입 압력 30 kPa").reason is AbstainReason.VALUE_CONFLICT
 
 
 @pytest.mark.parametrize("allowed,operating", [
@@ -229,3 +222,120 @@ def test_single_located_operating_value_is_checked_against_same_location_limit()
 ])
 def test_tolerance_of_one_percent_applies_at_both_limits(operating, passed):
     assert _result("허용 압력 100~150 kPa", operating).passed is passed
+
+
+# ---- ISS-186 후속: 방향이 있는 한계(상한·하한)와 허용값끼리 비교 ----
+
+def _reported(report):
+    return tuple(c.value for c in report.conflicts[0].values)
+
+
+@pytest.mark.parametrize("limit,operating,expected", [
+    ("최대 압력 150 kPa", "운전 압력 100~180 kPa", (150.0, 180.0)),
+    ("최대 허용 압력 1.0 MPa", "운전 압력 1.2 MPa", (1000.0, 1200.0)),
+    ("허용 상한 압력 150 kPa", "운전 압력 160 kPa", (150.0, 160.0)),
+    ("최대 토출 압력 300 kPa", "토출 압력 350 kPa", (300.0, 350.0)),
+    ("최소 압력 50 kPa", "운전 압력 30~100 kPa", (50.0, 30.0)),
+    ("최소 압력 50 kPa", "운전 압력 30~200 kPa", (50.0, 30.0)),
+    ("흡입 허용 압력 50 kPa 이상", "흡입 압력 30 kPa", (50.0, 30.0)),
+    ("압력 최대 150 kPa", "운전 압력 153 kPa", (150.0, 153.0)),
+    ("최소 압력 100 kPa", "운전 압력 97 kPa", (100.0, 97.0)),
+])
+def test_upper_and_lower_limits_conflict_with_operating_values_outside(limit, operating, expected):
+    for left, right in ((limit, operating), (operating, limit)):
+        report = _result(left, right)
+        assert report.reason is AbstainReason.VALUE_CONFLICT
+        assert _reported(report) == expected
+
+
+@pytest.mark.parametrize("limit,operating", [
+    ("최대 압력 150 kPa", "운전 압력 100~150 kPa"),
+    ("최대 압력 150 kPa", "운전 압력 151 kPa"),        # 1% 안
+    ("최소 압력 100 kPa", "운전 압력 99 kPa"),         # 1% 안
+    ("최대 압력 100~150 kPa", "운전 압력 200 kPa"),    # 구간은 한계로 쓰지 않는다
+    ("최대 토출 압력 300 kPa", "흡입 압력 350 kPa"),   # 위치가 다르면 비교하지 않는다
+    # 알려진 한계 L4: 위치 없는 한계는 위치 있는 운전값과 비교하지 않는다
+    ("최대 압력 300 kPa", "토출 압력 350 kPa"),
+    # 경보·차단 계열은 한계가 아니다
+    ("압력 상한 경보 150 kPa", "운전 압력 160 kPa"),
+    ("경보 압력 150 kPa", "운전 압력 160 kPa"),
+    ("최대 압력 150 kPa", "운전 압력 120 kPa. 경보 압력 160 kPa"),
+])
+def test_upper_and_lower_limits_leave_compatible_documents_alone(limit, operating):
+    for left, right in ((limit, operating), (operating, limit)):
+        assert _result(left, right).passed
+
+
+def test_upper_and_lower_limit_groups_are_combined_with_and():
+    both = "최소 운전 압력 50 kPa, 최대 운전 압력 150 kPa"
+    report = _result(both, "운전 압력 200 kPa")
+    assert report.reason is AbstainReason.VALUE_CONFLICT and _reported(report) == (150.0, 200.0)
+    report = _result(both, "운전 압력 30 kPa")
+    assert report.reason is AbstainReason.VALUE_CONFLICT and _reported(report) == (50.0, 30.0)
+    assert _result(both, "운전 압력 100 kPa").passed
+
+
+def test_allowed_group_keeps_any_semantics_but_is_and_with_the_upper_group():
+    assert _result("허용 압력 100~150 kPa. 최대 압력 140 kPa",
+                   "운전 압력 145 kPa").reason is AbstainReason.VALUE_CONFLICT
+    # 같은 묶음 안은 any: 허용 300(상한)이 50을 받아 주므로 통과(기존 동작 유지)
+    assert _result("허용 압력 100~150 kPa. 허용 압력 300 kPa", "운전 압력 50 kPa").passed
+
+
+def test_limits_of_other_documents_do_not_cover_each_other():
+    # 문서 C의 느슨한 상한이 문서 B의 위반을 덮지 않는다
+    report = _check(_chunk(1, "A", "운전 압력 100 kPa"),
+                    _chunk(2, "B", "최대 압력 150 kPa"),
+                    _chunk(3, "C", "최대 압력 150 kPa"))
+    assert report.passed
+    report = _check(_chunk(1, "A", "운전 압력 160 kPa"),
+                    _chunk(2, "B", "최대 압력 150 kPa"),
+                    _chunk(3, "C", "최대 압력 300 kPa"))
+    assert report.reason is AbstainReason.VALUE_CONFLICT
+
+
+def test_same_limit_values_are_reported_once_by_the_plain_comparison():
+    report = _check(_chunk(1, "A", "최대 압력 150 kPa"),
+                    _chunk(2, "B", "최대 압력 200 kPa. 운전 압력 250 kPa"))
+    assert len(report.conflicts) == 1 and _reported(report) == (150.0, 200.0)
+
+
+@pytest.mark.parametrize("left,right", [
+    ("압력 하한 50 kPa 상한 150 kPa", "운전 압력 100 kPa"),
+    ("압력 최소 50 kPa 최대 150 kPa", "운전 압력 100 kPa"),
+])
+def test_direction_word_before_the_next_value_belongs_to_that_value(left, right):
+    assert _result(left, right).passed
+
+
+def test_extractor_assigns_direction_words_to_the_following_value():
+    from ondevice_rag.ragcore.safe.numeric_fact_extractor import NumericFactExtractor
+    ex = NumericFactExtractor()
+
+    def contexts(text):
+        return [(f.value, f.context) for f in ex.extract_facts(text, ("압력",))]
+
+    assert contexts("압력 하한 50 kPa 상한 150 kPa") == [(50.0, "하한"), (150.0, "상한")]
+    assert contexts("압력 최소 50 kPa 최대 150 kPa") == [(50.0, "하한"), (150.0, "상한")]
+    assert contexts("운전 압력 100 kPa 최대 150 kPa") == [(100.0, "운전값"), (150.0, "상한")]
+
+
+@pytest.mark.parametrize("left,right,expected", [
+    # 단일 허용값은 상한이므로 구간의 상한과 같아야 같은 값이다
+    ("허용 압력 80~200 kPa", "허용 압력 150 kPa", (200.0, 150.0)),
+    ("허용 압력 80~200 kPa", "허용 압력 80 kPa", (200.0, 80.0)),
+])
+def test_single_allowed_value_must_equal_the_interval_upper_end(left, right, expected):
+    for a, b in ((left, right), (right, left)):
+        report = _result(a, b)
+        assert report.reason is AbstainReason.VALUE_CONFLICT
+        assert set(_reported(report)) == set(expected)
+
+
+@pytest.mark.parametrize("right", ["허용 압력 200 kPa", "허용 압력 199 kPa"])
+def test_single_allowed_value_at_the_interval_upper_end_is_the_same_value(right):
+    assert _result("허용 압력 80~200 kPa", right).passed
+
+
+def test_operating_value_inside_interval_stays_equivalent():
+    assert _result("운전 압력 120 kPa", "운전 압력 100~150 kPa").passed

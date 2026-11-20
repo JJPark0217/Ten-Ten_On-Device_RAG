@@ -400,6 +400,15 @@ class NumericFactExtractor:
                                         found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
                                         if found:
                                             suffix_end = min(suffix_end, match.end() + found.start(1))
+                            if i + 1 < len(values) and next_value < next_label:
+                                # '하한 50 kPa 상한 150 kPa': a 상한/하한 word right before the next
+                                # value belongs to that value, not to this one.
+                                tail = section[match.end():next_value]
+                                for g in ("상한", "하한"):
+                                    for word in self.qualifier_groups.get(g, ()):
+                                        found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
+                                        if found:
+                                            suffix_end = min(suffix_end, match.end() + found.start(1))
                             # The previous measurement is a hard left boundary.
                             prior_end = values[i - 1].end() if i else 0
                             prior_label_end = max((le for ls, le, _ in labels
