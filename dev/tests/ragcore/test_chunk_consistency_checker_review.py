@@ -126,3 +126,23 @@ def test_operating_value_outside_allowed_limit_conflicts(allowed, operating):
 def test_operating_value_within_allowed_limit_passes(allowed, operating):
     for left, right in ((allowed, operating), (operating, allowed)):
         assert _result(left, right).passed
+
+
+@pytest.mark.parametrize("allowed,operating", [
+    # 단일 허용값은 상한이지만, 뒤에 '이상·초과'가 오면 하한, '±'가 오면 한계가 아니다.
+    ("허용 압력 50 kPa 이상", "운전 압력 100 kPa"),
+    ("허용 압력 50 kPa 초과", "운전 압력 100~150 kPa"),
+    ("허용 전압 220 V ±10%", "운전 전압 230 V"),
+    ("허용 전압 220 V ±10%", "운전 전압 210~230 V"),
+    ("허용 압력 200 kPa 이하", "운전 압력 150 kPa"),
+])
+def test_allowed_value_direction_and_tolerance_words(allowed, operating):
+    terms = ("압력", "전압")
+    for left, right in ((allowed, operating), (operating, allowed)):
+        assert _result(left, right, terms=terms).passed
+
+
+def test_known_gap_lower_allowed_value_is_not_compared_with_operating_value():
+    # 알려진 한계(미탐): '이상'이 붙은 허용값은 하한 묶음으로 가서 운전값과 비교하지 않는다.
+    # 하한 위반(30 < 50)이지만 지금은 통과한다. 바꾸면 이 시험을 충돌 기대로 고친다.
+    assert _result("흡입 허용 압력 50 kPa 이상", "흡입 압력 30 kPa").passed

@@ -79,6 +79,8 @@ _LOCATION_GROUPS = frozenset(("흡입", "토출", "입력", "출력"))
 # every '허용' in the 범위 bundle, so the tolerance stays there for any rule version.
 _TOLERANCE_AFTER_ALLOWED = re.compile(r"\s*(?:오차|편차)")
 _RANGE_SEPARATOR = re.compile(r"[~∼～–—-]")
+_ALLOWED_LOWER_AFTER = re.compile(r"\s*(?:이상|초과)")
+_ALLOWED_TOLERANCE_AFTER = re.compile(r"\s*±")
 
 
 @dataclass(frozen=True)
@@ -225,6 +227,15 @@ class NumericFactExtractor:
             # '100 kPa이면 정상이며 경보는 150 kPa'.  The first post-value state
             # belongs to 100, regardless of later alarm-priority keywords.
             state = min(post_states, key=lambda item: item[0])[1]
+        if state == "허용값" and not is_range:
+            # A single allowed value is read as an upper limit. An explicit
+            # direction or tolerance right after it changes that (ISS-186):
+            # '허용 압력 50 kPa 이상' is a lower limit, '허용 전압 220 V ±10%' a
+            # nominal value with tolerance, which is no limit at all.
+            if _ALLOWED_LOWER_AFTER.match(after):
+                state = "하한"
+            elif _ALLOWED_TOLERANCE_AFTER.match(after):
+                state = "범위"
         if is_range and state == "범위":
             # '압력 범위 100~150' and '압력 100~150' describe the same state.
             # The explicit separator, not the word 범위, marks an interval.
