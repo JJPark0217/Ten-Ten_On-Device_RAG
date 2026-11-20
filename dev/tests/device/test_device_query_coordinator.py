@@ -757,6 +757,19 @@ def test_자원_스냅샷이_없으면_None으로_처리한다(connect, caplog):
     assert "자원 스냅샷" in caplog.text
 
 
+def test_runtime이_낡은_스냅샷이라_None을_주면_예외_로그_없이_None으로_처리한다(connect, caplog):
+    class NoneRuntime(FakeRuntime):
+        def current_resource(self):
+            self.resource_calls += 1
+            return None
+
+    c, _, pipeline = make(connect, runtime=NoneRuntime())
+    with caplog.at_level(logging.WARNING):
+        result = c.ask("질문")
+    assert result.status is QueryStatus.ANSWERED and pipeline.calls[0][2] is None
+    assert "자원 스냅샷을 얻지 못해" not in caplog.text
+
+
 def test_단말기_상태를_읽지_못하면_처리_실패(connect, caplog):
     class BrokenSettings(FakeSettings):
         @property

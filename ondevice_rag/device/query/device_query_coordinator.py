@@ -187,7 +187,7 @@ class _Settings(Protocol):          # DeviceSettingsView
 class _Runtime(Protocol):           # AdaptiveRuntimeController
     def decide_operating_mode(self) -> OperatingMode: ...
 
-    def current_resource(self) -> ResourceSnapshot: ...
+    def current_resource(self) -> ResourceSnapshot | None: ...
 
 
 class _Server(Protocol):            # ServerApiClient
@@ -505,7 +505,8 @@ class DeviceQueryCoordinator:
 
     def _resource(self) -> ResourceSnapshot | None:
         """질문 처리를 시작할 때의 자원 스냅샷(6.2절). 읽기 잠금 밖에서 부른다(최대 2초 기다릴 수 있어서,
-        잠금 안에서 기다리면 그동안 색인 교체가 막힌다). 스냅샷이 없으면(ResourceMonitor.start() 전 등) None을
+        잠금 안에서 기다리면 그동안 색인 교체가 막힌다). 스냅샷이 낡았으면(ARC가 None을 준다, ISS-005) 또는 없으면
+        (ResourceMonitor.start() 전 등) None을
         넘기고, 파이프라인은 None이면 자원 상태를 모르는 것으로 처리 모드를 정한다."""
         try:
             return self.runtime.current_resource()
