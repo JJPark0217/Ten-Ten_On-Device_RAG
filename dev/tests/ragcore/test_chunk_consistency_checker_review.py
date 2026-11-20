@@ -142,7 +142,90 @@ def test_allowed_value_direction_and_tolerance_words(allowed, operating):
         assert _result(left, right, terms=terms).passed
 
 
+@pytest.mark.xfail(strict=True, reason="알려진 한계(ISS-186): 이상이 붙은 허용값(하한)은 운전값과 비교하지 않는다")
 def test_known_gap_lower_allowed_value_is_not_compared_with_operating_value():
-    # 알려진 한계(미탐): '이상'이 붙은 허용값은 하한 묶음으로 가서 운전값과 비교하지 않는다.
-    # 하한 위반(30 < 50)이지만 지금은 통과한다. 바꾸면 이 시험을 충돌 기대로 고친다.
-    assert _result("흡입 허용 압력 50 kPa 이상", "흡입 압력 30 kPa").passed
+    # 하한 위반(30 < 50)인데 지금은 통과한다. 고치면 xfail을 뗀다.
+    assert _result("흡입 허용 압력 50 kPa 이상", "흡입 압력 30 kPa").reason is AbstainReason.VALUE_CONFLICT
+
+
+@pytest.mark.parametrize("allowed,operating", [
+    # 방향 단어가 붙어도 상한 문장이면 상한으로 읽는다
+    ("허용 압력 150 kPa 초과 금지", "운전 압력 200 kPa"),
+    ("허용 압력 150 kPa 이상에서 운전 금지", "운전 압력 200 kPa"),
+    ("허용 압력 150 kPa 초과 운전 불가", "운전 압력 200 kPa"),
+])
+def test_prohibiting_phrases_keep_the_upper_limit_reading(allowed, operating):
+    assert _result(allowed, operating).reason is AbstainReason.VALUE_CONFLICT
+
+
+@pytest.mark.parametrize("allowed,operating", [
+    ("AC 220 V (±10%)", "운전 전압 230 V"),
+    ("허용 전압 220 V, ±10%", "운전 전압 230 V"),
+    ("허용 전압 ±10% (220 V 기준)", "운전 전압 230 V"),
+])
+def test_tolerance_mark_anywhere_around_the_value_is_not_a_limit(allowed, operating):
+    allowed = allowed if "허용" in allowed else "허용 전압 " + allowed
+    assert _result(allowed, operating, terms=("전압",)).passed
+
+
+def test_nominal_value_with_tolerance_is_not_compared_with_tolerance_sizes():
+    assert _result("허용 전압 220 V ±10%", "정격 전압 220 V, 허용 편차 ±10 V",
+                   terms=("전압",)).passed
+    assert _result("허용 전압 220 V ±10%", "전압 허용 오차 22 V", terms=("전압",)).passed
+
+
+def _values(report):
+    return [(c.value, c.chunk_id) for c in report.conflicts[0].values]
+
+
+@pytest.mark.parametrize("allowed,operating,expected", [
+    # (허용 쪽 값, 운전 쪽 값): 실제로 어긴 끝값을 보고한다
+    ("허용 압력 범위는 100~150 kPa", "운전 압력 100~200 kPa", (150.0, 200.0)),
+    ("허용 압력 200 kPa", "압력 범위 100~250 kPa", (200.0, 250.0)),
+    ("허용 압력 100~150 kPa", "운전 압력 80~120 kPa", (100.0, 80.0)),
+    ("허용 압력 200 kPa", "운전 압력 0~250 kPa", (200.0, 250.0)),
+])
+def test_conflict_reports_the_endpoints_that_break_the_limit(allowed, operating, expected):
+    report = _result(allowed, operating)
+    assert tuple(c.value for c in report.conflicts[0].values) == expected
+    assert [c.chunk_id.split("-")[0] for c in report.conflicts[0].values] == ["1", "2"]
+
+
+def _check(*chunks, terms=("압력",)):
+    return ChunkConsistencyChecker().check(chunks, QueryMeta(measured_terms=terms))
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_conflict_report_does_not_depend_on_allowed_chunk_order(order):
+    texts = ["허용 압력 100~150 kPa", "허용 압력 300 kPa"]
+    report = _check(_chunk(1, "A", texts[order[0]]), _chunk(1, "A", texts[order[1]]),
+                    _chunk(2, "B", "운전 압력 400 kPa"))
+    # 400은 두 허용 한계를 모두 넘는다. 덜 어긴 쪽(300)과 400을 보고한다.
+    assert tuple(c.value for c in report.conflicts[0].values) == (300.0, 400.0)
+
+
+def test_value_inside_any_of_several_allowed_limits_passes():
+    report = _check(_chunk(1, "A", "허용 압력 100~150 kPa"),
+                    _chunk(1, "A", "허용 압력 300 kPa"),
+                    _chunk(2, "B", "운전 압력 250 kPa"))
+    assert report.passed
+
+
+def test_same_document_operating_value_outside_its_own_allowed_limit_is_not_checked():
+    report = _check(_chunk(1, "A", "허용 압력 100~150 kPa. 운전 압력 400 kPa"))
+    assert report.passed
+
+
+def test_single_located_operating_value_is_checked_against_same_location_limit():
+    assert _result("흡입 허용 압력 100~150 kPa", "흡입 압력 200 kPa").reason is         AbstainReason.VALUE_CONFLICT
+    assert _result("흡입 허용 압력 100~150 kPa", "토출 압력 200 kPa").passed
+
+
+@pytest.mark.parametrize("operating,passed", [
+    ("운전 압력 151 kPa", True),    # 1% 안(허용 150): 같은 값으로 본다
+    ("운전 압력 153 kPa", False),
+    ("운전 압력 99 kPa", True),     # 하한 100의 1% 안
+    ("운전 압력 97 kPa", False),
+])
+def test_tolerance_of_one_percent_applies_at_both_limits(operating, passed):
+    assert _result("허용 압력 100~150 kPa", operating).passed is passed

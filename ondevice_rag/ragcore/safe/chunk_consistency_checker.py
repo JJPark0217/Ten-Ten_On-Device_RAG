@@ -93,6 +93,15 @@ class ChunkConsistencyChecker:
         below_upper = value.upper <= limit.upper or self._close(value.upper, limit.upper)
         return above_lower and below_upper
 
+    @staticmethod
+    def _overshoot(value: _Measurement, limit: _Measurement):
+        """(amount, limit endpoint, operating endpoint) of the larger breach."""
+        over = value.upper - limit.upper
+        under = (limit.lower - value.lower) if limit.kind != "scalar" else float("-inf")
+        if over >= under:
+            return over, limit.upper_source, value.upper_source
+        return under, limit.lower_source, value.lower_source
+
     def _containment_conflicts(self, by_limit, already):
         """Operating values outside another document's allowed limit are a conflict.
 
@@ -113,11 +122,10 @@ class ChunkConsistencyChecker:
                                   if not any(self._inside(v, a) for a in allowed)), None)
                     if value is None:
                         continue
-                    limit = allowed[0]
-                    outside = max((value.lower_source, value.upper_source),
-                                  key=lambda v: max(v.value - limit.upper, limit.lower - v.value))
-                    bound = max((limit.lower_source, limit.upper_source),
-                                key=lambda v: abs(v.value - outside.value))
+                    # Report the limit this value breaks by the least, and the
+                    # endpoint that actually crosses it.
+                    limit = min(allowed, key=lambda a: self._overshoot(value, a)[0])
+                    _amount, bound, outside = self._overshoot(value, limit)
                     found = ValueConflict(term, (bound, outside))
                     break
                 if found:

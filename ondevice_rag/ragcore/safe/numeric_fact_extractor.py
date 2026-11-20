@@ -79,8 +79,9 @@ _LOCATION_GROUPS = frozenset(("흡입", "토출", "입력", "출력"))
 # every '허용' in the 범위 bundle, so the tolerance stays there for any rule version.
 _TOLERANCE_AFTER_ALLOWED = re.compile(r"\s*(?:오차|편차)")
 _RANGE_SEPARATOR = re.compile(r"[~∼～–—-]")
-_ALLOWED_LOWER_AFTER = re.compile(r"\s*(?:이상|초과)")
-_ALLOWED_TOLERANCE_AFTER = re.compile(r"\s*±")
+# '150 kPa 초과 금지'·'150 kPa 이상에서 운전 금지'는 방향 단어가 붙어도 상한 문장이다.
+_ALLOWED_LOWER_AFTER = re.compile(
+    r"\s*(?:이상|초과)(?!\s*(?:에서|이면|하면|일\s*때|시|금지|불가|운전|사용|없|으로\s*운전))")
 
 
 @dataclass(frozen=True)
@@ -180,7 +181,7 @@ class NumericFactExtractor:
 
     def _context(self, section: str, start: int, end: int, number_start: int,
                  number_end: int, *, suffix_end: int, is_range: bool = False,
-                 clause_start: int = 0) -> str:
+                 clause_start: int = 0, tolerance_follows: bool = False) -> str:
         # Qualifiers belong to the *current* measurement, never the previous
         # value. Post-value qualifiers are bounded by the next measurement.
         prefix_start = max(clause_start, start - 18)
@@ -229,13 +230,14 @@ class NumericFactExtractor:
             state = min(post_states, key=lambda item: item[0])[1]
         if state == "허용값" and not is_range:
             # A single allowed value is read as an upper limit. An explicit
-            # direction or tolerance right after it changes that (ISS-186):
-            # '허용 압력 50 kPa 이상' is a lower limit, '허용 전압 220 V ±10%' a
-            # nominal value with tolerance, which is no limit at all.
-            if _ALLOWED_LOWER_AFTER.match(after):
+            # direction or tolerance changes that (ISS-186): '허용 압력 50 kPa 이상'
+            # is a lower limit; '허용 전압 220 V ±10%' (± anywhere around the value)
+            # is a nominal value with tolerance, not a limit, and is kept apart
+            # from both limits and tolerance sizes.
+            if tolerance_follows or "±" in before or "±" in between or "±" in after:
+                state = "공칭값"
+            elif _ALLOWED_LOWER_AFTER.match(after):
                 state = "하한"
-            elif _ALLOWED_TOLERANCE_AFTER.match(after):
-                state = "범위"
         if is_range and state == "범위":
             # '압력 범위 100~150' and '압력 100~150' describe the same state.
             # The explicit separator, not the word 범위, marks an interval.
@@ -314,7 +316,7 @@ class NumericFactExtractor:
                 active_label = None
                 has_explicit_fact = False
                 has_inherited_fact = False
-                for section in clauses:
+                for clause_index, section in enumerate(clauses):
                     labels = self._labels(section, vocabulary)
                     values = self._values(section)
 
@@ -403,9 +405,14 @@ class NumericFactExtractor:
                             prior_label_end = max((le for ls, le, _ in labels
                                                    if ls < start and le <= start), default=0)
                             clause_start = max(prior_end, prior_label_end if prior_end else 0)
+                            # '220 V, ±10%': the tolerance sits in the next clause.
+                            tolerance_follows = (
+                                i + 1 == len(values) and clause_index + 1 < len(clauses) and
+                                re.match(r"\s*±", clauses[clause_index + 1]) is not None)
                             context = self._context(section, start, end, match.start(), match.end(),
                                                     suffix_end=suffix_end, is_range=range_pair,
-                                                    clause_start=clause_start)
+                                                    clause_start=clause_start,
+                                                    tolerance_follows=tolerance_follows)
                         facts.append(NumericFact(term, value, unit, context, range_ids.get(i)))
                         if labels:
                             has_explicit_fact = True
