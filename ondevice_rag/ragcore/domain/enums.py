@@ -122,12 +122,14 @@ class ErrorCode(_StrEnum):
     """
 
     TOKEN_INVALID = "TOKEN_INVALID"                         # 401 단말기 토큰이 없거나 틀림
-    SESSION_EXPIRED = "SESSION_EXPIRED"                     # 401 관리자 세션 만료
+    SESSION_EXPIRED = "SESSION_EXPIRED"                     # 401 관리자 세션 만료(세션이 없거나 10분 무조작으로 끝남)
+    LOGIN_FAILED = "LOGIN_FAILED"                           # 401 관리자 로그인 암호 불일치. 세션 만료(SESSION_EXPIRED)와 구분하며, 설계서 8.1절 표에 없던 코드를 추가함
     DEVICE_SUSPENDED = "DEVICE_SUSPENDED"                   # 403 사용 중지 단말기가 허용 밖 API 호출
     ADMIN_PASSWORD_MISMATCH = "ADMIN_PASSWORD_MISMATCH"     # 403 승인·권한 수정·사용 중지 때 관리자 암호 불일치
     NOT_FOUND = "NOT_FOUND"                                 # 404
     DOC_DELETING = "DOC_DELETING"                           # 409 삭제 중인 문서
     INVALID_INPUT = "INVALID_INPUT"                         # 422
+    INTERNAL_ERROR = "INTERNAL_ERROR"                       # 500 서버 내부 오류
 
 
 class DeviceStatus(_StrEnum):

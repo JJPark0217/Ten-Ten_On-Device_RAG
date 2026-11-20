@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="page-heading"><div><p class="eyebrow">DEVICES</p><h1>단말기 현황</h1><p class="muted">등록 요청을 승인하고, 사용 중 단말기의 권한을 변경하거나 사용을 중지합니다.</p></div></section>
+<section class="panel">
+<div class="table-wrap"><table>
+<thead><tr><th>단말기명</th><th>상태</th><th>권한</th><th>동기화 대기</th><th>마지막 연결</th><th>DB 버전</th><th>사후 검증 대기</th><th>관리</th></tr></thead>
+<tbody id="device-rows"><tr><td colspan="8">불러오는 중...</td></tr></tbody>
+</table></div>
+<p id="message" class="message" role="status"></p>
+<dialog id="admin-password-dialog">
+ <form id="admin-password-form">
+  <label for="admin-password-input">관리자 암호</label>
+  <input id="admin-password-input" type="password" autocomplete="current-password" required>
+  <div class="actions"><button type="button" id="admin-password-cancel">취소</button><button type="submit" class="primary">확인</button></div>
+ </form>
+</dialog>
+</section>
+{% endblock %}
+{% block scripts %}<script>
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function requestAdminPassword(){
+ const dialog=document.getElementById("admin-password-dialog");
+ const form=document.getElementById("admin-password-form");
+ const input=document.getElementById("admin-password-input");
+ return new Promise(resolve=>{
+  let settled=false;
+  const finish=value=>{
+   if(settled)return;
+   settled=true;
+   dialog.close();
+   input.value="";
+   resolve(value);
+  };
+  form.onsubmit=e=>{e.preventDefault();finish(input.value);};
+  document.getElementById("admin-password-cancel").onclick=()=>finish(null);
+  dialog.oncancel=e=>{e.preventDefault();finish(null);};
+  dialog.showModal();
+  input.focus();
+ });
+}
+async function loadDevices(){
+ const message=document.getElementById("message");
+ const r=await fetch("/admin/api/devices");
+ const d=await r.json().catch(()=>({}));
+ if(r.status===401){window.location.assign("/admin/login");return;}
+ if(!r.ok){message.textContent=d.message||"목록을 불러오지 못했습니다.";return;}
+ const rows=d.items||[];
+ document.getElementById("device-rows").innerHTML=rows.map(x=>{
+  const id=esc(x.device_id);let actions="";
+  if(x.status==="PENDING"||x.status==="SUSPENDED"){
+   actions='<button type="button" data-action="approve" data-id="'+id+'" data-name="'+esc(x.device_name||x.device_id)+'">승인</button>';
+  }else if(x.status==="ACTIVE"){
+   actions='<button type="button" data-action="level" data-id="'+id+'">권한 변경</button> <button type="button" class="danger" data-action="suspend" data-id="'+id+'">사용 중지</button>';
+  }
+  return '<tr><td>'+esc(x.device_name||x.device_id)+'</td><td>'+esc(x.status)+'</td><td>'+(x.access_level??"-")+'</td><td>'+(x.sync_pending?"대기":"완료")+'</td><td>'+esc(x.last_seen_at||"-")+'</td><td>'+(x.synced_db_version??"-")+'</td><td>'+Number(x.pending_verification_count||0)+'</td><td>'+actions+'</td></tr>';
+ }).join("")||'<tr><td colspan="8">등록된 단말기가 없습니다.</td></tr>';
+}
+document.getElementById("device-rows").addEventListener("click",async e=>{
+ const button=e.target.closest("button[data-action]");if(!button)return;
+ const id=button.dataset.id,action=button.dataset.action;
+ let body={},endpoint="/admin/api/devices/"+encodeURIComponent(id);
+ if(action==="approve"){
+  const name=window.prompt("승인할 단말기 이름을 입력하세요.",button.dataset.name||id);if(name===null||!name.trim())return;
+  const level=window.prompt("권한 등급을 입력하세요 (1 일반 / 2 제한 / 3 기밀).","1");
+  if(!["1","2","3"].includes(level))return;
+  const password=await requestAdminPassword();if(password===null)return;
+  endpoint+="/approve";body={device_name:name.trim(),access_level:Number(level),admin_password:password};
+ }else if(action==="level"){
+  const level=window.prompt("새 권한 등급을 입력하세요 (1 일반 / 2 제한 / 3 기밀).");
+  if(!["1","2","3"].includes(level))return;
+  const password=await requestAdminPassword();if(password===null)return;
+  endpoint+="/access-level";body={access_level:Number(level),admin_password:password};
+ }else{
+  if(!window.confirm("이 단말기를 사용 중지할까요?"))return;
+  const password=await requestAdminPassword();if(password===null)return;
+  endpoint+="/suspend";body={admin_password:password};
+ }
+ const response=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+ const result=await response.json().catch(()=>({}));
+ if(response.status===401){window.location.assign("/admin/login");return;}
+ document.getElementById("message").textContent=response.ok?"처리했습니다.":(result.message||"요청을 처리하지 못했습니다.");
+ if(response.ok)loadDevices();
+});
+loadDevices();
+</script>{% endblock %}

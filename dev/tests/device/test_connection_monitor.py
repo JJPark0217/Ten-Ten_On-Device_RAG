@@ -13,19 +13,20 @@ import pytest
 from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout, ServerUnreachable
 from ondevice_rag.device.runtime.adaptive_runtime_controller import AdaptiveRuntimeController
 from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor
-from ondevice_rag.ragcore.domain.api_schemas import HeartbeatReply
+from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse, HeartbeatReply
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode, OperatingMode
 
 ACTIVE, PENDING, SUSPENDED = DeviceStatus.ACTIVE, DeviceStatus.PENDING, DeviceStatus.SUSPENDED
 
 
-def _reply(status=ACTIVE, db=57, sync=False, wipe=False, results=False) -> HeartbeatReply:
+def _reply(status=ACTIVE, db=57, sync=False, wipe=False, results=False, wipe_seq=None) -> HeartbeatReply:
     return HeartbeatReply(
         device_status=status,
         access_level=2,
         server_db_version=db,
         sync_required=sync,
         wipe_required=wipe,
+        wipe_seq=(1 if wipe else 0) if wipe_seq is None else wipe_seq,
         stale_warning_days=7,
         results_ready=results,
     )
@@ -76,11 +77,20 @@ class _Identity:
     """DeviceIdentityStore 흉내(PR #12와 같은 약속). 토큰이 있으면 서버에 묻지 않고 True를 준다.
     없으면 정해 둔 서버 응답을 차례로 돌려주고, True면 토큰이 생긴다."""
 
-    def __init__(self, *results, token="token") -> None:
+    def __init__(self, *results, token="token", recover=None) -> None:
         self._results = list(results) or [False]
         self.token = token
         self.calls = 0         # try_pickup_credential 호출 수
         self.server_calls = 0  # 그중 서버에 물은 수
+        self._recover = list(recover) if recover else [None]  # recover_credential이 차례로 돌려줄 결과
+        self.recovered: list[str] = []                         # recover_credential에 넘어온 거절 토큰
+
+    def recover_credential(self, rejected: str):
+        self.recovered.append(rejected)
+        result = _next(self._recover)
+        if result is not None and result.device_token is not None:
+            self.token = result.device_token
+        return result
 
     def try_pickup_credential(self) -> bool:
         self.calls += 1
@@ -144,6 +154,18 @@ def test_two_failures_in_a_row_disconnect_but_keep_last_status():
         monitor._check_once()
     # 단말기 상태와 서버 DB 버전은 남기고, 동기화 지시는 지운다
     assert monitor.current() == LinkStatus(False, ACTIVE, server_db_version=61)
+
+
+def test_wipe_seq_is_copied_from_heartbeat_and_cleared_on_disconnect():
+    monitor = _monitor(api=_Api(
+        _reply(status=SUSPENDED, wipe=True, wipe_seq=4), ServerUnreachable("x"), ServerUnreachable("x"),
+    ))
+    monitor._check_once()
+    assert monitor.current().wipe_required is True and monitor.current().wipe_seq == 4
+    monitor._check_once()
+    monitor._check_once()
+    assert monitor.current().reachable is False
+    assert monitor.current().wipe_required is False and monitor.current().wipe_seq == 0
 
 
 def test_success_resets_failure_count():
@@ -707,6 +729,59 @@ def test_repeated_failures_are_logged_once_per_streak(caplog):
     assert len([r for r in caplog.records if r.levelno >= logging.WARNING and "서버 오류" in r.getMessage()]) == 1
 
 
+def test_server_busy_503_is_debug_only_but_still_counts_toward_disconnect(caplog):
+    """서버 DB 잠금 503({detail}만, code 없음)은 일시 장애라 WARNING을 남기지 않는다. 끊김 판정은 그대로다."""
+    busy = ServerApiError(503, None, '{"detail":"서버가 바빠 연결 확인을 처리하지 못했습니다."}')
+    monitor = _monitor(api=_Api(_reply(), busy, busy, busy, _reply()))
+    monitor._check_once()
+    assert monitor.current().reachable is True
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+        assert monitor.current().reachable is True        # 1회 실패는 아직 연결됨
+        monitor._check_once()
+        assert monitor.current().reachable is False       # 2회 연속이면 끊김
+        monitor._check_once()
+    failures = [r for r in caplog.records if "연결 확인 실패" in r.getMessage()]
+    assert [r.levelno for r in failures] == [logging.DEBUG] * 3
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    monitor._check_once()
+    assert monitor.current().reachable is True            # 성공 한 번으로 복구
+
+
+def test_other_server_errors_still_warn_on_first_failure(caplog):
+    for status in (500, 502, 504):
+        monitor = _monitor(api=_Api(ServerApiError(status, None, "서버 오류")))
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+            monitor._check_once()
+        failures = [r for r in caplog.records if "연결 확인 실패" in r.getMessage()]
+        assert [r.levelno for r in failures] == [logging.WARNING], status
+
+
+def test_503_with_an_unrelated_code_is_still_debug_and_counts_as_failure(caplog):
+    """503은 code가 붙어도(TOKEN_INVALID 제외) 일시 장애로 본다."""
+    monitor = _monitor(api=_Api(ServerApiError(503, ErrorCode.INVALID_INPUT, "busy")))
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+    failures = [r for r in caplog.records if "연결 확인 실패" in r.getMessage()]
+    assert [r.levelno for r in failures] == [logging.DEBUG]
+
+
+def test_503_with_token_invalid_code_still_takes_the_recovery_path():
+    """TOKEN_INVALID 판정이 503 분기보다 먼저다(서버 계약상 TOKEN_INVALID는 401이지만 순서를 고정한다)."""
+    identity = _Identity()
+    monitor = _monitor(api=_Api(ServerApiError(503, ErrorCode.TOKEN_INVALID, "x")), identity=identity)
+    monitor._check_once()
+    assert identity.recovered == ["token"]
+
+
+def test_token_rejection_still_takes_the_recovery_path_not_the_503_branch():
+    identity = _Identity()
+    monitor = _monitor(api=_Api(ServerApiError(401, ErrorCode.TOKEN_INVALID, "invalid token")), identity=identity)
+    monitor._check_once()
+    assert identity.recovered == ["token"]
+
+
 # ---------------------------------------------------------------- D-01과 함께
 
 def test_operating_mode_follows_connection():
@@ -722,3 +797,517 @@ def test_operating_mode_follows_connection():
     assert arc.decide_operating_mode() is OperatingMode.INTERNAL  # 1회 실패로는 바꾸지 않는다
     monitor._check_once()
     assert arc.decide_operating_mode() is OperatingMode.OFFLINE
+
+
+# ---------------------------------------------------------------- 토큰 거절 뒤 복구(관리자 토큰 재설정)
+
+_TOKEN_INVALID = ServerApiError(401, ErrorCode.TOKEN_INVALID, "invalid token")
+
+
+def _cred(status=ACTIVE, token=None) -> CredentialResponse:
+    return CredentialResponse(status=status, device_token=token)
+
+
+def _connected(monitor, reply=None) -> None:
+    """먼저 heartbeat 한 번으로 연결됨 상태를 만든다."""
+    monitor._api._results.insert(0, reply or _reply(sync=True, wipe=True, wipe_seq=3))
+    monitor._check_once()
+    assert monitor.current().reachable
+
+
+def test_rejected_token_is_sent_to_recovery():
+    identity = _Identity(token="old")
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    monitor._check_once()
+    assert identity.recovered == ["old"]
+
+
+def test_new_token_keeps_link_and_wakes_next_check_at_once():
+    identity = _Identity(recover=[_cred(token="new")])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID, _reply(sync=True, wipe=True, wipe_seq=3)), identity=identity)
+    _connected(monitor)
+    before = monitor.current()
+    seen = []
+    monitor.on_change(lambda old, new: seen.append(new))
+    monitor._check_once()                          # 401 → 새 토큰
+    assert monitor.current() == before             # 동기화·삭제 지시 값이 꺼졌다 켜지지 않는다
+    assert monitor._wake.is_set() and monitor._failures == 0 and seen == []
+    monitor._check_once()                          # 새 토큰으로 heartbeat
+    assert monitor.current() == before and seen == []
+    assert identity.token == "new"
+
+
+@pytest.mark.parametrize("reply_status", [ACTIVE, SUSPENDED])
+def test_no_new_token_counts_as_failure_and_marks_rejected(reply_status):
+    settings = _Settings(device_status="ACTIVE")
+    identity = _Identity(recover=[_cred(status=reply_status)])
+    monitor = _monitor(settings, _Api(_TOKEN_INVALID), identity)
+    _connected(monitor, _reply())
+    monitor._check_once()
+    link = monitor.current()
+    assert link.reachable and link.token_rejected and link.device_status is reply_status
+    assert settings.device_status == reply_status
+    monitor._check_once()                          # 2회 연속이면 지금처럼 끊김
+    link = monitor.current()
+    assert not link.reachable and link.token_rejected and link.device_status is reply_status
+
+
+def test_rejection_is_announced_once_per_check():
+    identity = _Identity(recover=[_cred(status=SUSPENDED)])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    seen = []
+    monitor.on_change(lambda old, new: seen.append(new))
+    monitor._check_once()                          # 1회째: 연결은 유지, 거절·상태만 바뀜
+    assert len(seen) == 1 and seen[0].reachable and seen[0].token_rejected and seen[0].device_status is SUSPENDED
+    monitor._check_once()                          # 2회째: 끊김
+    assert len(seen) == 2 and not seen[1].reachable and seen[1].token_rejected
+
+
+def test_rejection_on_the_disconnecting_check_is_one_notification(caplog):
+    """서버 끊김 1회 뒤 첫 401: 거절·상태 변경과 끊김을 한 번에 알린다(연결됨+거절 중간 상태가 보이지 않는다)."""
+    identity = _Identity(recover=[_cred(status=SUSPENDED)])
+    api = _Api(ServerUnreachable("x"), _TOKEN_INVALID)
+    monitor = _monitor(api=api, identity=identity)
+    _connected(monitor, _reply())
+    monitor._check_once()                          # 끊김 1회
+    seen = []
+    monitor.on_change(lambda old, new: seen.append(new))
+    with caplog.at_level(logging.INFO):
+        monitor._check_once()                      # 401: 2회째
+    assert len(seen) == 1
+    assert not seen[0].reachable and seen[0].token_rejected and seen[0].device_status is SUSPENDED
+    assert "서버 연결이 끊겼습니다" in caplog.text
+
+
+def test_rejection_after_already_disconnected_does_not_log_disconnect_again(caplog):
+    identity = _Identity(recover=[_cred(status=SUSPENDED)])
+    monitor = _monitor(api=_Api(ServerUnreachable("x"), ServerUnreachable("x"), _TOKEN_INVALID), identity=identity)
+    monitor._check_once()
+    monitor._check_once()
+    with caplog.at_level(logging.INFO):
+        monitor._check_once()
+    assert monitor.current().token_rejected and monitor.current().device_status is SUSPENDED
+    assert "서버 연결이 끊겼습니다" not in caplog.text
+
+
+def test_failure_kind_and_log_use_the_heartbeat_error_not_the_recovery_error(caplog):
+    identity = _Identity(recover=[ServerUnreachable("recover-down")])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "401" in errors[0].getMessage() and "recover-down" not in errors[0].getMessage()
+
+
+def test_pause_during_recovery_discards_the_rejection():
+    identity = _Identity(recover=[_cred()])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    original = identity.recover_credential
+
+    def pause_then_recover(token):
+        monitor.pause()
+        return original(token)
+
+    identity.recover_credential = pause_then_recover
+    monitor._check_once()
+    assert not monitor.current().token_rejected and monitor._failures == 0
+
+
+class _PickupStatusIdentity(_Identity):
+    """토큰이 없고, 수령 요청이 토큰 없이 정해 둔 상태를 알려 주는 신원 저장소."""
+
+    def __init__(self, *pickup_statuses, token=None) -> None:
+        super().__init__(token=token)
+        self._pickup_statuses = list(pickup_statuses)
+        self.last_pickup_status = None
+
+    def try_pickup_credential(self) -> bool:
+        self.calls += 1
+        if self.token is not None:
+            return True
+        status = _next(self._pickup_statuses)
+        if status == "TOKEN":
+            self.token = "new"
+            self.last_pickup_status = None
+            return True
+        self.last_pickup_status = status
+        return False
+
+
+def test_active_without_token_is_saved_and_counted_like_a_rejected_token(caplog):
+    """서버는 ACTIVE(이미 수령)라는데 단말기에 토큰이 없다: 관리자 토큰 재설정이 필요한 상태."""
+    settings = _Settings(device_status="PENDING")
+    api = _Api(_reply())
+    identity = _PickupStatusIdentity(ACTIVE, token="old")
+    monitor = _monitor(settings, api, identity)
+    monitor._check_once()                                              # 토큰이 있을 때 heartbeat로 연결됨
+    assert monitor.current().reachable
+    identity.token = None                                              # 토큰을 잃었다(서버는 이미 수령으로 기록)
+    seen = []
+    monitor.on_change(lambda old, new: seen.append(new))
+    api.calls.clear()
+    settings.status_writes.clear()
+    settings._device_status = None
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    link = monitor.current()
+    assert link.reachable and link.token_rejected and link.device_status is ACTIVE   # 1회째: 연결은 유지
+    assert settings.status_writes == [ACTIVE] and api.calls == []      # heartbeat는 보내지 않는다
+    assert monitor._failures == 1 and len(seen) == 1
+    assert "단말기에 토큰이 없습니다. 관리자 토큰 재설정이 필요합니다" in caplog.text
+    assert "서버가 단말기 토큰을 받지 않습니다" not in caplog.text    # 토큰 거절(401)과 문구를 구분한다
+    monitor._check_once()                                              # 2회 연속이면 끊김
+    link = monitor.current()
+    assert not link.reachable and link.token_rejected and link.device_status is ACTIVE
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize("status", [PENDING, SUSPENDED])
+def test_pending_or_suspended_without_token_is_a_normal_reply(status):
+    settings = _Settings(device_status="ACTIVE")
+    monitor = _monitor(settings, _Api(), _PickupStatusIdentity(status))
+    monitor._check_once()
+    link = monitor.current()
+    assert link.reachable and not link.token_rejected and link.device_status is status
+    assert settings.status_writes == [status] and monitor._failures == 0
+
+
+def test_identity_without_pickup_status_is_treated_as_pending():
+    class _Plain(_Identity):
+        pass
+
+    identity = _Plain(False, token=None)
+    assert not hasattr(identity, "last_pickup_status")
+    monitor = _monitor(identity=identity)
+    monitor._check_once()
+    assert monitor.current().device_status is PENDING and not monitor.current().token_rejected
+
+
+def test_token_rejected_clears_when_the_token_finally_arrives():
+    identity = _PickupStatusIdentity(ACTIVE, "TOKEN")
+    monitor = _monitor(api=_Api(_reply()), identity=identity)
+    monitor._check_once()
+    assert monitor.current().token_rejected and monitor.current().device_status is ACTIVE
+    monitor._check_once()                                              # 관리자가 재설정했고 새 토큰을 받았다
+    link = monitor.current()
+    assert link.reachable and not link.token_rejected and link.device_status is ACTIVE
+
+
+def test_reregistered_after_not_found_is_a_normal_pending_reply(caplog):
+    """서버에 단말기가 없어 다시 등록했다: 거절이 아니라 새 승인 대기. 실패로 세지 않고 오류 로그도 없다."""
+    settings = _Settings(device_status="ACTIVE")
+    identity = _Identity(recover=[_cred(status=PENDING)])
+    original = identity.recover_credential
+
+    def recover_and_forget_token(token):
+        reply = original(token)
+        identity.token = None                      # 실제 신원 저장소는 옛 토큰을 지운다
+        return reply
+
+    identity.recover_credential = recover_and_forget_token
+    monitor = _monitor(settings, _Api(_TOKEN_INVALID), identity)
+    _connected(monitor, _reply())
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    link = monitor.current()
+    assert link.reachable and not link.token_rejected and link.device_status is PENDING
+    assert settings.device_status is PENDING and monitor._failures == 0
+    assert "관리자 확인이 필요합니다" not in caplog.text
+
+
+def test_pending_reply_with_a_token_still_held_is_a_rejection():
+    identity = _Identity(recover=[_cred(status=PENDING)])    # 토큰이 남아 있으면 거절로 본다
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    monitor._check_once()
+    assert monitor.current().token_rejected and monitor._failures == 1
+
+
+def test_suspended_reply_stops_internal_mode_at_once():
+    identity = _Identity(recover=[_cred(status=SUSPENDED)])
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    _connected(monitor, _reply())
+    arc = AdaptiveRuntimeController(
+        settings=SimpleNamespace(offline_locked=False), connection_monitor=monitor, resource_monitor=None,
+    )
+    monitor._check_once()
+    assert arc.decide_operating_mode() is OperatingMode.OFFLINE
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [None, ServerUnreachable("x"), ServerTimeout("x"), ServerApiError(404, ErrorCode.NOT_FOUND, "없음"), RuntimeError("bug")],
+    ids=["already-changed", "unreachable", "timeout", "not-found", "unexpected"],
+)
+def test_recovery_failure_keeps_status_counts_once_and_logs_admin_note(outcome, caplog):
+    settings = _Settings(device_status="ACTIVE")
+    identity = _Identity(recover=[outcome])
+    monitor = _monitor(settings, _Api(_TOKEN_INVALID), identity)
+    _connected(monitor, _reply())
+    writes = list(settings.status_writes)
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    link = monitor.current()
+    assert link.token_rejected and link.device_status is ACTIVE and monitor._failures == 1
+    assert settings.status_writes == writes
+    assert "관리자 확인이 필요합니다" in caplog.text
+
+
+def test_token_rejected_survives_disconnect_and_pause_and_clears_on_success():
+    identity = _Identity(recover=[_cred()])
+    api = _Api(_TOKEN_INVALID, _TOKEN_INVALID, ServerUnreachable("x"), ServerUnreachable("x"), _reply())
+    monitor = _monitor(api=api, identity=identity)
+    for _ in range(4):
+        monitor._check_once()
+    assert not monitor.current().reachable and monitor.current().token_rejected
+    monitor.pause()
+    assert monitor.current().token_rejected
+    monitor._paused = False
+    monitor._check_once()
+    assert monitor.current().reachable and not monitor.current().token_rejected
+
+
+def test_no_recovery_while_paused_or_stopping():
+    for stop in (False, True):
+        identity = _Identity()
+        monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+        if stop:
+            monitor._stop.set()
+        else:
+            monitor._paused = True
+        monitor._check_once()
+        assert identity.recovered == []
+
+
+def test_missing_token_still_fails_without_recovery(caplog):
+    """try_pickup이 True인데 토큰이 없어 클라이언트가 401을 낸 경우(보낸 토큰 없음)는 복구하지 않는다."""
+
+    class _NoToken(_Identity):
+        def try_pickup_credential(self) -> bool:
+            return True
+
+    identity = _NoToken(token=None)
+    monitor = _monitor(api=_Api(_TOKEN_INVALID), identity=identity)
+    with caplog.at_level(logging.ERROR):
+        monitor._check_once()
+    assert identity.recovered == [] and monitor._failures == 1
+    assert not monitor.current().token_rejected
+    assert "관리자 확인이 필요합니다" in caplog.text
+
+# ---------------------------------------------------------------- TLS 실패 로그 (ISS-142)
+
+import ssl  # noqa: E402
+
+from ondevice_rag.device.runtime.connection_monitor import TLS_OTHER_NOTE, TLS_VERIFY_NOTE, tls_problem  # noqa: E402
+
+
+def _wrapped(cause: BaseException, message="GET /api/v1/devices/me/heartbeat: 서버에 연결하지 못했습니다"):
+    """ServerApiClient처럼 원인을 감싼 ServerUnreachable."""
+    error = ServerUnreachable(message)
+    error.__cause__ = cause
+    return error
+
+
+def _verify_error():
+    return ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: IP address mismatch")
+
+
+@pytest.mark.parametrize("error, expected", [
+    (_wrapped(_verify_error()), TLS_VERIFY_NOTE),
+    (_wrapped(RuntimeError("x"), "connect failed ([SSL: CERTIFICATE_VERIFY_FAILED] self-signed)"), TLS_VERIFY_NOTE),
+    (_wrapped(ssl.SSLCertVerificationError(1, "certificate verify failed")), TLS_VERIFY_NOTE),   # 형식만으로
+    (_wrapped(ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")), TLS_OTHER_NOTE),
+    (_wrapped(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")), None),   # 연결 끊김
+    (_wrapped(ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed")), None),
+    (_wrapped(ssl.SSLSyscallError(5, "syscall error")), None),
+    (_wrapped(ConnectionRefusedError(10061, "refused")), None),
+    (ServerTimeout("heartbeat: 2초 안에 응답이 없습니다"), None),
+])
+def test_tls_problem_reads_the_cause_chain(error, expected):
+    assert tls_problem(error) == expected
+
+
+def test_tls_problem_follows_context_and_stops_on_cycles():
+    inner = _verify_error()
+    middle = RuntimeError("httpcore ConnectError")
+    middle.__context__ = inner
+    outer = _wrapped(middle)
+    assert tls_problem(outer) == TLS_VERIFY_NOTE
+    a, b = RuntimeError("a"), RuntimeError("b")
+    a.__cause__, b.__cause__ = b, a                # 순환해도 끝난다
+    assert tls_problem(a) is None
+
+
+def test_tls_verify_failure_is_warned_once_per_streak(caplog):
+    monitor = _monitor(api=_Api(_wrapped(_verify_error())))
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+        monitor._check_once()
+        monitor._check_once()
+    tls = [r for r in caplog.records if TLS_VERIFY_NOTE in r.getMessage()]
+    assert [r.levelno for r in tls] == [logging.WARNING, logging.DEBUG, logging.DEBUG]
+    assert monitor.current().reachable is False
+
+
+def test_plain_unreachable_stays_debug(caplog):
+    monitor = _monitor(api=_Api(_wrapped(ConnectionRefusedError(10061, "refused"))))
+    with caplog.at_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+    failures = [r for r in caplog.records if "연결 확인 실패" in r.getMessage()]
+    assert [r.levelno for r in failures] == [logging.DEBUG]
+
+
+def test_tls_warning_comes_back_after_a_success(caplog):
+    monitor = _monitor(api=_Api(_wrapped(_verify_error()), _reply(), _wrapped(_verify_error())))
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()      # 실패(WARNING)
+        monitor._check_once()      # 성공: 연속 실패가 끝난다
+        monitor._check_once()      # 다시 실패: 새 연속 실패의 첫 회라 다시 WARNING
+    assert len([r for r in caplog.records if TLS_VERIFY_NOTE in r.getMessage()]) == 2
+
+
+def test_pickup_tls_failure_is_also_warned(caplog):
+    identity = _Identity(_wrapped(_verify_error()), token=None)
+    monitor = _monitor(identity=identity)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+    assert any(TLS_VERIFY_NOTE in r.getMessage() for r in caplog.records)
+
+
+def test_real_https_with_other_pinned_cert_is_detected(tmp_path):
+    """실제 httpx·ServerApiClient로 다른 인증서를 고정했을 때 사슬에서 검증 실패를 찾는다."""
+    pytest.importorskip("cryptography")
+    import datetime
+    import http.server
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from ondevice_rag.device.remote.server_api_client import ServerApiClient
+
+    def make_cert(name):
+        key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        import ipaddress
+        cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=1))
+                .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False)
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+                .sign(key, hashes.SHA256()))
+        cert_path, key_path = tmp_path / f"{name}.pem", tmp_path / f"{name}.key"
+        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()))
+        return cert_path, key_path
+
+    server_cert, server_key = make_cert("server")
+    other_cert, _ = make_cert("other")
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(server_cert, server_key)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.handle_request, daemon=True)
+    thread.start()
+    pinned = ssl.create_default_context(cafile=str(other_cert))
+    client = ServerApiClient(f"https://127.0.0.1:{httpd.server_address[1]}", lambda: "token", verify=pinned)
+    try:
+        with pytest.raises(ServerUnreachable) as caught:
+            client.heartbeat(db_version=0, applied_level=None)
+        chain, current = [], caught.value
+        while current is not None and len(chain) < 10:
+            chain.append(current)
+            current = current.__cause__ or current.__context__
+        # 메시지가 아니라 실제 원인 사슬의 ssl 오류로 알아냈는지 본다
+        assert any(isinstance(e, ssl.SSLCertVerificationError) for e in chain), [type(e).__name__ for e in chain]
+        assert tls_problem(caught.value) == TLS_VERIFY_NOTE
+    finally:
+        client.close()
+        thread.join(timeout=5)
+        httpd.server_close()
+
+
+
+# ---------------------------------------------------------------- 오래된 DB 경고 기간 저장 (D-08, ISS-130)
+
+class _SettingsWithDays(_Settings):
+    """stale_warning_days까지 읽고 쓰는 View 흉내. fail_writes번은 쓰기가 실패한다(DB 잠김)."""
+
+    def __init__(self, *args, days=None, fail_writes=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._days = days
+        self._fail_writes = fail_writes
+        self.days_writes: list[int] = []
+
+    @property
+    def stale_warning_days(self):
+        return self._days
+
+    @stale_warning_days.setter
+    def stale_warning_days(self, value) -> None:
+        if self._fail_writes:
+            self._fail_writes -= 1
+            raise sqlite3.OperationalError("database is locked")
+        self._days = value
+        self.days_writes.append(value)
+
+
+def _reply_days(days) -> HeartbeatReply:
+    return _reply().model_copy(update={"stale_warning_days": days})
+
+
+def test_heartbeat의_경고_기간이_바뀌면_저장하고_같으면_다시_쓰지_않는다():
+    settings = _SettingsWithDays(days=7)
+    monitor = _monitor(settings, _Api(_reply_days(14), _reply_days(14), _reply_days(30)))
+    for _ in range(3):
+        monitor._check_once()
+    assert settings.days_writes == [14, 30]
+    assert monitor.current().reachable
+
+
+def test_범위_밖_경고_기간은_저장하지_않고_값마다_한_번만_경고(caplog):
+    settings = _SettingsWithDays(days=7)
+    monitor = _monitor(settings, _Api(_reply_days(0), _reply_days(0), _reply_days(36501), _reply_days(14)))
+    caplog.set_level(logging.WARNING, logger="ondevice_rag.device.runtime.connection_monitor")
+    for _ in range(4):
+        monitor._check_once()
+    assert settings.days_writes == [14]
+    warned = [r.getMessage() for r in caplog.records if "stale_warning_days=" in r.getMessage()]
+    assert len(warned) == 2 and "=0" in warned[0] and "=36501" in warned[1]
+    assert monitor.current().reachable                     # 연결 판정은 그대로
+
+
+def test_경고_기간_저장이_실패하면_한_번만_크게_남기고_다음_확인에서_다시_저장(caplog):
+    settings = _SettingsWithDays(days=7, fail_writes=2)
+    monitor = _monitor(settings, _Api(_reply_days(14), _reply_days(14), _reply_days(14)))
+    caplog.set_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor")
+    for _ in range(3):
+        monitor._check_once()
+    assert settings.days_writes == [14]
+    loud = [r for r in caplog.records if r.levelno >= logging.ERROR and "경고 기간" in r.getMessage()]
+    assert len(loud) == 1
+    assert monitor.current().reachable and monitor.current().device_status is ACTIVE
+
+
+def test_경고_기간_속성이_없는_settings면_건너뛴다(caplog):
+    monitor = _monitor(_Settings(), _Api(_reply_days(14)))
+    caplog.set_level(logging.DEBUG, logger="ondevice_rag.device.runtime.connection_monitor")
+    monitor._check_once()                                  # 예전 모양 settings: 오류 없이 연결만 판정
+    assert monitor.current().reachable
+    assert not [r for r in caplog.records if "경고 기간" in r.getMessage()]   # 저장을 시도조차 하지 않는다
+
+
+def test_오프라인_고정_중에도_서버가_알려_준_경고_기간은_저장한다():
+    settings = _SettingsWithDays(days=7)
+    monitor = _monitor(settings, _Api(_reply_days(14)))
+    monitor.pause()
+    monitor._check_once()
+    assert settings.days_writes == [14]                    # 상태 저장(_save_status)과 같다
+    assert monitor.current().reachable is False            # 연결 상태는 반영하지 않는다

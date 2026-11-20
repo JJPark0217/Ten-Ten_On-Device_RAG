@@ -1,11 +1,19 @@
+PyYAML>=6.0
 fastapi
 uvicorn
 jinja2
 pydantic>=2
 httpx
 psutil
+numpy                 # 로컬 인덱스·Vector DB 벡터(LocalIndexSwitcher)
+scikit-learn          # 위험도 분류기 모델(SklearnRiskClassifier, joblib 포함). 서버에서 학습한 버전과 맞춘다
+# 공통 코어의 Vector DB·임베딩(C-25~C-29, 단말기 조립 D-40). 범위는 dev/requirements.txt와 같다.
+# sentence-transformers는 PyTorch(CPU)를 함께 설치한다. Pi(aarch64)용 wheel과 폐쇄망 설치(미리 받은 wheel로
+# pip install --no-index --find-links)는 아직 Pi에서 확인하지 않았다(R-07·R-08).
+chromadb>=0.5,<2
+sentence-transformers>=3,<6
 # 단말기 sLLM(C-30). 시험한 버전으로 고정한다. PyPI에는 소스(약 77MB)만 있어서 그대로 설치하면 Pi에서 오래 빌드한다.
 # 폐쇄망 설치: 인터넷이 되는 PC에서 미리 빌드된 CPU wheel(https://abetlen.github.io/llama-cpp-python/whl/cpu,
-# Pi용 manylinux aarch64 있음, 64비트 OS 필요)과 의존성을 받아 옮긴 뒤 `pip install --no-index --find-links <폴더>`로
+# Pi용 manylinux aarch64 있음, 64비트 OS 필요)과 의존성을 받아 옮긴 뒤 pip install --no-index --find-links <폴더>로
 # 설치한다. 이 절차와 Pi에서의 속도(파일럿 측정과 같은 빌드인지)는 아직 Pi에서 확인하지 않았다.
 llama-cpp-python==0.3.36

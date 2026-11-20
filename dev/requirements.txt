@@ -1,7 +1,16 @@
+PyYAML>=6.0
 pytest
 pydantic>=2
 httpx
 psutil
 numpy
+fastapi
 jinja2
+python-multipart
 websocket-client
+
+scikit-learn==1.8.0
+joblib==1.5.3
+chromadb>=0.5,<2
+sentence-transformers>=3,<6
+cryptography>=42

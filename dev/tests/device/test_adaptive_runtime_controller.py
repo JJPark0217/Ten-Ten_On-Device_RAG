@@ -110,8 +110,8 @@ def test_uses_second_snapshot_after_generation_end():
 class _FakeConnectionMonitor:
     """current()만 흉내 내는 가짜 연결 모니터. 불린 횟수를 센다."""
 
-    def __init__(self, reachable: bool, device_status) -> None:
-        self._link = SimpleNamespace(reachable=reachable, device_status=device_status)
+    def __init__(self, reachable: bool, device_status, token_rejected: bool = False) -> None:
+        self._link = SimpleNamespace(reachable=reachable, device_status=device_status, token_rejected=token_rejected)
         self.calls = 0
 
     def current(self):
@@ -147,6 +147,26 @@ def test_disconnected_device_goes_offline():
 def test_connected_but_not_active_goes_offline(status):
     link = _FakeConnectionMonitor(reachable=True, device_status=status)
     assert _mode_arc(False, link).decide_operating_mode() is OperatingMode.OFFLINE
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+def test_token_rejected_goes_offline_even_if_still_reachable(reachable):
+    # 연결 끊김 판정 전(reachable=True)에도 서버 질의는 401로 실패하므로 단말기에서 답한다
+    link = _FakeConnectionMonitor(reachable=reachable, device_status=DeviceStatus.ACTIVE, token_rejected=True)
+    assert _mode_arc(False, link).decide_operating_mode() is OperatingMode.OFFLINE
+
+
+def test_token_restored_goes_internal_again():
+    link = _FakeConnectionMonitor(reachable=True, device_status=DeviceStatus.ACTIVE, token_rejected=True)
+    arc = _mode_arc(False, link)
+    assert arc.decide_operating_mode() is OperatingMode.OFFLINE
+    link._link.token_rejected = False
+    assert arc.decide_operating_mode() is OperatingMode.INTERNAL
+
+
+def test_offline_lock_wins_over_token_rejected():
+    link = _FakeConnectionMonitor(reachable=True, device_status=DeviceStatus.ACTIVE, token_rejected=True)
+    assert _mode_arc(True, link).decide_operating_mode() is OperatingMode.OFFLINE_LOCKED
 
 
 def test_status_read_back_as_plain_string_still_counts():

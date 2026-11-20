@@ -135,6 +135,26 @@ class LlamaCppEngine:
             logger.info("생성 토큰 상한(%d)에 닿아 답변이 잘렸을 수 있습니다", options.max_tokens)
         return LlmOutput(text=text, token_logprobs=None, elapsed_ms=elapsed_ms)
 
+    def count_tokens(self, text: str) -> int:
+        """text를 이 모델의 토크나이저로 센 토큰 수(C-30, ISS-161).
+
+        근거 묶기(EvidencePromptBuilder·AnswerGenerator, C-16·C-17)가 n_ctx 안에 넣을 근거 chunk 수를 정할 때
+        엔진에 이 메서드가 있으면 어림값 대신 쓴다. 한국어는 글자 수만으로는 토큰 수를 알 수 없기 때문이다.
+
+        - 문장 앞 BOS 토큰은 세지 않는다(add_bos=False). 채팅 템플릿으로 만든 실제 프롬프트도 BOS를 붙이지 않는다.
+        - '<|im_end|>' 같은 특수 토큰 표기는 일반 글자로 센다(special=False). 생성 때는 이 표기가 제어 토큰 하나가
+          되므로, 본문에 그런 글자가 있으면 실제보다 조금 많이 센다(예산을 넘지 않는 안전한 쪽).
+        - 채팅 템플릿이 생성 때 덧붙이는 토큰(Qwen2.5 기본 system 문장·역할 표시, 약 30토큰)은 세지 않는다.
+          호출 쪽이 출력 상한과 함께 이 몫도 예비분(reserve)에 넣어야 한다. 넣지 않으면 llama-cpp-python이 출력
+          상한을 말없이 줄여 답이 일찍 잘릴 수 있다(ISS-161).
+        - 토크나이저는 모델의 어휘만 읽으므로 생성 잠금(_lock)을 잡지 않는다. 생성 중에도 기다리지 않는다.
+        """
+        if not isinstance(text, str):
+            raise TypeError(f"text는 str이어야 합니다: {type(text).__name__}")
+        if not text:
+            return 0
+        return len(self._llama.tokenize(text.encode("utf-8"), add_bos=False, special=False))
+
     # ------------------------------------------------------------ 내부 보조
 
     def _stream_text(self, prompt: str, options: GenerationOptions) -> tuple[str, str | None]:

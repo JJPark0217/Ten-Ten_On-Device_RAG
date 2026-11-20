@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{#
+  대화 화면 SCR-D01(I-36). 질문·답 말풍선(SCR-D02~D04: loading.html·answer.html·abstain.html)은 이 화면의
+  <template>으로 들어가고, static/chat.js가 복사해 채운다. 화면 문구는 대부분 /ui API가 만들어 보낸다(ui_routes.py).
+  autostart가 거짓이면 chat.js가 스스로 시작하지 않는다(화면 시험이 가짜 API로 시작한다).
+  아이콘은 폐쇄망에서도 보이게 SVG를 화면 안에 둔다. 버튼과 입력창은 48px 이상이다(I-40, style.css).
+#}
+{% block title %}대화 · On-Device RAG{% endblock %}
+{% block content %}
+<div id="chat-app" class="app" data-api-base="/ui" data-autostart="{{ '1' if autostart | default(true) else '0' }}">
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="ic-bell" viewBox="0 0 24 24"><path d="M10 5a2 2 0 1 1 4 0a7 7 0 0 1 4 6v3a4 4 0 0 0 2 3h-16a4 4 0 0 0 2 -3v-3a7 7 0 0 1 4 -6"/><path d="M9 17v1a3 3 0 0 0 6 0v-1"/></symbol>
+    <symbol id="ic-sync" viewBox="0 0 24 24"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"/></symbol>
+    <symbol id="ic-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11v-4a4 4 0 1 1 8 0v4"/></symbol>
+    <symbol id="ic-unlock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11v-5a4 4 0 0 1 8 0"/></symbol>
+    <symbol id="ic-newchat" viewBox="0 0 24 24"><path d="M12 20l-3 -3h-2a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3h10a3 3 0 0 1 3 3v4"/><path d="M16 19h6"/><path d="M19 16v6"/></symbol>
+    <symbol id="ic-wifi" viewBox="0 0 24 24"><path d="M12 18h.01"/><path d="M9.17 15.17a4 4 0 0 1 5.66 0"/><path d="M6.34 12.34a8 8 0 0 1 11.32 0"/><path d="M3.5 9.5c4.7 -4.7 12.3 -4.7 17 0"/></symbol>
+    <symbol id="ic-wifioff" viewBox="0 0 24 24"><path d="M12 18h.01"/><path d="M9.17 15.17a4 4 0 0 1 5.66 0"/><path d="M6.34 12.34a7.96 7.96 0 0 1 3.86 -2.14m4.17 .16a7.96 7.96 0 0 1 3.29 2"/><path d="M3.5 9.5a12 12 0 0 1 3.55 -2.45m3.1 -.92a12 12 0 0 1 10.33 3.37"/><path d="M3 3l18 18"/></symbol>
+    <symbol id="ic-x" viewBox="0 0 24 24"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></symbol>
+    <symbol id="ic-alert" viewBox="0 0 24 24"><path d="M12 9v4"/><path d="M12 16h.01"/><path d="M10.36 3.59l-8.1 13.53a1.9 1.9 0 0 0 1.63 2.88h16.22a1.9 1.9 0 0 0 1.63 -2.87l-8.1 -13.54a1.9 1.9 0 0 0 -3.28 0z"/></symbol>
+    <symbol id="ic-send" viewBox="0 0 24 24"><path d="M10 14l11 -11"/><path d="M21 3l-6.5 18a.55 .55 0 0 1 -1 0l-3.5 -7l-7 -3.5a.55 .55 0 0 1 0 -1l18 -6.5"/></symbol>
+    <symbol id="ic-spin" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9"/></symbol>
+  </svg>
+
+  <header class="head">
+    <div class="row">
+      <span class="chip" id="mode-chip"><svg class="i s"><use href="#ic-wifioff"/></svg><span data-slot="text">상태 확인 중</span></span>
+      <span class="chip" id="res-chip" hidden></span>
+      <span class="grow"></span>
+      <button type="button" class="ib" id="btn-bell" aria-label="사후 검증 알림" disabled>
+        <svg class="i"><use href="#ic-bell"/></svg><span class="badge" hidden></span>
+      </button>
+      <button type="button" class="ib" id="btn-sync" aria-label="지금 동기화" aria-describedby="link-banner">
+        <svg class="i"><use href="#ic-sync"/></svg>
+      </button>
+      <button type="button" class="ib" id="btn-lock" aria-label="오프라인 모드 고정" aria-pressed="false">
+        <svg class="i"><use href="#ic-unlock"/></svg>
+      </button>
+      <button type="button" class="ib" id="btn-new" aria-label="새 대화">
+        <svg class="i"><use href="#ic-newchat"/></svg>
+      </button>
+    </div>
+    <div class="meta" id="meta">상태를 확인하는 중입니다</div>
+  </header>
+  <div class="prog" id="sync-prog" hidden><div></div></div>
+  <div class="banner warn" id="link-banner" role="status" hidden><svg class="i s"><use href="#ic-wifioff"/></svg><span data-slot="text"></span></div>
+  <div class="banner warn" id="stale-banner" hidden><svg class="i s"><use href="#ic-alert"/></svg><span data-slot="text"></span></div>
+
+  <main class="chat" id="chat">
+    <div class="chat-log" id="chat-log" aria-live="polite"></div>
+    <div class="toast info" id="sync-toast" hidden></div>
+    <div class="notice" id="device-notice" hidden>
+      <svg class="i"><use href="#ic-alert"/></svg>
+      <div class="big" data-slot="title"></div>
+      <div class="msg" data-slot="message"></div>
+    </div>
+  </main>
+
+  <form class="inbar" id="ask-form" autocomplete="off">
+    <input class="field" id="ask-input" type="text" name="question" maxlength="500"
+           placeholder="질문을 입력하세요" aria-label="질문" enterkeyhint="send">
+    <button class="send" id="ask-send" type="submit" aria-label="질문 입력">
+      <svg class="i"><use href="#ic-send"/></svg>
+    </button>
+  </form>
+
+  <div class="overlay" id="source-sheet" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="row">
+        <b class="sheet-title" id="sheet-title"></b>
+        <span class="grow"></span>
+        <button type="button" class="ib" id="sheet-close" aria-label="닫기"><svg class="i"><use href="#ic-x"/></svg></button>
+      </div>
+      <div class="small sheet-sub" id="sheet-sub"></div>
+      <div class="sheet-text" id="sheet-text"></div>
+    </div>
+  </div>
+
+  <div class="dim" id="dialog" hidden>
+    <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dialog-title" aria-describedby="dialog-text">
+      <div class="t" id="dialog-title"></div>
+      <div class="d" id="dialog-text"></div>
+      <div class="acts" id="dialog-acts"></div>
+    </div>
+  </div>
+
+  <template id="tpl-loading">{% include "loading.html" %}</template>
+  <template id="tpl-answer">{% include "answer.html" %}</template>
+  <template id="tpl-abstain">{% include "abstain.html" %}</template>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', path='/chat.js') }}"></script>
+{% endblock %}

@@ -19,12 +19,15 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 
 from ondevice_rag.ragcore.domain.enums import DeviceStatus
 
 logger = logging.getLogger(__name__)
+
+# 오래된 DB 경고 기간(stale_warning_days)의 범위. DeviceStatusPresenter(D-34)와 같다(100년, timedelta 범위 안)
+STALE_WARNING_DAYS_MAX = 36500
 
 SettingValue = str | int | bool
 
@@ -107,6 +110,14 @@ class DeviceSettingsRepository:
         for key, value in values.items():
             self.set(conn, key, value)
 
+    def delete_many(self, conn: sqlite3.Connection, keys: Iterable[str]) -> int:
+        """key들을 없앤다(D-29 wipe_all). 없는 key는 무시하고, 지운 key 수를 돌려준다.
+        없어진 key는 읽으면 None이다(DeviceSettingsView.db_version은 None → 연결 모니터가 0을 보낸다)."""
+        deleted = 0
+        for key in keys:
+            deleted += conn.execute("DELETE FROM device_settings WHERE key = ?", (key,)).rowcount
+        return deleted
+
     def set_if_absent(self, conn: sqlite3.Connection, values: Mapping[str, SettingValue]) -> None:
         """없는 key만 쓰고, 이미 있는 key는 그대로 둔다.
 
@@ -144,13 +155,15 @@ class DeviceSettingsView:
              예외면 rollback하고 닫는 컨텍스트 매니저를 돌려줘야 한다(ragcore.database_connection).
     repo     실제 읽기·쓰기를 맡을 저장소. 비우면 새로 만든다.
 
-    제공하는 속성은 ConnectionMonitor·AdaptiveRuntimeController가 쓰는 5개다(PR #7).
+    제공하는 속성은 ConnectionMonitor·AdaptiveRuntimeController가 쓰는 6개다(PR #7, ISS-130).
 
-        offline_locked   bool. 저장된 값이 없으면 False
-        device_token     str | None
-        db_version       int | None. 동기화 전이면 None(연결 모니터가 0으로 보낸다)
-        applied_level    int | None
-        device_status    DeviceStatus | None. 쓸 수 있는 유일한 속성. 한 번도 확인하지 못했으면 None
+        offline_locked      bool. 저장된 값이 없으면 False
+        device_token        str | None
+        db_version          int | None. 동기화 전이면 None(연결 모니터가 0으로 보낸다)
+        applied_level       int | None
+        device_status       DeviceStatus | None. 쓸 수 있다. 한 번도 확인하지 못했으면 None
+        stale_warning_days  int | None. 쓸 수 있다. 오래된 DB 경고 기간(일, 1~36500). heartbeat 응답의 값을
+                            연결 모니터가 저장하고 DeviceStatusPresenter(D-34)가 읽는다. 받은 적이 없으면 None
 
     저장된 값이 깨졌을 때 (정수 자리에 'abc', 모르는 device_status, bool이 아닌 offline_locked):
         읽는 쪽이 try로 감싸지 않아도 앱이 멈추지 않도록, 속성은 예외를 올리지 않고 아래 값을 돌려주며
@@ -160,6 +173,7 @@ class DeviceSettingsView:
             device_status  → None   (연결 모니터가 PENDING으로 시작해 다음 확인에서 서버 응답으로 다시 쓴다)
             db_version     → None   (연결 모니터가 0으로 보내 서버가 동기화를 요구하고, 동기화가 다시 쓴다)
             applied_level  → None   (다음 동기화가 다시 쓴다)
+            stale_warning_days → None (1~36500 밖이어도. 다음 heartbeat가 다시 쓴다)
             offline_locked → True   (고정으로 간주. 사용자가 일부러 오프라인으로 고정했을 수 있어, 서버에
                                      접속하는 쪽보다 접속하지 않는 쪽이 의도를 어길 위험이 작다)
 
@@ -265,3 +279,25 @@ class DeviceSettingsView:
         status = DeviceStatus(value)   # 잘못된 값이면 여기서 ValueError. 문자열 'ACTIVE'도 받는다
         with self._connect() as conn:
             self._repo.set(conn, "device_status", status.value)
+
+    @property
+    def stale_warning_days(self) -> int | None:
+        def get_days(conn: sqlite3.Connection, key: str) -> int | None:
+            text = self._repo.get(conn, key)
+            if text is None:
+                return None
+            if not isinstance(text, str):   # BLOB 등. 화면(DeviceStatusPresenter)도 깨진 값으로 보므로 같게 본다
+                raise ValueError(f"문자열이 아닙니다: {text!r}")
+            days = int(text)
+            if not 1 <= days <= STALE_WARNING_DAYS_MAX:
+                raise ValueError(f"1~{STALE_WARNING_DAYS_MAX}이어야 합니다: {days}")
+            return days
+
+        return self._read("stale_warning_days", get_days, fallback=None)
+
+    @stale_warning_days.setter
+    def stale_warning_days(self, value: int) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= STALE_WARNING_DAYS_MAX:
+            raise ValueError(f"stale_warning_days는 1~{STALE_WARNING_DAYS_MAX}의 정수여야 합니다: {value!r}")
+        with self._connect() as conn:
+            self._repo.set(conn, "stale_warning_days", value)

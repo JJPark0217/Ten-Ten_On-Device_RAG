@@ -1,0 +1,6 @@
+# 셸 스크립트는 Pi(Linux)에서 그대로 실행되므로 Windows에서 받아도 줄 끝을 LF로 둔다
+*.sh text eol=lf
+# systemd 단위 파일도 Pi(Linux)에 그대로 복사해 쓴다
+*.service text eol=lf
+# 이슈 기록 같은 문서는 패키지(git archive)에 넣지 않는다. 서버·단말기 설치 묶음에 섞이지 않게 한다
+/docs export-ignore
