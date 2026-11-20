@@ -65,7 +65,6 @@ def test_single_allowed_values_still_conflict_with_each_other():
 @pytest.mark.parametrize("left,right", [
     # 허용 범위가 운전 범위를 포함하는 것은 정상이다.
     ("허용 압력 80~200 kPa", "운전 압력 100~150 kPa"),
-    ("허용 압력 범위는 100~150 kPa", "운전 압력 100~200 kPa"),
     # 한 문서만 허용 범위를 더 적은 경우
     ("운전 압력 100~150 kPa. 허용 압력 80~200 kPa", "운전 압력 100~150 kPa"),
     # 허용 구간 안·끝의 단일 허용값은 같은 값
@@ -92,3 +91,38 @@ def test_single_range_word_value_with_location_is_not_merged_into_the_location_b
 ])
 def test_allowed_ranges_differing_from_each_other_still_conflict(left, right):
     assert _result(left, right).reason is AbstainReason.VALUE_CONFLICT
+
+
+@pytest.mark.parametrize("allowed,operating", [
+    # ISS-186: 운전값이 다른 문서의 허용 한계 밖이면 모순이다.
+    ("허용 압력 범위는 100~150 kPa", "운전 압력 100~200 kPa"),
+    ("허용 압력 100~150 kPa", "운전 압력 100~300 kPa"),
+    ("허용 압력 200 kPa", "압력 범위 100~250 kPa"),
+    ("허용 압력 100~150 kPa", "운전 압력 90~120 kPa"),       # 아래로 벗어남
+    ("허용 압력 100~150 kPa", "운전 압력 180 kPa"),          # 단일 운전값
+    ("허용 압력 200 kPa", "운전 압력 250 kPa"),
+    ("흡입 허용 압력 100~150 kPa", "흡입 압력 100~200 kPa"),  # 같은 위치끼리
+])
+def test_operating_value_outside_allowed_limit_conflicts(allowed, operating):
+    for left, right in ((allowed, operating), (operating, allowed)):
+        report = _result(left, right)
+        assert report.reason is AbstainReason.VALUE_CONFLICT
+        assert report.conflicts[0].term == "압력"
+
+
+@pytest.mark.parametrize("allowed,operating", [
+    ("허용 압력 100~150 kPa", "운전 압력 100~150 kPa"),
+    ("허용 압력 100~150 kPa", "운전 압력 120 kPa"),
+    ("허용 압력 100~150 kPa", "운전 압력 100.5~149.5 kPa"),
+    ("허용 압력 200 kPa", "운전 압력 100~200 kPa"),
+    ("허용 압력 200 kPa", "운전 압력 150 kPa"),
+    # 위치가 다르면 비교하지 않는다
+    ("토출 허용 압력 100~150 kPa", "흡입 압력 100~300 kPa"),
+    # 같은 문서 안의 값은 이 검사 대상이 아니다(문서 간 모순만 본다)
+    ("허용 압력 100~150 kPa. 운전 압력 100~120 kPa", "운전 압력 100~120 kPa"),
+    # 경보값은 허용 한계와 비교하지 않는다
+    ("허용 압력 100~150 kPa", "경보 압력 200 kPa"),
+])
+def test_operating_value_within_allowed_limit_passes(allowed, operating):
+    for left, right in ((allowed, operating), (operating, allowed)):
+        assert _result(left, right).passed
