@@ -37,6 +37,7 @@ _SPLIT_PART = re.compile(r"-(\d{5})-of-\d{5}$")  # 여러 조각으로 나뉜 GG
 # verbose=False일 때 경고는 stderr에 찍고 오류는 숨긴다. 그래서 이 모듈이 콜백을 바꿔 건다.
 # INFO는 적재할 때 나오는 세부 정보(약 100줄)라 DEBUG로 낮춘다. 대신 적재가 끝나면 이 모듈이 INFO로 요약한다.
 _GGML_LOG_LEVELS = {1: logging.DEBUG, 2: logging.DEBUG, 3: logging.WARNING, 4: logging.ERROR}
+_DECODE_ABORTED = re.compile(r"llama_decode returned (-?\d+)")  # 중단 콜백이 멈추면 llama-cpp-python이 내는 RuntimeError
 _GGML_LOG_CONT = 5  # 앞 메시지에 이어 붙이는 조각
 _native_log_lock = threading.Lock()  # 콜백 설치를 한 번만 하도록 묶는다
 _native_log_router: _NativeLogRouter | None = None  # 설치한 router. router.callback을 붙잡아 GC를 막는다
@@ -48,8 +49,12 @@ class LlamaCppEngine:
     llama          llama_cpp.Llama 객체(시험에서는 같은 메서드를 가진 가짜). 보통은 from_path()로 만든다.
     model_id       모델 식별자(models.device_llm). 로그와 GeneratedAnswer.model_id에 쓴다.
     cancel_requested  C-31 중단 콜백. 토큰마다 불러 참이면 생성을 멈추고 GenerationCancelled를 던진다.
+                      프롬프트 처리 중에는 llama.cpp 그래프 노드마다(디코딩 한 번에 약 105회) 불리므로
+                      락·입출력 없이 즉시 반환해야 한다(Event.is_set 수준).
     on_generation_end 생성이 끝나면(성공·취소·오류 모두) 부른다. 단말기 조립(D-40)에서
                       AdaptiveRuntimeController.mark_generation_finished를 넘긴다(D-02).
+    llama_cpp         ggml_abort_callback·llama_set_abort_callback을 가진 모듈. 주면 프롬프트 처리 중에도 취소를
+                      듣는다(ISS-002). 보통은 from_path()가 넘기고, 없으면(가짜 시험) 첫 토큰 전 취소는 듣지 않는다.
     """
 
     def __init__(
@@ -58,12 +63,24 @@ class LlamaCppEngine:
         model_id: str,
         cancel_requested: Callable[[], bool] | None = None,
         on_generation_end: Callable[[], None] | None = None,
+        llama_cpp: Any = None,
     ) -> None:
         self._llama = llama
         self.model_id = model_id
         self._cancel_requested = cancel_requested
         self._on_generation_end = on_generation_end
         self._lock = threading.Lock()  # llama.cpp 모델 객체는 동시에 두 건을 생성할 수 없다
+        self._llama_cpp = llama_cpp
+        self._abort_ctx_warned = False  # llama_context를 못 찾는다는 경고를 이 엔진에서 이미 남겼는지(1회만)
+        self._abort_error_logged = False  # 이번 생성에서 확인 함수 오류를 이미 경고했는지(노드마다 불려 한 번만 남긴다)
+        self._abort_fired = False  # 이번 생성에서 중단 콜백이 True를 줬는지(ISS-002 ④). 생성은 잠금 안에서 하나뿐이다
+        # ISS-002 ③: 콜백 객체를 붙잡는다. GC되면 llama.cpp가 해제된 함수를 불러 프로세스가 죽는다.
+        # llama_cpp가 없으면 만들지 않는다(가짜 시험, 취소 확인 없음).
+        self._abort_callback: Any = (
+            llama_cpp.ggml_abort_callback(self._on_abort_check)
+            if llama_cpp is not None and cancel_requested is not None
+            else None
+        )
 
     @classmethod
     def from_path(
@@ -109,6 +126,7 @@ class LlamaCppEngine:
             getattr(llama, "chat_format", None),
             time.perf_counter() - started,
         )
+        kwargs.setdefault("llama_cpp", llama_cpp)
         return cls(llama, model_id or _SPLIT_PART.sub("", gguf.stem), **kwargs)
 
     def generate(self, prompt: str, options: GenerationOptions) -> LlmOutput:
@@ -118,8 +136,8 @@ class LlamaCppEngine:
         토큰 로그확률(want_logprobs)은 검증 확장(V-06)에서 logits_processor로 모은다. 그 전에 요청하면
         조용히 None을 돌려주지 않고 NotImplementedError를 던진다.
 
-        첫 토큰 전의 프롬프트 처리(Pi에서 수십 초)는 토큰 단위 확인으로 끊을 수 없으므로,
-        이미 취소된 상태면 시작하지 않는다. 이때는 생성하지 않았으므로 생성 종료도 알리지 않는다.
+        첫 토큰 전의 프롬프트 처리(Pi에서 수십 초)는 토큰 단위 확인으로 끊을 수 없으므로, 이미 취소된 상태면
+        시작하지 않고(이때는 생성 종료도 알리지 않는다), 처리 중에는 llama.cpp 중단 콜백으로 끊는다(ISS-002).
         """
         if options.want_logprobs:
             raise NotImplementedError("토큰 로그확률(want_logprobs)은 검증 확장 V-06에서 구현합니다")
@@ -164,26 +182,81 @@ class LlamaCppEngine:
         다른 생성을 한 뒤 다시 이어 받으면, llama.cpp가 GGML_ASSERT로 프로세스를 끝낼 수 있다
         (0.3.36에서 사이에 같은 프롬프트로 생성했을 때 재현, ISS-095).
         """
-        stream: Iterator[dict] = self._llama.create_chat_completion(
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=options.max_tokens,
-            temperature=options.temperature,
-            seed=options.seed,
-            stream=True,
-        )
+        self._abort_fired = False
+        self._abort_error_logged = False
+        hooked = self._install_abort_hook()  # ISS-002 ①: 프롬프트 처리 동안만 건다
+        stream: Iterator[dict] | None = None
         pieces: list[str] = []
         finish_reason: str | None = None
         try:
+            stream = self._llama.create_chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=options.max_tokens,
+                temperature=options.temperature,
+                seed=options.seed,
+                stream=True,
+            )
             for chunk in stream:
+                if hooked:  # 첫 조각이 왔으면 프롬프트 처리가 끝났다. 생성 중에는 콜백 비용을 치르지 않는다
+                    self._remove_abort_hook()
+                    hooked = False
                 self._raise_if_cancelled()
                 choice = chunk["choices"][0]
                 pieces.append(choice.get("delta", {}).get("content") or "")
                 finish_reason = choice.get("finish_reason") or finish_reason
+        except RuntimeError as exc:
+            if self._abort_fired and _decode_status(exc) == 2:  # ISS-002 ④: 우리가 멈춘 것만 취소로 본다
+                raise GenerationCancelled("사용자가 답변 생성을 취소했습니다") from exc
+            raise
         finally:
+            if hooked:
+                self._remove_abort_hook()
             close = getattr(stream, "close", None)
             if close is not None:  # 중간에 멈췄으면 남은 생성을 바로 끝낸다
                 close()
         return "".join(pieces), finish_reason
+
+    def _abort_ctx(self) -> Any:
+        """중단 콜백을 걸 llama_context 포인터. 알 수 없으면(가짜, 내부 구조 변경) None."""
+        return getattr(getattr(self._llama, "_ctx", None), "ctx", None)
+
+    def _install_abort_hook(self) -> bool:
+        """프롬프트 처리 중 취소를 듣도록 llama.cpp 중단 콜백을 건다. 걸었으면 True."""
+        if self._abort_callback is None:
+            return False
+        ctx = self._abort_ctx()
+        if ctx is None:
+            if self._abort_ctx_warned:
+                return False
+            self._abort_ctx_warned = True
+            logger.warning("llama_context를 찾지 못해 프롬프트 처리 중 취소를 쓰지 않습니다(llama-cpp-python 내부 구조 변경?)")
+            return False
+        self._llama_cpp.llama_set_abort_callback(ctx, self._abort_callback, None)
+        return True
+
+    def _remove_abort_hook(self) -> None:
+        """콜백을 푼다. 객체(self._abort_callback)는 그대로 붙잡아 둔다."""
+        ctx = self._abort_ctx()
+        if ctx is not None:
+            self._llama_cpp.llama_set_abort_callback(ctx, None, None)
+
+    def _on_abort_check(self, _user_data: Any = None) -> bool:
+        """llama.cpp 중단 콜백(ISS-002 ②). 그래프 노드마다 불리므로 가볍게 Event 읽기만 하고, 예외는 밖으로 내지 않는다.
+
+        예외가 ctypes 콜백 밖으로 나가면 llama.cpp 쪽에서 처리할 수 없으므로 False(계속)로 삼킨다.
+        """
+        try:
+            if self._cancel_requested is not None and self._cancel_requested():
+                self._abort_fired = True
+                return True
+        except Exception:
+            if not self._abort_error_logged:
+                self._abort_error_logged = True
+                try:  # 로그 호출이 실패해도 콜백 밖으로 예외를 내지 않는다
+                    logger.warning("중단 콜백의 취소 확인에서 오류가 나 이번 생성의 프롬프트 처리 중 취소가 듣지 않을 수 있습니다", exc_info=True)
+                except Exception:
+                    pass
+        return False
 
     def _raise_if_cancelled(self) -> None:
         """C-31: 취소가 요청됐으면 GenerationCancelled."""
@@ -197,6 +270,12 @@ class LlamaCppEngine:
             self._on_generation_end()
         except Exception:
             logger.exception("생성 종료 알림을 처리하지 못했습니다")
+
+
+def _decode_status(exc: BaseException) -> int | None:
+    """llama-cpp-python의 'llama_decode returned N' 오류에서 N. 이 형식이 아니면 None."""
+    match = _DECODE_ABORTED.search(str(exc))
+    return int(match.group(1)) if match else None
 
 
 def _resolve_gguf(path: Path) -> Path:

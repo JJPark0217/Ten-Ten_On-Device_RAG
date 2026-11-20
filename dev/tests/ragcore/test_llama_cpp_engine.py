@@ -655,3 +655,204 @@ def test_count_tokens_does_not_wait_for_generation_lock():
         worker.start()
         worker.join(timeout=2)
         assert not worker.is_alive() and result == [3]     # 잠금을 쥔 채로 끝났는지 본다
+
+
+# ---------------------------------------------------------------- ISS-002 프롬프트 처리 중 취소
+
+class _FakeLlamaCpp:
+    """llama_cpp 모듈의 중단 콜백 API 흉내. ggml_abort_callback은 ctypes 대신 그대로 돌려준다."""
+
+    def __init__(self):
+        self.installed = None
+        self.history: list = []  # llama_set_abort_callback에 넘긴 콜백(None이면 해제)
+
+    @staticmethod
+    def ggml_abort_callback(func):
+        return func
+
+    def llama_set_abort_callback(self, ctx, callback, user_data):
+        assert ctx == "CTX"
+        self.installed = callback
+        self.history.append(callback)
+
+
+class _PromptFakeLlama(_FakeLlama):
+    """첫 조각 전에 프롬프트 처리(그래프 노드마다 중단 콜백 확인)를 흉내 낸다."""
+
+    def __init__(self, lib, nodes=50, fail_code=2, **kwargs):
+        super().__init__(**kwargs)
+        self.lib = lib
+        self.nodes = nodes
+        self.fail_code = fail_code
+        self.node_checks = 0
+        self.installed_during_generation = None
+        self._ctx = types.SimpleNamespace(ctx="CTX")
+
+    def _stream(self):
+        for _ in range(self.nodes):
+            self.node_checks += 1
+            callback = self.lib.installed
+            if callback is not None and callback(None):
+                raise RuntimeError(f"llama_decode returned {self.fail_code}")
+        yield from super()._stream()
+
+
+def _prompt_engine(llama, lib, **kwargs) -> LlamaCppEngine:
+    return LlamaCppEngine(llama, "m", llama_cpp=lib, **kwargs)
+
+
+def test_cancel_during_prompt_processing_raises_cancelled_and_stops_early():
+    lib = _FakeLlamaCpp()
+    event = threading.Event()
+    llama = _PromptFakeLlama(lib, nodes=1000)
+    engine = _prompt_engine(llama, lib, cancel_requested=event.is_set)
+    # 10번째 노드 확인에서 취소가 켜지도록, 콜백을 감싸 확인 횟수로 Event를 켠다
+    real_check = engine._on_abort_check
+
+    def check(user_data=None):
+        if llama.node_checks >= 10:
+            event.set()
+        return real_check(user_data)
+
+    engine._abort_callback = check
+    with pytest.raises(GenerationCancelled):
+        engine.generate("p", OPTIONS)
+    assert llama.node_checks == 10  # 1000개 노드를 다 처리하지 않고 멈춘다
+    assert lib.installed is None  # 끝나면 콜백이 풀려 있다
+
+
+def test_abort_callback_is_removed_when_first_chunk_arrives():
+    lib = _FakeLlamaCpp()
+    llama = _PromptFakeLlama(lib, nodes=3)
+    engine = _prompt_engine(llama, lib, cancel_requested=lambda: False)
+    engine.generate("p", OPTIONS)
+    assert lib.history[0] is not None and lib.history[-1] is None
+    assert len(lib.history) == 2  # 건 뒤 첫 조각에서 한 번만 풀고, 끝에서 다시 풀지 않는다
+
+
+def test_abort_callback_is_not_installed_during_token_generation():
+    lib = _FakeLlamaCpp()
+    llama = _PromptFakeLlama(lib, nodes=1)
+    states = []
+
+    def record_after_first_chunk() -> bool:
+        if llama.yielded >= 1:  # 토큰 단위 확인(첫 조각 뒤). 프롬프트 처리 중의 콜백 확인은 제외
+            states.append(lib.installed)
+        return False
+
+    engine = _prompt_engine(llama, lib, cancel_requested=record_after_first_chunk)
+    engine.generate("p", OPTIONS)
+    # 토큰 단위 확인(_raise_if_cancelled)은 첫 조각 뒤에 불리므로 그때는 콜백이 풀려 있어야 한다
+    assert states and all(s is None for s in states)
+
+
+def test_abort_callback_is_removed_when_prompt_processing_fails():
+    lib = _FakeLlamaCpp()
+    llama = _PromptFakeLlama(lib, nodes=1, error=None)
+    llama.create_chat_completion = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    engine = _prompt_engine(llama, lib, cancel_requested=lambda: False)
+    with pytest.raises(RuntimeError, match="boom"):
+        engine.generate("p", OPTIONS)
+    assert lib.installed is None
+
+
+@pytest.mark.parametrize("code", [1, -1, -2, -3])
+def test_other_decode_errors_are_not_converted_to_cancel(code):
+    lib = _FakeLlamaCpp()
+    event = threading.Event()
+    event.set()
+    llama = _PromptFakeLlama(lib, fail_code=code)
+    # 자체 플래그가 켜져 있어도(콜백이 True) 반환값이 2가 아니면 그대로 올린다
+    engine = _prompt_engine(llama, lib, cancel_requested=lambda: llama.node_checks > 0 and event.is_set())
+    with pytest.raises(RuntimeError, match=f"llama_decode returned {code}"):
+        engine.generate("p", OPTIONS)
+
+
+def test_decode_error_2_without_own_flag_is_not_converted_to_cancel():
+    lib = _FakeLlamaCpp()
+    llama = _PromptFakeLlama(lib, nodes=1, fail_code=2)
+    llama._stream = lambda: (_ for _ in ()).throw(RuntimeError("llama_decode returned 2"))
+    engine = _prompt_engine(llama, lib, cancel_requested=lambda: False)  # 콜백이 True를 준 적 없다
+    with pytest.raises(RuntimeError, match="returned 2"):
+        engine.generate("p", OPTIONS)
+
+
+def test_abort_callback_swallows_exceptions_and_object_is_retained():
+    lib = _FakeLlamaCpp()
+
+    def broken() -> bool:
+        raise ValueError("깨짐")
+
+    engine = _prompt_engine(_PromptFakeLlama(lib), lib, cancel_requested=broken)
+    assert engine._on_abort_check(None) is False  # 예외를 ctypes 밖으로 내지 않는다
+    assert engine._abort_callback is not None  # 엔진 속성으로 붙잡는다(GC 방지)
+
+
+def test_abort_flag_is_reset_for_each_generation():
+    lib = _FakeLlamaCpp()
+    llama = _PromptFakeLlama(lib, nodes=2)
+    engine = _prompt_engine(llama, lib, cancel_requested=lambda: llama.node_checks >= 1)
+    with pytest.raises(GenerationCancelled):
+        engine.generate("p", OPTIONS)
+    engine._cancel_requested = lambda: False
+    llama._stream = lambda: (_ for _ in ()).throw(RuntimeError("llama_decode returned 2"))
+    with pytest.raises(RuntimeError):  # 지난 생성의 플래그가 남아 취소로 바뀌면 안 된다
+        engine.generate("p", OPTIONS)
+
+
+def test_abort_check_error_is_warned_once_per_generation(caplog):
+    lib = _FakeLlamaCpp()
+
+    def broken() -> bool:
+        raise ValueError("깨짐")
+
+    llama = _PromptFakeLlama(lib, nodes=5)
+    engine = _prompt_engine(llama, lib, cancel_requested=lambda: llama.yielded >= 1 and broken())
+
+    def warnings() -> list:
+        return [r for r in caplog.records if r.levelno == logging.WARNING and "중단 콜백" in r.getMessage()]
+
+    engine._cancel_requested = broken
+    # 토큰 단위 확인도 broken이라 생성은 오류로 끝난다. 프롬프트 처리 중 콜백만 따로 여러 번 부른다
+    for _ in range(5):
+        assert engine._on_abort_check(None) is False
+    assert len(warnings()) == 1  # (a) 여러 번 나도 1회
+    engine._abort_error_logged = False  # (b) 다음 생성 시작 때의 초기화
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=engine_module.__name__):
+        engine._on_abort_check(None)
+        engine._on_abort_check(None)
+    assert len(warnings()) == 1
+
+
+def test_abort_check_warning_is_reset_by_each_generation(caplog):
+    lib = _FakeLlamaCpp()
+    llama = _PromptFakeLlama(lib, nodes=4)
+    calls = {"n": 0}
+
+    def flaky() -> bool:
+        calls["n"] += 1
+        if lib.installed is not None:  # 콜백이 걸린 프롬프트 처리 중에만 오류
+            raise ValueError("깨짐")
+        return False
+
+    engine = _prompt_engine(llama, lib, cancel_requested=flaky)
+    with caplog.at_level(logging.WARNING, logger=engine_module.__name__):
+        engine.generate("p", OPTIONS)
+        engine.generate("p", OPTIONS)
+    msgs = [r for r in caplog.records if "중단 콜백" in r.getMessage()]
+    assert len(msgs) == 2  # 생성마다 1회(노드 4번씩 불렸지만 반복하지 않는다)
+    assert calls["n"] > 2
+
+
+def test_missing_ctx_warning_is_logged_once_per_engine(caplog):
+    lib = _FakeLlamaCpp()
+    llama = _PromptFakeLlama(lib, nodes=2)
+    llama._ctx = None  # llama_context를 찾을 수 없는 구조
+    engine = _prompt_engine(llama, lib, cancel_requested=lambda: False)
+    with caplog.at_level(logging.WARNING, logger=engine_module.__name__):
+        for _ in range(3):
+            assert engine.generate("p", OPTIONS).text
+    msgs = [r for r in caplog.records if "llama_context" in r.getMessage()]
+    assert len(msgs) == 1
+    assert lib.history == []  # 콜백은 걸지 않는다
