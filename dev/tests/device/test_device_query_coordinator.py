@@ -103,10 +103,15 @@ def done(body=None) -> QueryJobResponse:
 # ---------------------------------------------------------------- 가짜 객체
 
 class FakeSettings:
-    def __init__(self, status=DeviceStatus.ACTIVE, applied_level=2, db_version=57):
+    def __init__(self, status=DeviceStatus.ACTIVE, db_version=57):
         self.device_status = status
-        self.applied_level = applied_level
         self.db_version = db_version
+
+    @property
+    def applied_level(self):
+        # 등급은 index.current_scope_at_applied_level()이 범위와 함께 읽는다. 따로 읽으면 두 읽기 사이에
+        # 등급 변경 커밋이 끼어 이력의 등급이 범위와 어긋날 수 있다(ISS-122)
+        raise AssertionError("coordinator가 settings.applied_level을 따로 읽었다 (ISS-122)")
 
 
 class FakeRuntime:
@@ -181,17 +186,20 @@ class FakeServer:
 
 
 class FakeIndex:
-    def __init__(self, result_scope=None, error=None):
+    """no_level=True면 반영된 등급이 없는 것(첫 동기화 전)이라 current_scope_at_applied_level이 None을 돌려준다."""
+
+    def __init__(self, result_scope=None, error=None, no_level=False):
         self.index_lock = IndexLock()
         self.result_scope = result_scope if result_scope is not None else scope()
         self.error = error
-        self.calls = []
+        self.no_level = no_level
+        self.calls = []                                   # 부를 때의 읽기 잠금 수
 
-    def current_scope(self, access_level):
-        self.calls.append((access_level, self.index_lock.readers))
+    def current_scope_at_applied_level(self):
+        self.calls.append(self.index_lock.readers)
         if self.error:
             raise self.error
-        return self.result_scope
+        return None if self.no_level else self.result_scope
 
 
 class FakePipeline:
@@ -680,7 +688,7 @@ def test_서버_결과_변환은_from_domain의_반대다():
 def test_오프라인은_읽기_잠금_안에서_범위를_계산하고_실행한_뒤_이력을_남긴다(connect):
     c, index, pipeline = make(connect)
     result = c.ask("발전기 비상 정지 절차는?")
-    assert index.calls == [(2, 1)]                        # applied_level로, 읽기 잠금 안에서
+    assert index.calls == [1]                             # 한 번만, 읽기 잠금 안에서
     question, used_scope, resource, readers = pipeline.calls[0]
     assert question == "발전기 비상 정지 절차는?" and used_scope == index.result_scope
     assert resource is RESOURCE and readers == 1
@@ -773,25 +781,20 @@ def test_운용_모드를_정하지_못하면_처리_실패(connect):
 
 
 def test_권한_등급을_읽지_못하면_처리_실패하고_잠금을_푼다(connect):
-    class BrokenLevel(FakeSettings):
-        @property
-        def applied_level(self):
-            raise sqlite3.OperationalError("disk I/O error")
-
-        @applied_level.setter
-        def applied_level(self, value):
-            pass
-
-    c, index, pipeline = make(connect, settings=BrokenLevel())
+    index = FakeIndex(error=sqlite3.OperationalError("disk I/O error"))
+    c, _, pipeline = make(connect, index=index)
     result = c.ask("질문")
     assert result.status is QueryStatus.FAILED and pipeline.calls == [] and index.index_lock.readers == 0
+    assert index.calls == [1]
 
 
 def test_첫_동기화_전이면_EmptyLocalIndex(connect):
-    c, index, pipeline = make(connect, settings=FakeSettings(applied_level=None))
+    index = FakeIndex(no_level=True)
+    c, _, pipeline = make(connect, index=index)
     with pytest.raises(EmptyLocalIndex):
         c.ask("질문")
-    assert index.calls == [] and pipeline.calls == [] and index.index_lock.readers == 0
+    assert index.calls == [1] and pipeline.calls == [] and index.index_lock.readers == 0
+    assert history_rows(connect) == []
 
 
 def test_문서가_없으면_EmptyLocalIndex(connect):
@@ -907,13 +910,13 @@ def test_서버_조회_대기_중에_취소하면_서버_작업을_취소하고_
 def test_범위_계산_뒤_파이프라인_전에_취소를_확인한다(connect):
     index = FakeIndex()
     c, _, pipeline = make(connect, index=index)
-    original = index.current_scope
+    original = index.current_scope_at_applied_level
 
-    def scope_then_cancel(level):
+    def scope_then_cancel():
         c.cancel()
-        return original(level)
+        return original()
 
-    index.current_scope = scope_then_cancel
+    index.current_scope_at_applied_level = scope_then_cancel
     with pytest.raises(QueryCancelled):
         c.ask("질문")
     assert pipeline.calls == [] and index.index_lock.readers == 0
