@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 LinkListener = Callable[[LinkStatus, LinkStatus], None]  # (이전 상태, 새 상태)
 
+_UNKNOWN = object()  # 저장된 단말기 상태를 읽지 못했다는 표시(None은 "저장된 값 없음")
+
 # 서버가 단말기 토큰을 거절했고 스스로 다시 받지도 못했을 때 남기는 문구(관리자 토큰 재설정 필요)
 _TOKEN_REJECTED_NOTE = "서버가 단말기 토큰을 받지 않습니다. 관리자 확인이 필요합니다"
 _TOKEN_MISSING_MESSAGE = "서버는 토큰을 이미 내줬다고 답했습니다"
@@ -225,6 +227,7 @@ class ConnectionMonitor:
             self._failed(error, logging.ERROR, "단말기 설정을 읽지 못해 연결을 확인하지 못했습니다", exc_info=True)
             return
 
+        status_before = self._peek_status()  # 응답을 기다리는 사이 다른 곳이 상태를 바꿨는지 보려고 미리 읽는다(ISS-006 ①)
         reply: HeartbeatReply | None = None
         sent: str | None = None  # heartbeat에 붙인 토큰. 거절되면 이 토큰으로 복구를 요청한다
         rejected: ServerApiError | None = None
@@ -285,6 +288,7 @@ class ConnectionMonitor:
             return
         # DB 쓰기는 잠금 밖에서 한다(pause()와 알림이 DB 잠금을 기다리지 않게). 확인하는 사이에
         # 오프라인 고정이 켜졌어도 서버가 실제로 알려 준 상태이므로 저장하고, 연결 상태만 반영하지 않는다.
+        status = self._status_after_request(status, status_before)
         self._save_status(status)
         self._succeeded(status, reply)
         if reply is not None:   # 연결 상태를 먼저 반영한다(저장이 DB 잠금을 기다려도 늦지 않게)
@@ -391,6 +395,31 @@ class ConnectionMonitor:
         if status is not None:
             changes["device_status"] = status
         self._failed(error, logging.ERROR, note, changes=changes)
+
+    def _peek_status(self) -> object:
+        """저장된 단말기 상태를 읽는다. 값이 없으면 None, 읽지 못하면(DB 잠김·엄격한 settings의 깨진 값) _UNKNOWN.
+        이 읽기는 연결 확인의 성패에 영향을 주지 않는다."""
+        try:
+            return self._settings.device_status
+        except Exception:  # noqa: BLE001
+            return _UNKNOWN
+
+    def _status_after_request(self, status: DeviceStatus, before: object) -> DeviceStatus:
+        """응답의 상태로 쓸 값. 요청을 보내는 사이 저장된 상태가 바뀌었으면(질문 처리가 403으로 SUSPENDED를 저장한
+        경우, D-17) 응답은 그보다 앞선 서버 상태일 수 있으므로 저장된 값을 이번 상태로 쓴다. 서버가 정말 바뀌었다면
+        다음 확인이 맞춘다(ISS-006 ①). 바뀌지 않았거나 저장된 값을 읽지 못하면 응답의 상태 그대로다."""
+        if before is _UNKNOWN:
+            return status
+        stored = self._peek_status()
+        if stored is _UNKNOWN or stored is None or stored == before:  # 읽지 못하면 바뀐 것을 알 수 없다
+            return status
+        try:
+            kept = DeviceStatus(stored)
+        except ValueError:
+            return status
+        if kept != status:
+            logger.debug("응답을 기다리는 사이 단말기 상태가 %s로 바뀌어 이번 응답의 상태(%s)는 쓰지 않습니다", kept, status)
+        return kept
 
     def _save_status(self, status: DeviceStatus) -> None:
         """D-08: 확인한 단말기 상태가 저장된 값과 다르면 저장한다. 실패하면 다음 확인 때 다시 저장한다.
