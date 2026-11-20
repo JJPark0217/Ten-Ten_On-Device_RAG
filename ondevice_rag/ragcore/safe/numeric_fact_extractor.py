@@ -189,8 +189,11 @@ class NumericFactExtractor:
         between = section[end:number_start] if end <= number_start else ""
         after = section[number_end:suffix_end]
         matches = []
-        priorities = {"경보값": 0, "차단값": 0, "상한": 0, "하한": 0,
-                      "설정값": 1, "허용값": 1, "운전값": 2, "범위": 3}
+        # 규칙 v4의 새 그룹(ISS-189): 규칙에 없으면 무영향. 알 수 없는 그룹의 기본값은 2(운전값과 같다)라 코드가 규칙보다 늦게
+        # 배포돼도 예전 동작으로 돌아갈 뿐이다. 시험값·기동값·설계값은 가까운 운전 단어('시험 운전 압력')에 지도록 2로 둔다.
+        priorities = {"경보값": 0, "차단값": 0, "상한": 0, "하한": 0, "효율점": 0,
+                      "설정값": 1, "허용값": 1, "변화량": 1, "계기범위": 1,
+                      "운전값": 2, "시험값": 2, "기동값": 2, "설계값": 2, "범위": 3}
         for group, words in self.qualifier_groups.items():
             for word in words:
                 for part, offset in ((before, prefix_start), (between, end),

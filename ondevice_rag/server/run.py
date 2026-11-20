@@ -13,7 +13,7 @@ from ondevice_rag.ragcore.adapters.ollama_engine import OllamaEngine
 from ondevice_rag.ragcore.adapters.pymupdf_text_extractor import PyMuPdfTextExtractor
 from ondevice_rag.ragcore.adapters.sentence_transformer_embedder import SentenceTransformerEmbedder
 from ondevice_rag.ragcore.adapters.sklearn_risk_classifier import SklearnRiskClassifier
-from ondevice_rag.ragcore.analysis.rule_loader import load_rules
+from ondevice_rag.ragcore.analysis.rule_loader import latest_rules_path, load_rules
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database_initializer import initialize_database
 from ondevice_rag.ragcore.domain.enums import AnswerCheckMethod, ProcessedBy
@@ -98,14 +98,7 @@ def _cuda_available() -> bool:
 
 
 def _latest_rule_source(root: Path) -> Path:
-    candidates = []
-    for path in (root / "rules").glob("v*.json"):
-        match = re.fullmatch(r"v(\d+)\.json", path.name)
-        if match:
-            candidates.append((int(match.group(1)), path))
-    if not candidates:
-        raise FileNotFoundError("No versioned rule source found under rules/v<version>.json")
-    return max(candidates, key=lambda item: item[0])[1]
+    return latest_rules_path(root / "rules")
 
 
 def _equipment_resolver(equipment_dictionary: dict[str, Any]):

@@ -225,7 +225,10 @@ def test_what_the_device_rejects_the_server_rejects_too(tmp_path, rules_dir, nam
 
 # ---- 기본 규칙 파일
 def test_load_packaged_reads_the_repository_file_by_default():
-    original = json.loads((ROOT / "rules" / "v3.json").read_text(encoding="utf-8"))
+    # 기본 규칙은 저장소의 최신 판이다(ISS-189: default_rules_path가 rules/v<N>.json 중 가장 높은 판을 고른다)
+    from ondevice_rag.ragcore.analysis.rule_loader import latest_rules_path
+
+    original = json.loads(latest_rules_path(ROOT / "rules").read_text(encoding="utf-8"))
     assert DeviceRuleStore("없는/폴더").load_packaged() == original
 
 

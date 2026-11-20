@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from .keyword_risk_rule import KeywordRiskRule
@@ -73,9 +74,24 @@ def validate_rules(data: object) -> dict:
     return data
 
 
+def latest_rules_path(rules_dir: str | Path) -> Path:
+    """rules_dir 안의 v<판>.json 중 판 번호(숫자)가 가장 큰 파일. v10이 v9보다 높다. 하나도 없으면 FileNotFoundError.
+
+    서버가 시작할 때 게시하는 판(server/run.py)과 단말기 첫 부팅·QueryPipeline의 기본 규칙(default_rules_path)이
+    같은 판을 고르게 이 함수 하나로 모은다(ISS-189)."""
+    candidates = []
+    for path in Path(rules_dir).glob("v*.json"):
+        match = re.fullmatch(r"v(\d+)\.json", path.name)
+        if match:
+            candidates.append((int(match.group(1)), path))
+    if not candidates:
+        raise FileNotFoundError(f"No versioned rule source found under {Path(rules_dir)}/v<version>.json")
+    return max(candidates, key=lambda item: item[0])[1]
+
+
 def default_rules_path() -> Path:
-    """Use the repository dictionary for local development."""
-    return Path(__file__).resolve().parents[3] / "rules" / "v3.json"
+    """The repository's latest versioned dictionary (rules/v<N>.json)."""
+    return latest_rules_path(Path(__file__).resolve().parents[3] / "rules")
 
 
 def make_rule_components(bundle: dict):
