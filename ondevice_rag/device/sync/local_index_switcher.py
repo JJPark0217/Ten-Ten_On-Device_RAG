@@ -1037,9 +1037,10 @@ class LocalIndexSwitcher:
         index_lock은 잡지 않는다. 6.3절대로 호출하는 DeviceQueryCoordinator가 index_lock.reading() 안에서
         부른다(검색 범위 계산부터 답변까지가 하나의 읽기 잠금).
 
-        access_level    호출 쪽이 넘기는 단말기의 applied_level(int). int가 아니면(None, bool 포함) TypeError.
-                        applied_level이 깨졌거나 없을 때 어떻게 할지는 호출 쪽(D-17)이 정한다. 여기서 빈 범위나
-                        0으로 바꾸면 "문서 없음" 안내나 권한 하향으로 원인이 가려진다.
+        access_level    호출 쪽이 넘기는 등급(int). int가 아니면(None, bool 포함) TypeError. 서버 쪽 포트와 같은
+                        모양이다. 단말기의 질문 처리(D-17)는 등급을 따로 읽어 넘기지 않고 current_scope_at_applied_level()을
+                        쓴다(등급과 범위를 한 번에 읽는다, ISS-122). 여기서 빈 범위나 0으로 바꾸면 "문서 없음" 안내나
+                        권한 하향으로 원인이 가려진다.
         doc_ids         활성 컬렉션에 속한 ACTIVE 문서 중 문서 등급이 access_level 이하인 것. 서버
                         registered_docs_up_to(등급 이하, 5.7절)와 같은 의미이며, 정상 흐름에서는 권한 하향 시
                         commit_switch가 상위 문서를 REMOVING으로 바꾸므로 걸러지는 것이 없는 방어 검사다(NFR-12).
@@ -1076,6 +1077,58 @@ class LocalIndexSwitcher:
             docs = (
                 self._catalog.list_docs(conn, collection, LocalDocStatus.ACTIVE) if collection else []
             )
+        return self._build_scope(access_level, collection, db_version, docs)
+
+    def current_scope_at_applied_level(self) -> SearchScope | None:
+        """저장된 applied_level로 검색 범위를 만든다(ISS-122). 등급과 범위를 한 번에 읽는다.
+
+        current_scope(applied_level)를 부르려고 등급을 따로 읽으면, 두 읽기 사이에 commit_switch(D-25)가 끼어
+        (이전 등급 + 새 컬렉션 문서) 같은 조합이 나올 수 있다(commit_switch는 index_lock을 잡지 않는다). 이 메서드는
+        active_collection·db_version·applied_level과 문서 목록을 한 연결, 한 읽기 트랜잭션에서 읽어 모두 같은 커밋
+        시점의 값이다. 돌려주는 SearchScope.access_level은 그 트랜잭션에서 읽은 applied_level이다(이력의
+        access_level_at_query가 이 값이다). index_lock은 current_scope와 같이 잡지 않는다.
+
+        applied_level부터 해석한다. 없거나(첫 동기화 전·wipe_all 뒤) 정수가 아니면(DeviceSettingsView와 같이 WARNING
+        한 번 뒤 없는 것으로 본다) db_version을 보기 전에 None을 돌려준다. 호출 쪽(6.3절)이 EmptyLocalIndex로 바꾼다
+        (ISS-107). 그 밖의 동작(db_version이 깨지면 ValueError, 활성 컬렉션이 없으면 빈 범위)은 current_scope와 같다.
+        """
+        with self._connect() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            raw = self._settings.get_many(conn, ["active_collection", "db_version", "applied_level"])
+            access_level = self._applied_level_setting(raw.get("applied_level"))
+            if access_level is None:
+                return None
+            collection = raw.get("active_collection") or ""
+            db_version = self._int_setting(raw.get("db_version"), "db_version")
+            docs = (
+                self._catalog.list_docs(conn, collection, LocalDocStatus.ACTIVE) if collection else []
+            )
+        return self._build_scope(access_level, collection, db_version, docs)
+
+    def _applied_level_setting(self, text: str | None) -> int | None:
+        """저장된 applied_level 해석. 없으면 None, 정수가 아니면 WARNING(같은 값은 한 번만) 뒤 None.
+        _int_setting은 없을 때 0을 돌려주고 깨지면 예외라 쓰지 않는다(없음과 깨짐 모두 '반영된 등급 없음')."""
+        if text is None:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            mark = ("device_settings", "applied_level", repr(text))
+            with self._warned_lock:
+                first = mark not in self._warned
+                self._warned.add(mark)
+            if first:
+                logger.warning(
+                    "device_settings['applied_level']=%r는 읽을 수 없는 값입니다. 반영된 등급이 없는 것으로 봅니다. "
+                    "값을 확인해 주세요.", text,
+                )
+            return None
+
+    def _build_scope(
+        self, access_level: int, collection: str, db_version: int, docs: list[LocalDocument]
+    ) -> SearchScope:
+        """읽어 온 값으로 SearchScope를 조립한다(DB를 읽지 않는다)."""
         allowed = []
         for d in docs:
             if isinstance(d.access_level, bool) or not isinstance(d.access_level, int):

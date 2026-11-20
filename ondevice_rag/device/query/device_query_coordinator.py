@@ -13,7 +13,8 @@
       │     │   아니면 서버 작업을 먼저 취소한다(ISS-147 ⑥, 11-14 결정)
       │     └─ 403 DEVICE_SUSPENDED: 단말기 상태를 SUSPENDED로 저장하고 DeviceNotActive(저장에 실패해도 알린다)
       └─ 오프라인(OFFLINE·OFFLINE_LOCKED): _answer_offline
-            읽기 잠금 안에서 검색 범위 계산 → 문서가 없으면 EmptyLocalIndex → 파이프라인 실행.
+            읽기 잠금 안에서 검색 범위 계산(등급 applied_level과 범위를 index.current_scope_at_applied_level()이 한 번에
+            읽는다, ISS-122. 반영된 등급이 없으면 None) → 문서가 없으면 EmptyLocalIndex → 파이프라인 실행.
             잠금을 푼 뒤 답변·보류를 offline_history에 PENDING으로 기록한다(사후 검증 대상, FR-25).
 
 예외와 결과:
@@ -174,9 +175,6 @@ class _Settings(Protocol):          # DeviceSettingsView
     device_status: DeviceStatus | None
 
     @property
-    def applied_level(self) -> int | None: ...
-
-    @property
     def db_version(self) -> int | None: ...
 
 
@@ -197,7 +195,7 @@ class _Server(Protocol):            # ServerApiClient
 class _Index(Protocol):             # LocalIndexSwitcher
     index_lock: IndexLock
 
-    def current_scope(self, access_level: int) -> SearchScope: ...
+    def current_scope_at_applied_level(self) -> SearchScope | None: ...
 
 
 class _Pipeline(Protocol):          # QueryPipeline
@@ -428,10 +426,9 @@ class DeviceQueryCoordinator:
         resource = self._resource()
         with self.index.index_lock.reading():                 # 검색 범위 계산부터 답변까지 동기화 정리와 겹치지 않게
             try:
-                applied_level = self.settings.applied_level
-                if applied_level is None:                     # 첫 동기화 전(ISS-107)
+                scope = self.index.current_scope_at_applied_level()   # 등급과 범위를 한 번에 읽는다(ISS-122)
+                if scope is None:                             # 반영된 등급이 없다: 첫 동기화 전(ISS-107)
                     raise EmptyLocalIndex()
-                scope = self.index.current_scope(applied_level)
             except (ValueError, TypeError, sqlite3.Error):
                 logger.exception("단말기 검색 범위를 만들지 못했습니다")
                 return self._failed(None, ProcessedBy.DEVICE, mode)
