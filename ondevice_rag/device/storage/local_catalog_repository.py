@@ -240,6 +240,8 @@ class LocalCatalogRepository:
         쓰는 곳: 검색 범위(D-30, 활성 컬렉션의 ACTIVE), 무결성 검사(D-28, ACTIVE의 chunk_count),
         계획 요청(D-22, ACTIVE doc_id), 정리(D-26·D-27: 전체 행을 한 번에 읽어 상태로 거르고, 컬렉션째 지울지도
         이 목록으로 정한다. 상태와 무관하게 컬렉션의 행을 지우는 메서드는 두지 않는다).
+        collection=None이면 **모든 컬렉션**의 행이다(활성 컬렉션만이 아니다). 활성 컬렉션의 행만 보려면 그 이름을 넘긴다
+        (검색 범위와 계획 요청의 doc_ids가 그렇게 한다).
         status가 세 값이 아니면 ValueError. 오타가 "해당 행 없음"(빈 목록)으로 조용히 넘어가지 않게 한다.
         """
         clauses: list[str] = []

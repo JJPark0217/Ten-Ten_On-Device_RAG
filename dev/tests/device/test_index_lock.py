@@ -664,3 +664,95 @@ def test_reading_timeout_and_cancel_keep_reentrancy_error():
         with pytest.raises(IndexLockError):
             with lock.reading(timeout=1.0, cancel=threading.Event()):
                 pass
+
+
+# ---- ISS-117 ⑤: timeout=inf·1e300이 OverflowError를 내지 않는다 ----
+
+def _hold(lock, kind, run):
+    """다른 스레드가 kind('reading'|'writing') 잠금을 쥔 채 release를 기다리게 한다. (잠금 쥐기 완료, 놓기) 이벤트를 돌려준다."""
+    held, release = threading.Event(), threading.Event()
+
+    def holder():
+        with getattr(lock, kind)():
+            held.set()
+            release.wait(T)
+
+    run.start(holder)
+    assert held.wait(T)
+    return release
+
+
+@pytest.mark.parametrize("timeout", [float("inf"), 1e300])
+def test_읽기가_쥔_동안_writing_timeout_inf는_OverflowError_없이_기다리고_풀리면_얻는다(lock, run, timeout):
+    release = _hold(lock, "reading", run)
+    got = threading.Event()
+
+    def writer():
+        with lock.writing(timeout=timeout):
+            got.set()
+
+    run.start(writer)
+    assert wait_until(lambda: lock.writers_waiting == 1) and not got.is_set()
+    release.set()
+    assert got.wait(T)
+    run.join_all()
+    assert lock.writers_waiting == 0 and not lock.writer_active
+
+
+@pytest.mark.parametrize("timeout", [float("inf"), 1e300])
+def test_쓰기가_쥔_동안_reading_timeout_inf는_OverflowError_없이_기다리고_풀리면_얻는다(lock, run, timeout):
+    release = _hold(lock, "writing", run)
+    got = threading.Event()
+
+    def reader():
+        with lock.reading(timeout=timeout):
+            got.set()
+
+    run.start(reader)
+    time.sleep(0.2)                                          # 기다리는 중 OverflowError가 났다면 스레드가 이미 끝나 있다
+    assert not got.is_set() and run.threads[-1].is_alive() and not run.errors
+    release.set()
+    assert got.wait(T)
+    run.join_all()
+    assert lock.readers == 0
+
+
+def test_읽기가_쥔_동안_writing_timeout_음의_무한대는_TimeoutError이고_대기_표시를_남기지_않는다(lock, run):
+    release = _hold(lock, "reading", run)
+    try:
+        with pytest.raises(TimeoutError):
+            with lock.writing(timeout=float("-inf")):
+                pass
+        assert lock.writers_waiting == 0
+    finally:
+        release.set()
+    run.join_all()
+
+
+def test_쓰기가_쥔_동안_reading_timeout_음의_무한대는_TimeoutError이고_읽기_수를_남기지_않는다(lock, run):
+    release = _hold(lock, "writing", run)
+    try:
+        with pytest.raises(TimeoutError):
+            with lock.reading(timeout=float("-inf")):
+                pass
+        assert lock.readers == 0
+    finally:
+        release.set()
+    run.join_all()
+
+
+@pytest.mark.parametrize("timeout", [float("-inf"), float("inf")])
+def test_빈_잠금에서는_timeout이_무한대여도_바로_얻는다(lock, timeout):
+    with lock.writing(timeout=timeout):
+        pass
+    with lock.reading(timeout=timeout):
+        pass
+    assert lock.readers == 0 and not lock.writer_active
+
+
+def test_한_번에_기다리는_상한은_바쁜_대기가_되지_않을_만큼_크고_OverflowError를_피할_만큼_작다():
+    """상한이 너무 작으면(0 포함) 깨어남이 폭주해 CPU를 쓰고, inf이면 Condition.wait이 OverflowError다."""
+    from ondevice_rag.device.sync import index_lock
+
+    assert 1.0 <= index_lock._MAX_WAIT_S <= threading.TIMEOUT_MAX
+    assert index_lock._MAX_WAIT_S != float("inf")

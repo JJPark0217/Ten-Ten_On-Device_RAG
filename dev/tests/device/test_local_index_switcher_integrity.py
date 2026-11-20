@@ -612,3 +612,22 @@ def test_문서_손상이_이미_있어도_설정_손상_경고를_남긴다(swi
     messages = warnings_of(caplog)
     assert any("doc_id=1" in m for m in messages)
     assert any("db_version" in m and "'abc'" in m and "정수가 아닙니다" in m for m in messages)
+
+
+# ------------------------------------------------------------ ISS-117 ③: 전환 잔여 ACTIVE 행은 전체 재동기화가 정리해 반복되지 않는다
+
+
+def test_다른_컬렉션에만_ACTIVE가_남고_서버_목표가_비어도_전체_재동기화_뒤_검사는_정상이다(connect, store, ready):
+    """활성 컬렉션(OLD)에는 ACTIVE가 없고 다른 컬렉션에만 있으면 손상이다. 서버 목표가 비어 있는 전체 재동기화(commit_switch)는
+    그 잔여 ACTIVE를 모두 REMOVING으로 내리므로 다음 검사는 정상이다(손상 → 전체 재동기화 → 정상, 반복 없음)."""
+    from .test_local_index_switcher_commit import NOW, make_plan
+
+    other = "chunks_2_20261001T000000"
+    put_doc_with_chunks(connect, store, 9, 2, collection=other)
+    switcher = LocalIndexSwitcher(connect, vector_store=store)
+    assert switcher.check_integrity() is True                  # 전환 전: 손상
+
+    switcher.commit_switch(make_plan([], full=True, level=1, db_version=8), new_collection=NEW, now=NOW)
+    assert switcher.check_integrity() is False                 # 전환 뒤: 잔여 ACTIVE가 없다
+    switcher.purge_removed()
+    assert switcher.check_integrity() is False                 # 정리 뒤에도 정상
