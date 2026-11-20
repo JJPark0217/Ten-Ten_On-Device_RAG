@@ -815,5 +815,44 @@
     ctx.screen.closeDialog();
   });
 
+  // ------------------------------------------------------------ 대화 영역이 줄 때 맨 아래 유지 (ISS-187)
+
+  // 이 시험(--dump-dom, 가상 시간)에서는 화면을 다시 그리지 않아 ResizeObserver 알림이 오지 않는다. 그래서 크기 감시가
+  // 걸려 있는지만 보고, 알림 대신 처리 함수를 직접 부른다. 실제 키보드로 여는 경우는 test_virtual_keyboard_chat.py가 본다
+  await scenario("keep-bottom-on-shrink", async (ctx) => {
+    await started(ctx);
+    check(ctx.screen.chatResize instanceof ResizeObserver, "대화 영역 크기를 지켜본다");
+    for (let i = 0; i < 6; i++) await askAndFinish(ctx, "질문 " + i, [F.job_server_answer]);
+    const chat = $("#chat");
+    const gap = () => Math.round(chat.scrollHeight - chat.scrollTop - chat.clientHeight);
+    const resize = (height) => {
+      root.style.height = height;
+      ctx.screen._keepBottomOnShrink();
+    };
+    const full = root.clientHeight;
+    const tall = chat.clientHeight;
+    try {
+      check(chat.scrollHeight > tall + 300, "대화가 영역보다 길다 " + chat.scrollHeight + "/" + tall);
+      eq(gap(), 0, "처음에는 맨 아래");
+      for (const cut of [60, 140, 264]) resize((full - cut) + "px");   // 가상 키보드(264px)가 조금씩 올라오는 것처럼
+      check(chat.clientHeight <= tall - 250, "대화 영역이 줄었다 " + tall + " → " + chat.clientHeight);
+      eq(gap(), 0, "줄어든 뒤에도 맨 아래(마지막 답변이 보인다)");
+      resize("");
+      eq(gap(), 0, "다시 커져도 맨 아래");
+      chat.scrollTop = 0;   // 위로 올려 예전 대화를 읽는 중
+      resize((full - 264) + "px");
+      eq(chat.scrollTop, 0, "위로 올려 읽던 중이면 줄어도 그 자리");
+      resize("");
+      chat.scrollTop = chat.scrollHeight - chat.clientHeight - 5;   // 손가락 스크롤이 맨 아래에서 몇 px 덜 간 경우
+      eq(gap(), 5, "맨 아래에서 5px 위");
+      resize((full - 264) + "px");
+      eq(gap(), 0, "맨 아래에서 몇 px 안이면 맨 아래로 친다");
+      ctx.screen.stop();
+      eq(ctx.screen.chatResize, null, "멈추면 크기 감시도 끊는다");
+    } finally {
+      root.style.height = "";
+    }
+  });
+
   out.textContent = JSON.stringify(results);
 })();

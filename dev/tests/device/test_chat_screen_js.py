@@ -248,7 +248,7 @@ def test_chat_screen_ran_every_scenario(js_results):
         "device-not-active", "server-error", "busy-409", "job-404", "new-chat", "new-chat-during-job",
         "lock-toggle", "lock-failure", "sync-request", "sync-refused", "touch-size", "busy-flag-cleared",
         "hidden-css", "sync-epoch", "http-api", "lock-pause-failure", "job-unreachable", "job-recovers",
-        "job-unreachable-slow",
+        "job-unreachable-slow", "keep-bottom-on-shrink",
     }
     assert expected <= set(js_results["sections"]), expected - set(js_results["sections"])
-    assert js_results["cases"] >= 223     # 11-14 기준 확인 수(11-13에는 168). 시험을 더하면 이 값도 올린다
+    assert js_results["cases"] >= 233     # 11-20 기준 확인 수(11-13에는 168, 11-14에는 223). 시험을 더하면 이 값도 올린다
