@@ -50,8 +50,9 @@
       되면 넘긴다). 질문 원문·시각·당시 권한 등급은 이 클래스가 넘긴다.
     - 파이프라인이 run()에서 운용 모드를 받지 않는 모양이어도 맞도록, 단말기에서 처리한 결과의 operating_mode·
       processed_by는 이 클래스가 실제 값으로 고친다(받는 파이프라인에는 OPTIONAL_RUN_ARGS로 넘긴다).
-    - 403으로 SUSPENDED를 저장한 직후 연결 모니터가 heartbeat 응답으로 상태를 다시 쓸 수 있다(최대 한 주기,
-      ISS-006 ①). 서버가 정말 사용 중지했다면 heartbeat도 SUSPENDED를 돌려준다.
+    - 403으로 SUSPENDED를 저장할 때 이미 보낸 heartbeat가 있어도, 연결 모니터는 요청을 보내는 사이 저장된
+      상태가 바뀌었으면 그 응답으로 덮어쓰지 않는다(ISS-006 ①). 서버가 정말 사용 중지했다면 다음 heartbeat도
+      SUSPENDED를 돌려주고, 서버가 ACTIVE로 되돌렸다면 다음 확인이 ACTIVE로 맞춘다.
 """
 from __future__ import annotations
 
@@ -63,7 +64,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import replace
 from datetime import datetime
 from typing import Protocol
@@ -79,7 +80,8 @@ from ondevice_rag.device.models import (
 from ondevice_rag.device.query.query_progress import STAGE_SUBMIT, QueryProgress
 from ondevice_rag.device.query.query_summary_log import QuerySummaryLog
 from ondevice_rag.device.storage.offline_history_repository import OfflineHistoryRepository
-from ondevice_rag.device.sync.index_lock import IndexLock
+from ondevice_rag.device.remote.server_api_client import TIMEOUT_DEFAULT
+from ondevice_rag.device.sync.index_lock import IndexLock, IndexLockCancelled
 from ondevice_rag.ragcore.domain.api_schemas import (
     QueryJobResponse,
     QueryResultBody,
@@ -104,6 +106,10 @@ SERVER_UNAVAILABLE_NOTICE = "서버가 지금 답할 수 없어 단말기에서 
 TOKEN_REJECTED_NOTICE = "서버 인증이 풀려 단말기에서 답변합니다"
 SERVER_TIMEOUT_S = 30.0     # device.server_timeout_s 초기값 (6.3절)
 POLL_INTERVAL_S = 1.0       # 서버 작업 조회 주기 (5.6절)
+POLL_TIMEOUT_MIN_S = 1.0    # 조회 한 번의 제한 시간 하한. 남은 마감 시간이 이보다 짧아도 이만큼은 기다린다(ISS-127)
+CANCEL_TIMEOUT_S = 3.0      # 서버 작업 취소 요청의 제한 시간. 취소·마감 경로가 오래 막히지 않게 짧게 둔다(ISS-121 ③)
+INDEX_LOCK_WAIT_S = 60.0    # 읽기 잠금을 기다리는 상한. 기다리는 대상은 쓰기 잠금을 쥔 정리·전체 삭제이며 실측 전의 안전장치다(ISS-108)
+INDEX_BUSY_NOTICE = "동기화 정리 중이라 지금은 처리하지 못했습니다. 잠시 뒤 다시 질문해 주세요"
 _FIRST_STAGE = "analyze"    # 오프라인 처리의 첫 단계 키(파이프라인이 다음 단계를 알린다)
 
 
@@ -181,15 +187,15 @@ class _Settings(Protocol):          # DeviceSettingsView
 class _Runtime(Protocol):           # AdaptiveRuntimeController
     def decide_operating_mode(self) -> OperatingMode: ...
 
-    def current_resource(self) -> ResourceSnapshot: ...
+    def current_resource(self) -> ResourceSnapshot | None: ...
 
 
 class _Server(Protocol):            # ServerApiClient
     def submit_query(self, question: str, client_query_id: str) -> QuerySubmitResponse: ...
 
-    def poll_query(self, job_id: str) -> QueryJobResponse: ...
+    def poll_query(self, job_id: str, *, timeout: float | None = None) -> QueryJobResponse: ...
 
-    def cancel_query(self, job_id: str) -> None: ...
+    def cancel_query(self, job_id: str, *, timeout: float | None = None) -> None: ...
 
 
 class _Index(Protocol):             # LocalIndexSwitcher
@@ -259,6 +265,7 @@ class DeviceQueryCoordinator:
         progress: QueryProgress | None = None,
         server_timeout_s: float = SERVER_TIMEOUT_S,
         poll_interval_s: float = POLL_INTERVAL_S,
+        index_lock_wait_s: float = INDEX_LOCK_WAIT_S,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         summary_log: QuerySummaryLog | None = None,
@@ -267,6 +274,8 @@ class DeviceQueryCoordinator:
         # nan은 비교가 모두 False라 `<= 0` 검사를 지나 영원히 조회하게 되므로, 유한한 양수인지 묻는다
         if not (0 < server_timeout_s < math.inf and 0 < poll_interval_s < math.inf):
             raise ValueError("server_timeout_s와 poll_interval_s는 0보다 큰 유한한 값이어야 합니다")
+        if not 0 < index_lock_wait_s < math.inf:
+            raise ValueError("index_lock_wait_s는 0보다 큰 유한한 값이어야 합니다")
         self.settings = settings
         self.runtime = runtime
         self.server = server
@@ -277,6 +286,7 @@ class DeviceQueryCoordinator:
         self.progress = progress if progress is not None else QueryProgress()
         self.server_timeout_s = server_timeout_s
         self.poll_interval_s = poll_interval_s
+        self.index_lock_wait_s = index_lock_wait_s
         self._clock = clock
         self._now = now
         self.summary_log = summary_log           # 내부망 질의 요약 로그(D-39). None이면 남기지 않는다
@@ -363,12 +373,16 @@ class DeviceQueryCoordinator:
             if server_cannot_answer(e, polling=False):
                 raise ServerCannotAnswer(e, "제출") from e
             raise
+        remaining = self.server_timeout_s                     # 직전 조회 뒤 잰 남은 시간(첫 조회는 제출 시간을 빼지 않은 값)
         while True:
             if self._cancel.is_set():
                 self._cancel_server_job(job_id)
                 raise QueryCancelled()
             try:
-                reply = self.server.poll_query(job_id)
+                # 남은 마감 시간에 맞춰 조회 제한을 줄인다(마감 직전의 늦은 조회가 마감을 크게 넘기지 않게, ISS-127).
+                # remaining은 직전 조회 직후에 잰 값이라 조회 주기(1초)만큼 낡았을 수 있다
+                poll_timeout = min(TIMEOUT_DEFAULT, max(remaining, POLL_TIMEOUT_MIN_S))
+                reply = self.server.poll_query(job_id, timeout=poll_timeout)
             except ServerTimeout:
                 self._cancel_server_job(job_id)
                 raise
@@ -404,7 +418,7 @@ class DeviceQueryCoordinator:
     def _cancel_server_job(self, job_id: str) -> None:
         """서버 작업 취소는 최선을 다할 뿐이다. 실패해도 단말기 처리를 막지 않는다."""
         try:
-            self.server.cancel_query(job_id)
+            self.server.cancel_query(job_id, timeout=CANCEL_TIMEOUT_S)
         except Exception as e:   # 연결 끊김·시간 초과·서버 오류 모두 기록만 한다
             logger.warning("서버 작업 %s를 취소하지 못했습니다: %s", job_id, e)
 
@@ -424,7 +438,20 @@ class DeviceQueryCoordinator:
         self._raise_if_cancelled()
         self.progress.set_stage(_FIRST_STAGE)
         resource = self._resource()
-        with self.index.index_lock.reading():                 # 검색 범위 계산부터 답변까지 동기화 정리와 겹치지 않게
+        # 검색 범위 계산부터 답변까지 동기화 정리와 겹치지 않게 읽기 잠금을 잡는다. 정리가 멈춰도 끝없이 기다리지
+        # 않고(시간 초과), 기다리는 중의 취소도 듣는다(ISS-108). 잠금을 얻는 부분만 예외를 가른다
+        lock_stack = ExitStack()
+        try:
+            lock_stack.enter_context(
+                self.index.index_lock.reading(timeout=self.index_lock_wait_s, cancel=self._cancel))
+        except IndexLockCancelled:
+            raise QueryCancelled() from None
+        except TimeoutError:
+            logger.error("인덱스 읽기 잠금을 %g초 안에 얻지 못해 질문을 처리하지 못했습니다(정리·전체 삭제가 끝나지 않음)",
+                         self.index_lock_wait_s)
+            self.progress.notify(INDEX_BUSY_NOTICE)
+            return self._failed(None, ProcessedBy.DEVICE, mode)
+        with lock_stack:
             try:
                 scope = self.index.current_scope_at_applied_level()   # 등급과 범위를 한 번에 읽는다(ISS-122)
                 if scope is None:                             # 반영된 등급이 없다: 첫 동기화 전(ISS-107)
@@ -478,7 +505,8 @@ class DeviceQueryCoordinator:
 
     def _resource(self) -> ResourceSnapshot | None:
         """질문 처리를 시작할 때의 자원 스냅샷(6.2절). 읽기 잠금 밖에서 부른다(최대 2초 기다릴 수 있어서,
-        잠금 안에서 기다리면 그동안 색인 교체가 막힌다). 스냅샷이 없으면(ResourceMonitor.start() 전 등) None을
+        잠금 안에서 기다리면 그동안 색인 교체가 막힌다). 스냅샷이 낡았으면(ARC가 None을 준다, ISS-005) 또는 없으면
+        (ResourceMonitor.start() 전 등) None을
         넘기고, 파이프라인은 None이면 자원 상태를 모르는 것으로 처리 모드를 정한다."""
         try:
             return self.runtime.current_resource()

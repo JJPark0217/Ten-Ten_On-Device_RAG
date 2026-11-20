@@ -794,7 +794,7 @@ def test_app_query_logs_end_to_end(app_factory):
                            operating_mode=OperatingMode.INTERNAL, db_version=7,
                            processing_mode=FinalProcessingMode.NORMAL, answer="서버 답")
     app.api.submit_query = lambda question, client_query_id: QuerySubmitResponse(job_id="j1")
-    app.api.poll_query = lambda job_id: QueryJobResponse(status=QueryJobStatus.DONE, stage="answer_check", result=body)
+    app.api.poll_query = lambda job_id, **_: QueryJobResponse(status=QueryJobStatus.DONE, stage="answer_check", result=body)
     assert app.coordinator.ask("두 번째 질문").processed_by is ProcessedBy.SERVER
     new = _log_rows(cfg)[1:]
     assert len(new) == 1 and "retrieval" not in new[0] and new[0]["query_id"] == "srv-20261116-abc"

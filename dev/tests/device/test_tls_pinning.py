@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import http.server
 import json
+import os
 import shutil
 import socket
 import ssl
@@ -258,3 +259,60 @@ def test_연결_거부는_재시도한다(tmp_path):
         client.close()
     assert caught.value.tls_failure is False and tls_problem(caught.value) is None
     assert sleeps == [1.0, 2.0]
+
+
+# ---------------------------------------------------------------- A-03 발급 스크립트(ISS-144)
+
+CERT_SCRIPT = Path(__file__).resolve().parents[3] / "deploy" / "server" / "scripts" / "generate-self-signed-cert.sh"
+
+
+def _bash() -> str:
+    bash = shutil.which("bash")
+    if bash is None or "system32" in bash.lower().replace("\\", "/"):
+        pytest.skip("bash가 필요합니다(Windows의 WSL bash는 쓰지 않습니다)")
+    return bash
+
+
+def run_cert_script(tmp_path: Path, address: str) -> tuple[Path, Path, subprocess.CompletedProcess]:
+    """실제 발급 스크립트를 돌려 (서버 인증서, 고정용 인증서, 실행 결과)를 돌려준다."""
+    server_dir, pinned_dir = tmp_path / "script" / "server", tmp_path / "script" / "pinned"
+    env = {**os.environ, "SERVER_ADDRESS": address,
+           "SERVER_CERT_DIR": server_dir.as_posix(), "PINNED_CERT_DIR": pinned_dir.as_posix(),
+           "MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}   # Git Bash가 -subj "/CN=…"를 경로로 바꾸지 않게
+    result = subprocess.run([_bash(), CERT_SCRIPT.as_posix()], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            check=True)
+    return server_dir / "server.crt", pinned_dir / "server.crt", result
+
+
+def test_발급_스크립트로_만든_IP_인증서를_단말기가_고정해_접속한다(tmp_path):
+    crt, pinned, result = run_cert_script(tmp_path, "127.0.0.1")
+    assert "IP Address:127.0.0.1" in result.stdout   # 스크립트가 SAN을 보여 준다
+    with https_server(crt, crt.with_suffix(".key")) as server:
+        port = server.server_address[1]
+        client = make_client(port, pinned_verify(tmp_path, pinned, port), [])
+        try:
+            assert client.heartbeat(db_version=1).server_db_version == 7
+        finally:
+            client.close()
+
+
+def test_이름으로_만든_인증서는_IP_접속을_거절한다(tmp_path):
+    crt, pinned, result = run_cert_script(tmp_path, "server.local")
+    assert "DNS:server.local" in result.stdout and "IP Address" not in result.stdout
+    with https_server(crt, crt.with_suffix(".key")) as server:
+        port = server.server_address[1]
+        assert_rejected_once(server, port, pinned_verify(tmp_path, pinned, port),
+                             lambda client: client.heartbeat(db_version=1))
+
+
+def test_발급_스크립트는_python3_없이도_IP를_판별한다():
+    """python3로 판별하면 python3가 없을 때 오류 없이 DNS:<IP> 인증서가 만들어져 단말기가 반드시 거절한다."""
+    lines = [l for l in CERT_SCRIPT.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#")]
+    assert not any("python" in l for l in lines)   # 주석 밖에서는 python을 부르지 않는다
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 파일 권한")
+def test_발급_스크립트는_키를_0600으로_두고_고정용_인증서를_그대로_복사한다(tmp_path):
+    crt, pinned, _ = run_cert_script(tmp_path, "127.0.0.1")
+    assert crt.with_suffix(".key").stat().st_mode & 0o777 == 0o600
+    assert pinned.read_bytes() == crt.read_bytes()

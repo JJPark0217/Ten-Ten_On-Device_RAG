@@ -11,7 +11,8 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from datetime import datetime
+import math
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, OperatingMode
@@ -25,6 +26,17 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+# 자원 스냅샷을 판정에 쓸 수 있는 가장 오래된 나이(초). 수집 주기 1초·대기 2초보다 충분히 크다(ISS-005).
+MAX_SNAPSHOT_AGE_S = 10.0
+
+
+def snapshot_age_s(snapshot: ResourceSnapshot, now: datetime) -> float:
+    """스냅샷을 측정한 지 몇 초 지났는가. 시계가 뒤로 뛰어 음수가 되면 0으로 본다.
+
+    .timestamp()로 비교하므로 measured_at이 tz 있는 값이든 없는 값(로컬 시각)이든 같은 식으로 잰다.
+    """
+    return max(0.0, now.timestamp() - snapshot.measured_at.timestamp())
 
 
 class AdaptiveRuntimeController:
@@ -45,12 +57,19 @@ class AdaptiveRuntimeController:
         resource_monitor: ResourceMonitor,
         wait_limit_s: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
+        max_snapshot_age_s: float = MAX_SNAPSHOT_AGE_S,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
+        if (isinstance(max_snapshot_age_s, bool) or not isinstance(max_snapshot_age_s, (int, float))
+                or not 0 < max_snapshot_age_s < math.inf):
+            raise ValueError("max_snapshot_age_s는 0보다 크고 유한한 수여야 합니다")
         self._settings = settings
         self._connection_monitor = connection_monitor
         self._resource_monitor = resource_monitor
         self._wait_limit_s = wait_limit_s
         self._clock = clock  # ResourceMonitor와 같은 시계(time.monotonic)여야 한다
+        self._max_snapshot_age_s = float(max_snapshot_age_s)
+        self._now = now  # 스냅샷 나이(벽시계)를 재는 시계. clock(monotonic)과 따로 둔다
         self._last_generation_end: float | None = None  # 생성 이력이 없으면 None
 
     def decide_operating_mode(self) -> OperatingMode:
@@ -68,8 +87,8 @@ class AdaptiveRuntimeController:
             return OperatingMode.INTERNAL
         return OperatingMode.OFFLINE
 
-    def current_resource(self) -> ResourceSnapshot:
-        """처리 모드 판정에 쓸 자원 스냅샷(D-02).
+    def current_resource(self) -> ResourceSnapshot | None:
+        """처리 모드 판정에 쓸 자원 스냅샷(D-02). 믿을 만한 값이 없으면 None.
 
         측정 구간 전체가 직전 sLLM 생성이 끝난 뒤인 스냅샷을 돌려준다.
         생성 중 CPU 값은 거의 항상 CRITICAL이라(설계서 10.7절), 그 값을 쓰면
@@ -77,23 +96,39 @@ class AdaptiveRuntimeController:
 
         수집 주기가 1초라 생성 종료 후 두 번째 스냅샷이 2초 안에 나온다.
         그 안에 나오지 않으면(수집 지연) 경고 로그를 남기고 최신 스냅샷을 쓴다.
+
+        어느 경로든 돌려주기 전에 나이를 잰다. max_snapshot_age_s(기본 10초)를 넘은 스냅샷은
+        센서 오류·수집 정지 등으로 낡은 값이라 쓰지 않고 None을 준다(ISS-005). 호출한 쪽은 None을
+        '자원 상태를 모름'으로 처리한다(파이프라인은 자원 등급을 무시한다).
         """
         generation_end = self._last_generation_end
         if generation_end is None:
-            return self._resource_monitor.latest()
+            return self._fresh_or_none(self._resource_monitor.latest())
 
         snapshot = self._resource_monitor.wait_snapshot_after(generation_end, self._wait_limit_s)
         if snapshot is not None:
-            return snapshot
+            return self._fresh_or_none(snapshot)
 
         latest = self._resource_monitor.latest()
-        age_s = (datetime.now(latest.measured_at.tzinfo) - latest.measured_at).total_seconds()
+        age_s = snapshot_age_s(latest, self._now())
         logger.warning(
             "생성 종료 뒤에 측정한 자원 스냅샷이 %.1f초 안에 나오지 않아 %.1f초 전 값을 씁니다",
             self._wait_limit_s,
             age_s,
         )
-        return latest
+        return self._fresh_or_none(latest)
+
+    def _fresh_or_none(self, snapshot: ResourceSnapshot) -> ResourceSnapshot | None:
+        age_s = snapshot_age_s(snapshot, self._now())
+        if age_s <= self._max_snapshot_age_s:
+            return snapshot
+        logger.warning(
+            "자원 스냅샷이 %.1f초 전 값(%s)이라 기준 %.1f초를 넘어 쓰지 않습니다. 자원 상태를 모르는 것으로 처리합니다",
+            age_s,
+            snapshot.level.value,
+            self._max_snapshot_age_s,
+        )
+        return None
 
     def mark_generation_finished(self, at: float | None = None) -> None:
         """sLLM 생성이 끝난 시각을 기록한다. at을 주지 않으면 지금 시각.
