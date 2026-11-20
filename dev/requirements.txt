@@ -1,3 +1,6 @@
+# 시험 환경: 이 파일로 만든 가상환경에서 `python -m pytest dev/tests -q -rs`로 돌리고, 결과에 건너뜀 수와 이유(-rs)를 같이 적는다. 패키지가 없는 시험은 건너뛴다(importorskip).
+# 실제 GGUF 시험은 llama-cpp-python(deploy/device/requirements.txt)을 더 설치하고 ONDEVICE_RAG_TEST_GGUF=<.gguf 경로>를 지정해야 돈다. 화면 시험은 PATH·Windows 기본 경로의 Chromium 계열 브라우저를 자동으로 찾고, 다른 브라우저는 ONDEVICE_RAG_TEST_BROWSER로 지정한다.
+# POSIX 권한(600)·flock·폴더 fsync 시험은 Windows에서 건너뛴다(Pi에서 확인: ISS-180).
 PyYAML>=6.0
 pytest
 pydantic>=2
