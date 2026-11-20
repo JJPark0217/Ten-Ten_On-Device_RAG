@@ -304,7 +304,9 @@ class DeviceSyncAgent:
         - 4~9단계를 도는 조건: SYNC_REQUIRED·MANUAL·STARTUP_DAMAGED 트리거, heartbeat의 sync_required가 참으로 남아 있음
           (성공 직후 settle_s 동안은 무시), 프로세스 시작 뒤 첫 연결(재시작으로 사라진 완료 보고를 빈 계획으로 다시 보낸다.
           sync_database가 성공해야 끝난다). 주기 확인은 switcher.catalog_damaged를 조건으로 보지 않는다(SyncSummary.
-          integrity_damaged_after가 True인 손상을 곧바로 다시 돌면 전체 재동기화가 끝없이 반복된다).
+          integrity_damaged_after가 True인 손상을 곧바로 다시 돌면 전체 재동기화가 끝없이 반복된다). 다만 실행 중 새로 생긴
+          손상(ISS-111)은 워커가 integrity_check_interval_s(기본 1시간)마다 check_integrity를 불러 '손상이 아니다가 손상이
+          된' 순간에만 표지(_damage_pending)를 세우고, 표지는 계획 요청이 성공할 때까지 4~9단계 조건이 된다(백오프는 따른다).
         - SyncFailed는 원인(__cause__)으로 나눈다. DeviceRejected면 백오프를 올리지 않고 주기를 멈춘다. ServerUnreachable·
           ServerTimeout이면 실패 직후 연결이 실제로 끊겼을 때만 올리지 않고 멈추며, 아직 연결돼 있으면(heartbeat는 되는데
           계획·chunk 요청만 시간 초과) 그 밖의 원인과 같이 백오프 +1하고 10단계로 간다. integrity_damaged_after=True도 +1.
@@ -335,6 +337,7 @@ class DeviceSyncAgent:
         inbox: ResultInbox | None = None,
         poll_interval_s: float = 30.0,
         settle_s: float = 10.0,
+        integrity_check_interval_s: float | None = 3600.0,
         clock: Callable[[], float] = time.monotonic,
         link_connect: Callable[[], AbstractContextManager[sqlite3.Connection]] | None = None,
     ) -> None:
@@ -346,6 +349,12 @@ class DeviceSyncAgent:
             raise ValueError(f"poll_interval_s는 0보다 큰 유한한 수여야 합니다: {poll_interval_s!r}")
         if not (_is_number(settle_s) and settle_s >= 0 and math.isfinite(settle_s)):
             raise ValueError(f"settle_s는 0 이상의 유한한 수여야 합니다: {settle_s!r}")
+        if integrity_check_interval_s is not None and not (
+            _is_number(integrity_check_interval_s) and integrity_check_interval_s > 0
+            and math.isfinite(integrity_check_interval_s)
+        ):
+            raise ValueError(
+                f"integrity_check_interval_s는 None이거나 0보다 큰 유한한 수여야 합니다: {integrity_check_interval_s!r}")
         self._connect = connect
         self._switcher = switcher
         self._api = api
@@ -365,6 +374,10 @@ class DeviceSyncAgent:
         self._inbox = inbox
         self._poll_interval_s = float(poll_interval_s)
         self._settle_s = float(settle_s)
+        # 실행 중 새로 생긴 손상 확인(ISS-111). None이면 끈다. 확인은 워커 스레드에서만 한다
+        self._integrity_interval_s = None if integrity_check_interval_s is None else float(integrity_check_interval_s)
+        self._next_integrity_at: float | None = None   # 이 clock() 시각 뒤에 다음 확인(start가 정한다)
+        self._damage_pending = False       # 실행 중 새로 생긴 손상을 찾았고 아직 계획 요청에 싣지 못했다(트리거와 달리 가드가 건너뛰어도 남는다)
         self._clock = clock
         self._trigger_lock = threading.Lock()   # swap하는 짧은 동안만 잡는다. 안에서 monitor·api를 부르지 않는다
         self._triggers: set[SyncTrigger] = set()
@@ -441,6 +454,8 @@ class DeviceSyncAgent:
             raise RuntimeError("동기화 워커가 이미 돌고 있거나 이전 워커가 아직 끝나지 않았습니다")
         self._stop.clear()
         self._wake.clear()
+        if self._integrity_interval_s is not None:   # 시작 검사는 이미 했으므로 한 간격 뒤에 처음 확인한다
+            self._next_integrity_at = self._clock() + self._integrity_interval_s
         if not self._started_once:
             self._started_once = True
             monitor.on_change(self._on_link_change)
@@ -500,6 +515,7 @@ class DeviceSyncAgent:
                     break
             first = False
             self._wake.clear()
+            self._maybe_check_integrity()   # 표지를 세우면 아래 같은 반복에서 곧바로 주기가 돈다
             with self._trigger_lock:
                 triggers, self._triggers = self._triggers, set()
             try:
@@ -507,6 +523,33 @@ class DeviceSyncAgent:
                     self.run_connected_cycle(triggers)
             except Exception:   # noqa: BLE001
                 logger.exception("연결 주기 중 예상하지 못한 오류가 났습니다. 다음 확인 때 다시 봅니다")
+
+    def _maybe_check_integrity(self) -> None:
+        """실행 중 새로 생긴 손상을 찾는다(ISS-111). 워커 스레드에서만 부른다(잠금을 쥐지 않은 상태, 주기 밖).
+
+        시작 검사·계획 요청 전 검사·전체 재동기화 뒤 검사 말고는 실행 중에 다시 검사하는 곳이 없어, 서버와 버전이 같으면
+        Chroma가 깨져도 재시작 전까지 동기화가 시작되지 않았다. 간격(integrity_check_interval_s)이 지나면 로컬에서만
+        check_integrity를 부른다(서버와 통신하지 않으므로 연결·고정·사용 중지 상태와 무관하다. 동기화는 가드가 막는다).
+
+        '손상이 아니었다가(False·None) 손상이 된' 순간에만 _damage_pending을 세운다. 전체 재동기화로도 고쳐지지 않는 손상은
+        계속 True이므로 다시 세우지 않는다(곧바로 다시 돌면 전체 재동기화가 끝없이 반복된다). 표지는 계획 요청이 성공할
+        때까지 남고(연결이 끊겨 주기를 건너뛰어도 사라지지 않는다), 백오프는 그대로 따른다. 검사 중에는 stop이 기다려야
+        한다(문서 수 × Vector DB 조회).
+        """
+        interval = self._integrity_interval_s
+        due = self._next_integrity_at
+        if interval is None or due is None or self._stop.is_set() or self._clock() < due:
+            return
+        before = self._switcher.catalog_damaged
+        try:
+            damaged = self._switcher.check_integrity()
+        except Exception:   # noqa: BLE001 - 워커가 죽으면 동기화가 멈춘다
+            logger.exception("주기 무결성 검사에 실패했습니다. 다음 간격에 다시 봅니다")
+        else:
+            if damaged is True and before is not True:
+                self._damage_pending = True
+                logger.warning("실행 중 새로 생긴 손상을 찾았습니다. 다음 동기화 계획 요청에 catalog_damaged=true로 보냅니다.")
+        self._next_integrity_at = self._clock() + interval
 
     def _periodic_due(self) -> bool:
         """트리거 없이 깨어났을 때 주기를 돌 조건(주기 확인). catalog_damaged는 조건이 아니다(클래스 docstring)."""
@@ -516,6 +559,8 @@ class DeviceSyncAgent:
         return bool(
             (link.sync_required and not self._settling())
             or link.wipe_required
+            # 실행 중 새로 생긴 손상(ISS-111). 백오프 중에는 30초마다 헛도는 주기를 만들지 않는다
+            or (self._damage_pending and not self._backing_off())
             # 저장된 삭제 지시: 아직 지우지 않았거나, 지웠고 보고할 수 있는 상태일 때. 지우고 보고만 남았는데 보고할 수
             # 없으면(끊김·토큰 거절) 30초마다 깨어도 할 일이 없으므로 뺀다(고정은 주기의 가드가 본다)
             or (pending is not None and (self._wiped_seq != pending or (link.reachable and not link.token_rejected)))
@@ -812,6 +857,7 @@ class DeviceSyncAgent:
             trig & _SYNC_TRIGGERS
             or (link.sync_required and not self._settling())
             or not self._first_sync_done
+            or self._damage_pending
         )
 
     def _settling(self) -> bool:
@@ -944,6 +990,7 @@ class DeviceSyncAgent:
         except Exception as e:
             logger.warning("동기화 계획을 받지 못했습니다: %s", e)
             raise SyncFailed(SyncStage.PLANNING, False, None, e) from e
+        self._damage_pending = False   # 서버가 손상 보고를 받았다(요청이 실패하면 표지가 남아 다음 주기에 다시 보낸다, ISS-111)
 
         # --- 5~7. 여기부터 실패는 정리 뒤 분류해 센다
         stage = SyncStage.STAGING
