@@ -158,6 +158,8 @@ class FakeServer:
         self.submitted = []
         self.poll_count = 0
         self.cancelled = []
+        self.poll_timeouts = []                           # poll_query에 넘어온 timeout(ISS-127)
+        self.cancel_timeouts = []
 
     def submit_query(self, question, client_query_id):
         self.submitted.append((question, client_query_id))
@@ -167,8 +169,9 @@ class FakeServer:
             raise self.submit_error
         return QuerySubmitResponse(job_id="job-1")
 
-    def poll_query(self, job_id):
+    def poll_query(self, job_id, *, timeout=None):
         assert job_id == "job-1"
+        self.poll_timeouts.append(timeout)
         self.poll_count += 1
         if self.poll_count > self.MAX_POLLS:
             raise AssertionError("조회가 끝나지 않습니다(제한 시간 처리 확인)")
@@ -179,8 +182,9 @@ class FakeServer:
             raise item
         return item
 
-    def cancel_query(self, job_id):
+    def cancel_query(self, job_id, *, timeout=None):
         self.cancelled.append(job_id)
+        self.cancel_timeouts.append(timeout)
         if self.cancel_error:
             raise self.cancel_error
 
@@ -233,7 +237,7 @@ class FakeClock:
 
 
 def make(connect, *, mode=OperatingMode.OFFLINE, settings=None, server=None, index=None, pipeline=None,
-         clock=None, poll=0.001, timeout=30.0, progress=None, runtime=None, device_id=None):
+         clock=None, poll=0.001, timeout=30.0, progress=None, runtime=None, device_id=None, lock_wait=60.0):
     index = index or FakeIndex()
     pipeline = pipeline or FakePipeline(index)
     runtime = runtime or FakeRuntime(mode)
@@ -242,7 +246,7 @@ def make(connect, *, mode=OperatingMode.OFFLINE, settings=None, server=None, ind
         settings=settings or FakeSettings(), runtime=runtime, server=server or FakeServer(),
         index=index, pipeline=pipeline, history=OfflineHistoryRepository(), connect=connect,
         progress=progress, server_timeout_s=timeout, poll_interval_s=poll, clock=clock or FakeClock(),
-        now=lambda: ASKED, device_id=device_id,
+        now=lambda: ASKED, device_id=device_id, index_lock_wait_s=lock_wait,
     )
     return c, index, pipeline
 
@@ -1205,3 +1209,91 @@ def test_supported_run_args_서명을_읽지_못하면_넘기지_않는다():
             return None
 
     assert supported_run_args(Unreadable()) == frozenset()
+
+
+# ---------------------------------------------------------------- 읽기 잠금 대기·조회 제한 (ISS-108·127·121)
+
+def _hold_write_lock(index):
+    """다른 스레드가 쓰기 잠금을 쥐게 한다(정리·전체 삭제 흉내). 풀기 이벤트와 스레드를 돌려준다."""
+    held, release = threading.Event(), threading.Event()
+
+    def body():
+        with index.index_lock.writing():
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=body, daemon=True)
+    t.start()
+    assert held.wait(5)
+    return release, t
+
+
+def test_읽기_잠금을_못_얻으면_처리_실패로_돌리고_안내한다(connect):
+    from ondevice_rag.device.query.device_query_coordinator import INDEX_BUSY_NOTICE
+
+    progress = QueryProgress()
+    c, index, pipeline = make(connect, progress=progress, lock_wait=0.2)
+    release, t = _hold_write_lock(index)
+    try:
+        result = c.ask("질문")
+    finally:
+        release.set()
+        t.join(5)
+    assert result.status is QueryStatus.FAILED
+    assert pipeline.calls == [] and history_rows(connect) == []
+    assert progress.snapshot().notice == INDEX_BUSY_NOTICE
+    assert index.index_lock.readers == 0
+    assert c.ask("다시").status is QueryStatus.ANSWERED          # 쓰기가 끝나면 다음 질문은 처리된다
+
+
+def test_읽기_잠금을_기다리는_중의_취소는_바로_듣는다(connect):
+    c, index, pipeline = make(connect, lock_wait=30.0)
+    release, t = _hold_write_lock(index)
+    threading.Timer(0.15, c.cancel).start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(QueryCancelled):
+            c.ask("질문")
+        assert time.monotonic() - started < 3.0
+    finally:
+        release.set()
+        t.join(5)
+    assert pipeline.calls == [] and history_rows(connect) == []
+
+
+def test_파이프라인_안의_TimeoutError는_잠금_시간_초과로_다루지_않는다(connect):
+    from ondevice_rag.device.query.device_query_coordinator import INDEX_BUSY_NOTICE
+
+    progress = QueryProgress()
+    index = FakeIndex()
+    c, _, pipeline = make(connect, index=index, pipeline=FakePipeline(index, error=TimeoutError("내부")),
+                          progress=progress)
+    result = c.ask("질문")
+    assert len(pipeline.calls) == 1 and result.status is QueryStatus.FAILED
+    assert progress.snapshot().notice != INDEX_BUSY_NOTICE
+    assert index.index_lock.readers == 0
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+def test_index_lock_wait_s는_유한한_양수여야_한다(connect, value):
+    with pytest.raises(ValueError):
+        make(connect, lock_wait=value)
+
+
+def test_조회와_취소_요청에_제한_시간을_넘긴다(connect):
+    from ondevice_rag.device.query.device_query_coordinator import CANCEL_TIMEOUT_S
+
+    server = FakeServer(polls=[RUNNING])
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, clock=FakeClock(step=10.0))
+    c.ask("질문")
+    assert server.cancel_timeouts == [CANCEL_TIMEOUT_S]
+    assert server.poll_timeouts and all(1.0 <= t <= 10.0 for t in server.poll_timeouts)
+
+
+@pytest.mark.parametrize("timeout, expected_first", [(30.0, 10.0), (5.0, 5.0), (0.5, 1.0)])
+def test_첫_조회_제한_시간은_마감과_기본값_사이로_정한다(connect, timeout, expected_first):
+    server = FakeServer(polls=[RUNNING])
+    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server, timeout=timeout,
+                   clock=FakeClock(step=100.0))
+    c.ask("질문")
+    assert server.poll_timeouts[0] == expected_first

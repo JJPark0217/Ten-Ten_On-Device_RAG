@@ -19,6 +19,11 @@
 다만 `writing(timeout=...)`을 주면 시간 안에 못 얻을 때 TimeoutError를 낸다. 이때 '쓰기 대기 중' 표시를
 되돌려 읽기가 영영 막히지 않게 한다.
 
+읽기 잠금도 기본은 무한정 기다리지만, `reading(timeout=..., cancel=...)`을 주면 시간 안에 못 얻을 때
+TimeoutError, cancel이 켜지면 IndexLockCancelled를 낸다(ISS-108). 쓰기가 멈춰도 질문 처리가 끝없이 기다리지
+않고, 화면의 '취소'로 풀 수 있게 하려는 것이다. 읽기는 대기 중에 공유 상태(읽기 수·쓰기 대기 수)를 바꾸지
+않으므로 이 두 경우에 되돌릴 것이 없다.
+
 표준 라이브러리(threading)만 쓴다.
 """
 from __future__ import annotations
@@ -28,6 +33,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 _READ = "읽기"
 _WRITE = "쓰기"
@@ -35,6 +41,14 @@ _WRITE = "쓰기"
 
 class IndexLockError(RuntimeError):
     """같은 스레드가 IndexLock을 잘못 사용했을 때(재진입·업그레이드·쓰기 중 요청)."""
+
+
+class IndexLockCancelled(Exception):
+    """읽기 잠금을 기다리는 중에 cancel이 켜졌다(ISS-108). 잠금은 얻지 않았다."""
+
+
+# cancel을 확인하는 간격(초). Event.set()은 잠금의 Condition을 깨우지 않으므로 이 간격으로 깨어나 확인한다
+_CANCEL_POLL_S = 0.1
 
 
 class IndexLock:
@@ -91,14 +105,33 @@ class IndexLock:
             return self._writers_waiting
 
     @contextmanager
-    def reading(self) -> Iterator[None]:
-        """읽기 잠금. 쓰기 중이거나 쓰기를 기다리는 스레드가 있으면 기다린다."""
+    def reading(self, timeout: float | None = None, cancel: Any = None) -> Iterator[None]:
+        """읽기 잠금. 쓰기 중이거나 쓰기를 기다리는 스레드가 있으면 기다린다.
+
+        timeout이 None이면 무한정 기다리고, 숫자(초)면 그 안에 못 얻을 때 TimeoutError(0이어도 바로 얻을 수
+        있으면 얻는다). cancel은 `is_set()`을 가진 객체(threading.Event)로, 기다리는 중에 켜지면
+        IndexLockCancelled를 낸다. 기다려야 할 때만 확인하며 0.1초 간격이다. 이 객체의 is_set()은 잠금 안에서
+        불리므로 블로킹하지 않고 이 잠금을 건드리지 않아야 한다."""
         self._check_not_held(_READ)
+        if timeout is not None and math.isnan(timeout):
+            raise ValueError("timeout에 nan을 줄 수 없습니다")
+        deadline = None if timeout is None else time.monotonic() + timeout
         acquired = False
         try:
             with self._cond:
                 while self._writer_active or self._writers_waiting > 0:
-                    self._cond.wait()
+                    if cancel is not None and cancel.is_set():
+                        raise IndexLockCancelled("읽기 잠금을 기다리는 중에 취소되었습니다")
+                    if deadline is None and cancel is None:
+                        self._cond.wait()
+                        continue
+                    wait_s = _CANCEL_POLL_S if cancel is not None else math.inf
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(f"인덱스 읽기 잠금을 {timeout}초 안에 얻지 못했습니다")
+                        wait_s = min(wait_s, remaining)
+                    self._cond.wait(wait_s)
                 self._readers += 1
                 acquired = True   # 늘린 바로 다음에 표시해, 그 사이 예외로 읽기 수가 새는 틈을 최소로 한다
             self._local.mode = _READ
