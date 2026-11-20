@@ -535,3 +535,80 @@ def test_기존_위치_인자_호출과_함께_vector_store를_키워드로_받�
     assert switcher.check_integrity() is False
     with pytest.raises(TypeError):
         LocalIndexSwitcher(connect, None, None, lock, store)   # 키워드 전용
+
+
+# ------------------------------------------------------------ 설정 손상(ISS-112)
+
+
+@pytest.mark.parametrize("key", ["db_version", "applied_level"])
+def test_db_version_applied_level이_깨졌으면_손상이다(switcher, connect, store, ready, caplog, key):
+    put_doc_with_chunks(connect, store, 1, 2)
+    put_setting(connect, applied_level=1)
+    put_setting(connect, **{key: "abc"})
+    with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
+        assert switcher.check_integrity() is True
+    assert switcher.catalog_damaged is True
+    assert any(key in m and "'abc'" in m for m in warnings_of(caplog))
+
+
+def test_db_version_applied_level이_없으면_손상이_아니다(switcher, connect, store):
+    put_setting(connect, active_collection=OLD)           # 첫 동기화 전: 두 값 모두 없음
+    put_doc_with_chunks(connect, store, 1, 2)
+    assert switcher.check_integrity() is False
+
+
+def test_설정이_깨져도_모든_ACTIVE_문서를_끝까지_대조한다(connect, ready):
+    """or의 단락 평가로 문서 대조를 건너뛰면 안 된다."""
+    store = FailingStore(fail_on=-1)                      # 호출을 기록만 한다
+    for doc_id in (1, 2, 3):
+        put_doc_with_chunks(connect, store, doc_id, 2)
+    put_setting(connect, db_version="abc")
+    switcher = LocalIndexSwitcher(connect, vector_store=store)
+    assert switcher.check_integrity() is True
+    assert store.calls == [1, 2, 3]
+
+
+def test_설정은_한_번의_읽기로_함께_읽는다(connect, store, ready):
+    put_doc_with_chunks(connect, store, 1, 2)
+    asked: list[list[str]] = []
+
+    class Spy(DeviceSettingsRepository):
+        def get_many(self, conn, keys):
+            asked.append(list(keys))
+            return super().get_many(conn, keys)
+
+    switcher = LocalIndexSwitcher(connect, vector_store=store, settings=Spy())
+    switcher.check_integrity()
+    assert len(asked) == 1 and {"active_collection", "db_version", "applied_level"} <= set(asked[0])
+
+
+@pytest.mark.parametrize("key", ["db_version", "applied_level"])
+def test_전체_재동기화가_깨진_설정을_다시_쓰면_정상으로_돌아온다(connect, store, ready, key):
+    """손상 → 전체 재동기화(commit_switch) → 정상. 다시 써지지 않으면 전체 재동기화가 끝없이 반복된다."""
+    from .test_local_index_switcher_commit import NOW, ent, make_plan
+
+    put_setting(connect, applied_level=1)
+    put_doc_with_chunks(connect, store, 1, 2)
+    put_setting(connect, **{key: "abc"})
+    switcher = LocalIndexSwitcher(connect, vector_store=store)
+    assert switcher.check_integrity() is True
+
+    with connect() as conn:                               # 새 컬렉션에 스테이징한 문서와 chunk
+        conn.execute(
+            "INSERT INTO local_documents (doc_id, collection, doc_name, version, access_level, equipment, chunk_count, "
+            "status, staged_at) VALUES (1, ?, '매뉴얼1', '1', 1, '공통', 2, 'STAGED', '2026-11-01T00:00:00+09:00')", (NEW,))
+    put_chunks(store, 1, 2, collection=NEW)
+    switcher.commit_switch(make_plan([ent(1)], full=True, level=1, db_version=8), new_collection=NEW, now=NOW)
+    assert switcher.check_integrity() is False
+
+
+def test_문서_손상이_이미_있어도_설정_손상_경고를_남긴다(switcher, connect, store, ready, caplog):
+    """판정(True)은 같아도 원인 로그가 빠지면 설정이 깨졌다는 것을 알 수 없다."""
+    put_doc(connect, 1, 3)
+    put_chunks(store, 1, 2)                               # chunk 부족 = 문서 손상
+    put_setting(connect, db_version="abc")
+    with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
+        assert switcher.check_integrity() is True
+    messages = warnings_of(caplog)
+    assert any("doc_id=1" in m for m in messages)
+    assert any("db_version" in m and "'abc'" in m and "정수가 아닙니다" in m for m in messages)

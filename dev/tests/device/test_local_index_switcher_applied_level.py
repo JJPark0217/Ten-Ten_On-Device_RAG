@@ -97,10 +97,12 @@ def test_applied_level이_없거나_깨졌으면_db_version이_깨져도_None이
     assert switcher.current_scope_at_applied_level() is None
 
 
-def test_applied_level이_정상이고_db_version이_깨졌으면_ValueError(switcher, connect):
+def test_applied_level이_정상이고_db_version이_깨졌으면_0으로_범위를_만든다(switcher, connect):
+    """ISS-112: 질문은 버티고 무결성 검사(check_integrity)가 손상으로 보고한다."""
     put_setting(connect, active_collection=OLD, db_version="abc", applied_level=1)
-    with pytest.raises(ValueError, match="db_version"):
-        switcher.current_scope_at_applied_level()
+    put_doc(connect, 1, level=1)
+    scope = switcher.current_scope_at_applied_level()
+    assert (scope.access_level, scope.db_version, scope.doc_ids) == (1, 0, frozenset({1}))
 
 
 def test_활성_컬렉션이_없으면_등급은_담고_범위는_빈다(switcher, connect):
