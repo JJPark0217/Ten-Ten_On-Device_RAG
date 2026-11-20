@@ -315,12 +315,28 @@ API_CASES = [
         id="poll_query",
     ),
     pytest.param(
+        lambda c: c.poll_query("j1", timeout=2.5),
+        httpx.Response(200, json={"status": "RUNNING", "stage": "RETRIEVE"}),
+        ("GET", "/api/v1/queries/j1"), {},
+        None,
+        2.5, True, lambda r: r.status.value == "RUNNING",
+        id="poll_query-timeout",   # 남은 마감 시간에 맞춘 호출별 제한 시간(ISS-127)
+    ),
+    pytest.param(
         lambda c: c.cancel_query("j1"),
         httpx.Response(204),
         ("DELETE", "/api/v1/queries/j1"), {},
         None,
         TIMEOUT_DEFAULT, True, lambda r: r is None,
         id="cancel_query",
+    ),
+    pytest.param(
+        lambda c: c.cancel_query("j1", timeout=3.0),
+        httpx.Response(204),
+        ("DELETE", "/api/v1/queries/j1"), {},
+        None,
+        3.0, True, lambda r: r is None,
+        id="cancel_query-timeout",   # 취소·마감 경로가 오래 막히지 않게 짧게(ISS-121 ③)
     ),
     pytest.param(
         lambda c: c.request_sync_plan(SYNC_PLAN_REQ),
