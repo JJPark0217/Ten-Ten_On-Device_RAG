@@ -50,8 +50,9 @@
       되면 넘긴다). 질문 원문·시각·당시 권한 등급은 이 클래스가 넘긴다.
     - 파이프라인이 run()에서 운용 모드를 받지 않는 모양이어도 맞도록, 단말기에서 처리한 결과의 operating_mode·
       processed_by는 이 클래스가 실제 값으로 고친다(받는 파이프라인에는 OPTIONAL_RUN_ARGS로 넘긴다).
-    - 403으로 SUSPENDED를 저장한 직후 연결 모니터가 heartbeat 응답으로 상태를 다시 쓸 수 있다(최대 한 주기,
-      ISS-006 ①). 서버가 정말 사용 중지했다면 heartbeat도 SUSPENDED를 돌려준다.
+    - 403으로 SUSPENDED를 저장할 때 이미 보낸 heartbeat가 있어도, 연결 모니터는 요청을 보내는 사이 저장된
+      상태가 바뀌었으면 그 응답으로 덮어쓰지 않는다(ISS-006 ①). 서버가 정말 사용 중지했다면 다음 heartbeat도
+      SUSPENDED를 돌려주고, 서버가 ACTIVE로 되돌렸다면 다음 확인이 ACTIVE로 맞춘다.
 """
 from __future__ import annotations
 

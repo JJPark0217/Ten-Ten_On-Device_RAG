@@ -493,6 +493,56 @@ def test_status_changed_elsewhere_is_restored_from_server():
     assert settings.status_writes == [SUSPENDED, ACTIVE]
 
 
+class _ApiChangingStatus(_Api):
+    """heartbeat 요청을 보내는 사이 다른 곳(질문 처리의 403)이 저장된 상태를 바꾼 것을 흉내 낸다."""
+
+    def __init__(self, settings, during, *results) -> None:
+        super().__init__(*results)
+        self._settings = settings
+        self._during = during      # 첫 호출이 응답하기 전에 저장할 상태. 이후 호출은 건드리지 않는다
+
+    def heartbeat(self, *, db_version, applied_level):
+        if self._during is not None:
+            self._settings.device_status = self._during
+            self._during = None
+        return super().heartbeat(db_version=db_version, applied_level=applied_level)
+
+
+def test_status_saved_during_request_is_not_overwritten_by_older_reply():
+    # ISS-006 ①: 요청을 보낸 뒤 응답이 오기 전에 질문 처리가 SUSPENDED를 저장했다. 응답(ACTIVE)은 그보다
+    # 앞선 서버 상태일 수 있으므로 저장값과 연결 상태 모두 SUSPENDED로 두고, 다음 확인이 서버 상태로 맞춘다.
+    settings = _Settings(device_status="ACTIVE")
+    api = _ApiChangingStatus(settings, SUSPENDED, _reply(ACTIVE))
+    monitor = _monitor(settings, api)
+    monitor._check_once()
+    assert settings.device_status == SUSPENDED
+    assert settings.status_writes == [SUSPENDED]         # 모니터는 쓰지 않았다
+    assert monitor.current().device_status is SUSPENDED
+    assert monitor.current().reachable is True
+    monitor._check_once()                                # 서버가 정말 ACTIVE라면 다음 확인이 되돌린다
+    assert settings.device_status == ACTIVE
+    assert monitor.current().device_status is ACTIVE
+
+
+def test_status_unchanged_during_request_follows_the_reply():
+    # 요청 사이에 아무도 바꾸지 않았으면 이전 상태와 달라도 서버 응답을 그대로 따른다.
+    settings = _Settings(device_status="SUSPENDED")
+    monitor = _monitor(settings, _ApiChangingStatus(settings, None, _reply(ACTIVE)))
+    monitor._check_once()
+    assert settings.device_status == ACTIVE
+    assert settings.status_writes == [ACTIVE]
+    assert monitor.current().device_status is ACTIVE
+
+
+def test_status_first_saved_during_request_is_kept_when_nothing_was_stored_before():
+    # 저장된 값이 없었는데(None) 요청 사이에 SUSPENDED가 저장돼도 같은 규칙이다.
+    settings = _Settings(device_status=None)
+    monitor = _monitor(settings, _ApiChangingStatus(settings, SUSPENDED, _reply(ACTIVE)))
+    monitor._check_once()
+    assert settings.device_status == SUSPENDED
+    assert monitor.current().device_status is SUSPENDED
+
+
 class _CorruptStatusSettings(_Settings):
     """저장된 device_status가 깨진 경우. DeviceSettingsView처럼 예외 대신 None을 준다. 새로 쓰면 고쳐진다."""
 
