@@ -1,8 +1,9 @@
 """Check equipment identity and cross-document numerical consistency in SAFE mode.
 
-A real interval is established by an explicit separator in the source text,
-not by consecutive values (or the word ``범위``). NumericFact.range_id
-links exactly the two endpoints extracted from that expression.
+A real interval is established by an explicit separator in the source text
+or by a spoken range ('100 kPa 이상 150 kPa 이하', ISS-193), not by
+consecutive values (or the word ``범위``). NumericFact.range_id links
+exactly the two endpoints extracted from that expression.
 """
 from __future__ import annotations
 

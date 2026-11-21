@@ -82,6 +82,29 @@ _RANGE_SEPARATOR = re.compile(r"[~∼～–—-]")
 # '150 kPa 초과 금지'·'150 kPa 이상에서 운전 금지'는 방향 단어가 붙어도 상한 문장이다.
 _ALLOWED_LOWER_AFTER = re.compile(
     r"\s*(?:이상|초과)(?!\s*(?:에서|이면|하면|일\s*때|시|금지|불가|운전|사용|없|으로\s*운전))")
+# 말로 쓴 범위(ISS-193): '100 kPa 이상 150 kPa 이하'·'100 kPa부터 150 kPa까지'·'100 kPa에서 150 kPa 사이'·
+# '100 kPa와 150 kPa 사이'는 '100~150 kPa'와 같은 구간이다. (두 값 사이의 말, 두 번째 값 바로 뒤의 말)이
+# 짝으로 맞을 때만 구간으로 본다. 둘 중 하나만 있으면('100 kPa 이상 150 kPa에서 경보') 예전처럼 따로 읽는다.
+# '사이클'·'사이렌'의 '사이'는 닫는 말이 아니다.
+_SPOKEN_RANGE = (
+    (re.compile(r"\s*(?:이상|초과)\s*"), re.compile(r"\s*(?:이하|미만)")),
+    (re.compile(r"\s*(?:부터|에서)\s*"), re.compile(r"\s*(?:까지|사이(?!클|렌))")),
+    (re.compile(r"\s*(?:와|과)\s*"), re.compile(r"\s*사이(?!클|렌)")),
+)
+# '압력을 100 kPa에서 150 kPa까지 (서서히) 올린다'·'… 높아지면'·'… 가압한다'는 범위가 아니라 값이 바뀌는
+# 절차·변화 문장이다. 변화 동사는 활용형이 많아 목록으로 막기 어려우므로, 거꾸로 '까지' 뒤가 마디 끝이거나
+# 정적인 말('유지'·'정상'·'이다' …)일 때만 범위로 본다. 짝을 짓지 않으면 예전 동작(따로 읽은 두 값)이다.
+_STATIC_AFTER_UNTIL = re.compile(
+    r"\s*까지(?:는|의|이다|입니다|이며|이고)?\s*(?:$|[(\[]|유지|운전|사용|정상|범위|허용|이내|이다|입니다|이며|이고)")
+# 두 번째 값이 따로 읽어도 운전값·'범위'이거나 첫 값과 같은 상태일 때만 짝을 짓는다. '100 kPa에서 150 kPa 사이에서
+# 경보'처럼 두 번째 값에만 경보·차단·상한 같은 자기 수식어가 붙으면 구간이 아니라 따로 읽은 두 값이다.
+_SPOKEN_RANGE_SECOND_STATES = frozenset(("운전값", "범위"))
+
+
+def _state_without_location(context: str) -> str:
+    """'흡입/범위' → '범위', '흡입' → '운전값' (위치만 있는 맥락은 그 위치의 운전값)."""
+    rest = [part for part in context.split("/") if part not in _LOCATION_GROUPS]
+    return "/".join(rest) or "운전값"
 
 
 @dataclass(frozen=True)
@@ -90,7 +113,8 @@ class NumericFact:
     value: float
     unit: str
     context: str = "운전값"
-    # Assigned only to two endpoints visibly connected by a range separator.
+    # Assigned only to two endpoints visibly connected by a range separator
+    # or written as a spoken range ('100 kPa 이상 150 kPa 이하', ISS-193).
     # compare=False preserves the legacy public NumericFact equality contract.
     range_id: int | None = field(default=None, compare=False, repr=False)
 
@@ -205,10 +229,17 @@ class NumericFactExtractor:
                                     else absolute_start - number_end if absolute_start >= number_end
                                     else 0)
                         matched_group = group
-                        if (group == "허용값" and
-                                _TOLERANCE_AFTER_ALLOWED.match(section, absolute_end)):
+                        # '허용 오차'·'허용 편차' 자체, 또는 그 바로 뒤의 '범위'('허용 오차 범위')만 허용 오차다.
+                        # 앞 값에 붙은 '허용 오차'가 뒤 값의 '범위'를 허용 오차로 만들지 않게 단어 단위로 본다.
+                        tolerance = (
+                            (group == "허용값" and
+                             _TOLERANCE_AFTER_ALLOWED.match(section, absolute_end) is not None) or
+                            (group == "범위" and
+                             re.search(r"허용\s*(?:오차|편차)(?:\s*의|\s*\()?\s*$", section[:absolute_start])
+                             is not None))
+                        if tolerance:
                             matched_group = "범위"
-                        matches.append((distance, -len(word), matched_group))
+                        matches.append((distance, -len(word), matched_group, tolerance))
         # In "150 kPa에서 경보하고 100 kPa에서 운전", the post-value
         # predicate is tied to that value; it outranks preceding states.
         post_states = []
@@ -225,12 +256,16 @@ class NumericFactExtractor:
         location = min(locations)[2] if locations else None
         # A strong qualifier in the same noun phrase overrides generic words
         # such as 기준 or 설정, but not a qualifier belonging to a previous value.
-        state = min(modifiers, key=lambda m: (priorities.get(m[2], 2), m[0], m[1]))[2] if modifiers else "운전값"
+        chosen = min(modifiers, key=lambda m: (priorities.get(m[2], 2), m[0], m[1])) if modifiers else None
+        state = chosen[2] if chosen else "운전값"
+        # 이긴 '범위'가 허용 오차에서 왔는지(아래에서 구간을 운전값으로 합치지 않는다)
+        tolerance_state = bool(chosen) and chosen[2] == "범위" and chosen[3]
         if post_states:
             # A clause can mention a *later* threshold after the current one:
             # '100 kPa이면 정상이며 경보는 150 kPa'.  The first post-value state
             # belongs to 100, regardless of later alarm-priority keywords.
             state = min(post_states, key=lambda item: item[0])[1]
+            tolerance_state = False
         if state == "허용값" and not is_range:
             # A single allowed value is read as an upper limit. An explicit
             # direction or tolerance changes that (ISS-186): '허용 압력 50 kPa 이상'
@@ -243,9 +278,12 @@ class NumericFactExtractor:
                 state = "하한"
         if is_range and state == "범위":
             # '압력 범위 100~150' and '압력 100~150' describe the same state.
-            # The explicit separator, not the word 범위, marks an interval.
+            # The explicit separator or a spoken range ('100 kPa 이상 150 kPa 이하',
+            # ISS-193), not the word 범위, marks an interval.
             # '허용' limits are the separate 허용값 bundle, never merged here.
-            state = "운전값"
+            # A tolerance interval ('허용 오차 -5~+5 kPa', '허용 오차 -5 kPa 이상 +5 kPa 이하')
+            # is a size, not an operating range: keep it apart from operating values.
+            state = "허용오차" if tolerance_state else "운전값"
         if is_range and state != "범위":
             state += "/범위"
         return location if location and state == "운전값" else (f"{location}/{state}" if location else state)
@@ -347,20 +385,83 @@ class NumericFactExtractor:
                     else:
                         continue
 
-                    # Build range pairs from the *source separator*, not from
-                    # adjacency in the final facts list. Independently written
-                    # scalars (even ones labelled 범위) are never joined across
-                    # sentences, punctuation or missing/filtered values.
+                    # Build range pairs from the *source separator* (or a spoken
+                    # range, ISS-193), not from adjacency in the final facts list.
+                    # Independently written scalars (even ones labelled 범위) are
+                    # never joined across sentences, punctuation or missing/filtered values.
+                    def value_context(i, match, is_range):
+                        """The context of values[i] read on its own (is_range: as a range's first endpoint)."""
+                        start, end, _term = nearest[i]
+                        next_label = min((label_start for label_start, _, _ in labels
+                                          if label_start >= match.end()), default=len(section))
+                        next_value = values[i + 1].start() if i + 1 < len(values) else len(section)
+                        # If a range follows, allow its second endpoint
+                        # but stop at the next *label* and measurement.
+                        suffix_end = min(next_label, next_value)
+                        if next_label < len(section):
+                            # A qualifier immediately preceding the next
+                            # measurement label belongs to that label.
+                            tail = section[match.end():next_label]
+                            for words in self.qualifier_groups.values():
+                                for word in words:
+                                    found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
+                                    if found:
+                                        suffix_end = min(suffix_end, match.end() + found.start(1))
+                        if i + 1 < len(values) and next_value < next_label:
+                            # '하한 50 kPa 상한 150 kPa': a 상한/하한 word right before the next
+                            # value belongs to that value, not to this one.
+                            tail = section[match.end():next_value]
+                            for g in ("상한", "하한"):
+                                for word in self.qualifier_groups.get(g, ()):
+                                    found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
+                                    if found:
+                                        suffix_end = min(suffix_end, match.end() + found.start(1))
+                        # The previous measurement is a hard left boundary.
+                        prior_end = values[i - 1].end() if i else 0
+                        prior_label_end = max((le for ls, le, _ in labels
+                                               if ls < start and le <= start), default=0)
+                        clause_start = max(prior_end, prior_label_end if prior_end else 0)
+                        # '220 V, ±10%': the tolerance sits in the next clause.
+                        tolerance_follows = (
+                            i + 1 == len(values) and clause_index + 1 < len(clauses) and
+                            re.match(r"\s*±", clauses[clause_index + 1]) is not None)
+                        return self._context(section, start, end, match.start(), match.end(),
+                                             suffix_end=suffix_end, is_range=is_range,
+                                             clause_start=clause_start,
+                                             tolerance_follows=tolerance_follows)
+
+                    def spoken_range(i, first, second):
+                        """values[i]·values[i+1] written as '100 kPa 이상 150 kPa 이하' and the like (ISS-193)."""
+                        between = section[first.end():second.start()]
+                        if not any(link.fullmatch(between) and closing.match(section, second.end())
+                                   for link, closing in _SPOKEN_RANGE):
+                            return False
+                        if (re.match(r"\s*까지", section[second.end():]) and
+                                not _STATIC_AFTER_UNTIL.match(section, second.end())):
+                            return False
+                        # Both endpoints must pass the label-distance filter below. Otherwise
+                        # one endpoint would be left alone with a range_id ('incomplete').
+                        if labels and any(proximity(nearest[k], v)[0] > 35
+                                          for k, v in ((i, first), (i + 1, second))):
+                            return False
+                        second_state = _state_without_location(value_context(i + 1, second, False))
+                        first_state = _state_without_location(value_context(i, first, False))
+                        # 상한·하한끼리는 짝을 짓지 않는다: '최소 100 kPa 이상 200 kPa 이하'를 하한 구간으로
+                        # 묶으면 한계 검사(ISS-186)를 받지 못한다(상한·하한 구간의 한계 검사는 아직 없음).
+                        return second_state in _SPOKEN_RANGE_SECOND_STATES or (
+                            second_state == first_state and first_state not in ("상한", "하한"))
+
                     range_ids = {}
                     pair_index = 0
                     while pair_index + 1 < len(values):
                         first, second = values[pair_index:pair_index + 2]
-                        joined = re.fullmatch(
-                            r"\s*[~∼～–—-]\s*", section[first.end():second.start()]
-                        )
                         first_unit = self.normalize(1, first.group(2))[1]
                         second_unit = self.normalize(1, second.group(2))[1]
-                        if joined and nearest[pair_index] == nearest[pair_index + 1] and first_unit == second_unit:
+                        same = nearest[pair_index] == nearest[pair_index + 1] and first_unit == second_unit
+                        joined = same and (
+                            re.fullmatch(r"\s*[~∼～–—-]\s*", section[first.end():second.start()])
+                            or spoken_range(pair_index, first, second))
+                        if joined:
                             next_range_id += 1
                             range_ids[pair_index] = next_range_id
                             range_ids[pair_index + 1] = next_range_id
@@ -386,45 +487,11 @@ class NumericFactExtractor:
                             range_ids.get(i - 1) == range_ids[i]
                         )
                         if previous_is_range:
-                            context = facts[-1].context if facts else "운전값/범위"
+                            # Read this range's own first endpoint, never facts[-1]: that may be
+                            # another measurement when the first endpoint was dropped above.
+                            context = value_context(i - 1, values[i - 1], True)
                         else:
-                            next_label = min((label_start for label_start, _, _ in labels
-                                              if label_start >= match.end()), default=len(section))
-                            next_value = values[i + 1].start() if i + 1 < len(values) else len(section)
-                            # If a range follows, allow its second endpoint
-                            # but stop at the next *label* and measurement.
-                            suffix_end = min(next_label, next_value)
-                            if next_label < len(section):
-                                # A qualifier immediately preceding the next
-                                # measurement label belongs to that label.
-                                tail = section[match.end():next_label]
-                                for words in self.qualifier_groups.values():
-                                    for word in words:
-                                        found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
-                                        if found:
-                                            suffix_end = min(suffix_end, match.end() + found.start(1))
-                            if i + 1 < len(values) and next_value < next_label:
-                                # '하한 50 kPa 상한 150 kPa': a 상한/하한 word right before the next
-                                # value belongs to that value, not to this one.
-                                tail = section[match.end():next_value]
-                                for g in ("상한", "하한"):
-                                    for word in self.qualifier_groups.get(g, ()):
-                                        found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
-                                        if found:
-                                            suffix_end = min(suffix_end, match.end() + found.start(1))
-                            # The previous measurement is a hard left boundary.
-                            prior_end = values[i - 1].end() if i else 0
-                            prior_label_end = max((le for ls, le, _ in labels
-                                                   if ls < start and le <= start), default=0)
-                            clause_start = max(prior_end, prior_label_end if prior_end else 0)
-                            # '220 V, ±10%': the tolerance sits in the next clause.
-                            tolerance_follows = (
-                                i + 1 == len(values) and clause_index + 1 < len(clauses) and
-                                re.match(r"\s*±", clauses[clause_index + 1]) is not None)
-                            context = self._context(section, start, end, match.start(), match.end(),
-                                                    suffix_end=suffix_end, is_range=range_pair,
-                                                    clause_start=clause_start,
-                                                    tolerance_follows=tolerance_follows)
+                            context = value_context(i, match, range_pair)
                         facts.append(NumericFact(term, value, unit, context, range_ids.get(i)))
                         if labels:
                             has_explicit_fact = True
