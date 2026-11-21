@@ -4,17 +4,16 @@
 # 여러 번 실행해도 된다(이미 있는 것은 건너뛰고, 서버는 재시작한다).
 #
 # 사용 (Pod의 JupyterLab 터미널):
-#   bash runpod-demo-setup.sh                      # 공인 IP·외부 포트는 RunPod 환경변수에서 자동으로 읽음
-#   PUB_IP=1.2.3.4 EXT_PORT=12345 bash runpod-demo-setup.sh   # 자동 인식이 안 될 때 직접 지정
-#   BRANCH=main REPO_URL=https://github.com/ruugskc/Ten-Ten_On-Device_RAG.git bash runpod-demo-setup.sh
+#   git clone <저장소 URL> /workspace/app        # 코드는 먼저 직접 받아 둔다(비공개면 토큰 포함 URL)
+#   bash /workspace/app/deploy/server/scripts/runpod-demo-setup.sh   # 공인 IP·외부 포트는 RunPod 환경변수에서 자동으로 읽음
+#   PUB_IP=1.2.3.4 EXT_PORT=12345 bash /workspace/app/deploy/server/scripts/runpod-demo-setup.sh   # 자동 인식이 안 될 때 직접 지정
+# 이 스크립트는 코드를 내려받거나 갱신하지 않는다. 스크립트가 있는 저장소 폴더를 기준으로 동작한다.
 #
 # 끝나면 노트북 단말기에 필요한 값(고정 인증서, server_url)을 출력한다.
 set -euo pipefail
 
-REPO_URL="${REPO_URL:-https://github.com/ruugskc/Ten-Ten_On-Device_RAG.git}"
-BRANCH="${BRANCH:-main}"
 BASE="${BASE:-/workspace}"
-APP="$BASE/app"
+APP="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"   # 이 스크립트(deploy/server/scripts/) 기준 저장소 루트
 INTERNAL_PORT=8443
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:7b}"
 
@@ -42,13 +41,9 @@ if [ -n "$need_apt" ]; then
   apt-get update -y && apt-get install -y $need_apt
 fi
 
-step "2. 코드 ($BRANCH)"
+step "2. 코드 위치 ($APP)"
+# 코드는 이미 받아 둔 것을 쓴다. 실행 중에 pull/checkout으로 이 스크립트 파일이 바뀌지 않게 갱신하지 않는다.
 mkdir -p "$BASE"
-if [ -d "$APP/.git" ]; then
-  git -C "$APP" fetch origin "$BRANCH" && git -C "$APP" checkout "$BRANCH" && git -C "$APP" pull --ff-only origin "$BRANCH"
-else
-  git clone --branch "$BRANCH" "$REPO_URL" "$APP"
-fi
 cd "$APP"
 git log -1 --oneline
 
