@@ -724,8 +724,8 @@ class _FakeLlamaCpp:
         self.history: list = []  # llama_set_abort_callback에 넘긴 콜백(None이면 해제)
 
     @staticmethod
-    def ggml_abort_callback(func):
-        return func
+    def ggml_abort_callback(func=None):
+        return func  # 인자 없이 부르면 실제 라이브러리처럼 널 함수 포인터(여기서는 None)를 돌려준다
 
     def llama_set_abort_callback(self, ctx, callback, user_data):
         assert ctx == "CTX"
