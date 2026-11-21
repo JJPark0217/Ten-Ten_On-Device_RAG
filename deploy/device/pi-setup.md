@@ -122,6 +122,12 @@ App을 손으로 돌릴 때:
        ```xml
        <touch deviceName="(장치 이름)" mapToOutput="HDMI-A-1" mouseEmulation="yes" />
        ```
+     - **`mouseEmulation`을 `"no"`로 바꿉니다.** 화면 구성 도구는 `yes`로 만드는데, `yes`면 labwc가 터치를 마우스 클릭으로 바꿔 Chromium에 넘깁니다(`pointerType`이 `mouse`, `touchstart` 없음). 그러면 한 번에 손가락 하나만 인식해서 가상 키보드를 빠르게 치면 눌림이 버려지고(씹힘), 두 손가락 입력과 확대 막기(`--disable-pinch`)도 동작하지 않습니다. `no`로 바꾸면 진짜 터치 이벤트가 전달됩니다(11-21 확인: 반영 지연 90% 592ms → 80ms, 눌림 씹힘 없음, 두 키 동시 입력 정상).
+       ```xml
+       <touch deviceName="(장치 이름)" mapToOutput="HDMI-A-1" mouseEmulation="no" />
+       ```
+     - 파일을 고친 뒤 `kill -HUP $(pgrep -x labwc)`로 설정을 다시 읽히고, **Chromium을 다시 시작**합니다(키오스크는 `pkill chromium` 뒤 3초 안에 스크립트가 다시 엽니다). 이미 떠 있던 Chromium은 이전 설정으로 계속 동작할 수 있습니다. `labwc --reconfigure`는 `LABWC_PID` 환경 변수가 없는 셸에서는 실패합니다.
+     - 확인: 개발자 도구나 시험 페이지에서 누른 이벤트의 `pointerType`이 `touch`이고 `touchstart`가 오는지 봅니다. 장치에 `Capabilities: touch`가 있어도 이 값이 `yes`면 앱에는 마우스로 들어옵니다.
    - **방법 B (A로 안 맞을 때):** udev 규칙으로 터치 좌표를 직접 돌립니다. `/etc/udev/rules.d/99-touch-rotate.rules`:
      ```
      ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{LIBINPUT_CALIBRATION_MATRIX}="0 -1 1 1 0 0"
@@ -156,6 +162,7 @@ App을 손으로 돌릴 때:
   ```
 - ☐ 확인: 재부팅하면 로그인 없이 대화 화면이 전체 화면으로 뜹니다. 스크립트 로그는 위 줄대로 `/tmp/start-kiosk.log`에 덧붙습니다(브라우저 자체 출력은 남기지 않습니다).
 - ☐ 확인: 사용자 autostart 파일을 만든 뒤에도 시스템 autostart(`/etc/xdg/labwc/autostart`)가 함께 도는지 봅니다. 재부팅 뒤 `pgrep kanshi`가 나오지 않으면 2절의 화면 회전이 풀린 것이므로, 시스템 파일의 줄을 사용자 파일에 복사합니다(시스템 파일은 고치지 않습니다).
+  - **먼저 복사하지 않습니다.** Pi 5·Pi OS bookworm·labwc 0.8.4에서는 사용자 파일을 만들어도 시스템 파일이 **함께** 돕니다(11-21 확인). 시스템 줄(`wf-panel-pi`, `pcmanfm`, `kanshi`)을 미리 복사하면 작업표시줄이 2개 뜨고 `kanshi`가 2개 떠서 화면 회전을 서로 덮어쓸 수 있습니다. 사용자 파일에는 키오스크 한 줄만 넣고, 재부팅한 뒤 `pgrep -c wf-panel-pi`와 `pgrep -c kanshi`가 각각 1인지 봅니다(2 이상이면 복사한 줄을 지웁니다).
 - 같은 프로필로 스크립트가 두 번 돌지 않게 잠금(`flock`)을 겁니다. 이미 돌고 있으면 두 번째는 바로 끝납니다.
 
 스크립트가 넣는 Chromium 옵션:
@@ -180,6 +187,15 @@ App을 손으로 돌릴 때:
 - ☐ Raspberry Pi 설정(Raspberry Pi Configuration) → Display 탭 → On-screen keyboard를 끕니다(Disabled).
   - 또는 `sudo raspi-config` → Display Options에서 끕니다.
   - 메뉴 이름과 위치는 판에 따라 다를 수 있습니다.
+  - `raspi-config`의 선택지는 `S1 Always On`, `S2 Autodetect`(터치 장치가 있으면 켬), `S3 Always Off`입니다. 터치스크린이 있으면 S2는 켜지므로 **S3 Always Off**를 고릅니다. 한 줄로는 `sudo raspi-config nonint do_squeekboard S3`입니다. 끈 뒤 `pgrep squeekboard`가 비어 있어야 합니다.
+- ☐ 다른 OS 화면 키보드(`onboard`)도 떠 있지 않은지 봅니다. `pgrep onboard`가 비어 있어야 합니다. 데스크톱 이미지나 이전 설정에 따라 `onboard`가 자동으로 뜨는 Pi가 있습니다(11-21: `~/.config/autostart/onboard.desktop`과 `/etc/xdg/autostart/onboard-autostart.desktop` 두 곳에서 시작). 끄는 법:
+  ```sh
+  # 사용자가 만든 항목은 지우고, 시스템 항목은 같은 이름의 파일로 숨깁니다(시스템 파일은 고치지 않습니다).
+  rm -f ~/.config/autostart/onboard.desktop
+  printf '[Desktop Entry]\nType=Application\nName=Onboard\nHidden=true\n' > ~/.config/autostart/onboard-autostart.desktop
+  ```
+  - 그래도 뜨면 `sudo mv /etc/xdg/autostart/onboard-autostart.desktop /etc/xdg/autostart/onboard-autostart.desktop.disabled`로 시스템 항목을 직접 치웁니다(`raspi-config`가 squeekboard를 끄는 방식과 같습니다).
+- 화면 방식이 X11(Openbox·LXDE)인 Pi도 있습니다(`echo $XDG_SESSION_TYPE`이 `x11`, `raspi-config`의 Wayland 메뉴 `W1 X11`). 이 문서의 2·3절은 Wayland(labwc) 기준이라, X11에서는 터치 회전을 `xinput`으로 따로 하고(`xinput set-prop "<터치 장치 이름>" "Coordinate Transformation Matrix" …`) `--ozone-platform=wayland` 옵션이 붙지 않습니다. `~/.config/autostart/rotate-touch.desktop` 같은 X11용 `xinput` 스크립트는 Wayland로 바꾼 뒤에는 효과가 없으므로 지워도 됩니다.
 - ☐ 확인: 키오스크 화면에서 입력창을 누르면 우리 가상 키보드만 올라옵니다.
 
 ## 4. E-26 가상 키보드 실물 시험
@@ -188,20 +204,21 @@ R-18·R-19를 마친 Pi에서 합니다. 개발 시험은 헤드리스 브라우
 
 | 확인 | 기대 동작 | 결과 |
 |---|---|---|
-| 입력창 누르기 | 손가락을 뗀 뒤 키보드가 아래에서 올라오고, 화면을 밀어 올립니다(덮지 않음) | |
+| 입력창 누르기 | 손가락을 뗀 뒤 키보드가 아래에서 올라오고, 화면을 밀어 올립니다(덮지 않음) | ☑ 올라옴(11-21, 시험 페이지). 마지막 메시지 일부(16~19)가 가려졌으나 스크롤하면 보임. 시험 페이지에는 chat.js가 없어서이고 대화 화면은 확인 전(ISS-181) |
 | 키보드 밖 누르기 | 누른 버튼의 동작이 끝난 뒤 키보드가 내려갑니다 | |
 | 다른 입력창 누르기 | 키보드가 그쪽으로 옮겨 갑니다 | |
 | 대화 스크롤 | 키보드가 그대로 있습니다 | |
 | 길게 누르기 | 브라우저 메뉴가 뜨지 않습니다 | |
-| 두 손가락 겹쳐 누르기 | 두 키가 누른 순서대로 들어갑니다 | |
+| 두 손가락 겹쳐 누르기 | 두 키가 누른 순서대로 들어갑니다 | ☑ 두 키 동시 입력 정상(11-21, `mouseEmulation="no"` 뒤. `yes`에서는 불가) |
 | 두 번 누르기 | 화면이 확대되지 않습니다 | |
 | 키보드 위 옆으로 쓸기 | 뒤로 가기가 되지 않습니다(R-19 옵션) | |
-| 키 크기 | 모든 키 48px 이상, 손가락으로 오타 없이 누를 수 있습니다 | |
-| 한글 조합 | 받침 옮기기(닭 + ㅏ → 달가), 겹받침, 지우기가 맞게 됩니다(I-46) | |
-| OS 키보드 | squeekboard가 함께 뜨지 않습니다(R-19) | |
+| 키 크기 | 모든 키 48px 이상, 손가락으로 오타 없이 누를 수 있습니다 | ☑ 누르기 편함, OS 기본 키보드보다 낫다(11-21). 키 크기(px)는 재지 않음 |
+| 한글 조합 | 받침 옮기기(닭 + ㅏ → 달가), 겹받침, 지우기가 맞게 됩니다(I-46) | ☑ 정상(11-21, X11·Wayland 모두) |
+| OS 키보드 | squeekboard가 함께 뜨지 않습니다(R-19) | ☑ squeekboard·onboard 모두 안 뜸(11-21 재부팅 뒤, 3-2절 `S3`과 onboard 숨김) |
 
 - 같은 자리에서 OS 입력기(wvkbd + fcitx5-hangul)도 시험해 비교합니다(ISS-106). 쓰기로 하면 키오스크를 `ONDEVICE_RAG_KIOSK_IME=1`로 실행합니다(3-1).
-- 가상 키보드 PR(#15)은 이 시험 결과를 보고 머지 여부를 정합니다.
+- 두 손가락 벌리기: 확대되지 않습니다(`--disable-pinch`, 11-21 확인, 확대 배율 1.00 유지). 단, 2절 4번의 `mouseEmulation="no"`일 때만 의미가 있습니다(`yes`에서는 두 번째 손가락이 앱에 전달되지 않아 시험이 되지 않습니다).
+- 가상 키보드 PR(#15)은 11-21에 Pi 자동 시험을 거쳐 머지됐고, 이 표는 그 뒤 실물 터치로 확인한 결과입니다. 아직 칸이 빈 항목은 확인 전입니다. 입력창을 빠르게 두 번 눌러도 이상 입력이 들어가지 않는지(ISS-188)는 11-21 X11에서 확인했고 Wayland에서는 다시 보지 않았습니다.
 
 ## 5. 관련 이슈
 
