@@ -14,7 +14,7 @@ from ..domain.enums import (AbstainReason, FinalProcessingMode, OperatingMode,
                             ProcessedBy, ProcessingMode, QueryStatus, ConfidenceLevel)
 from ..domain.exceptions import GenerationCancelled
 from ..domain.objects import QueryContext, QueryResult
-from ..analysis.query_metadata_extractor import QueryMetadataExtractor
+from ..analysis.query_metadata_extractor import QueryMetadataExtractor, korean_device_in_texts
 from ..analysis.rule_loader import default_rules_path, load_rules, make_rule_components
 from ..analysis.risk_assessor import RiskAssessor
 from ..retrieval.permission_aware_retriever import PermissionAwareRetriever
@@ -207,16 +207,23 @@ class QueryPipeline:
     @staticmethod
     def _code_in_chunks(code, hits):
         text_code = unicodedata.normalize("NFC", code)
+        texts = [unicodedata.normalize("NFC", hit.text) for hit in hits]
+        # A Korean device name ('급수펌프 2호기') is compared by its name words, kind and number (ISS-194).
+        same_device = korean_device_in_texts(text_code, texts)
+        if same_device is not None:
+            return same_device
         pieces = re.findall(r"[A-Za-z가-힣]+|[0-9]+", text_code)
         if not pieces:
             return False
-        # Only a Latin letter or a digit next to the code ends it, on either side (ISS-194). Hangul
-        # before the code is a compound or prefix ('급수펌프 2호기', '제2호기 펌프', '경보AL05').
-        # QueryMetadataExtractor keeps a glued Hangul word in the code ('급수펌프 2호기'), so a
-        # different device ('진공펌프 2호기') is still not confirmed. '12호기'·'XAL05'·'AL050' stay rejected.
-        pattern = re.compile(r"(?<![A-Za-z0-9])" + r"[\s._-]*".join(map(re.escape, pieces)) +
+        # A Latin letter or a digit next to the code ends it, on either side ('XAL05', 'AL050', '12호기').
+        # Hangul before a Latin code is a compound ('경보AL05', ISS-194). A number-first Korean code
+        # ('2호기 펌프') takes only the ordinal prefix '제' ('제2호기 펌프').
+        lead = r"(?<![A-Za-z0-9])"
+        if pieces[0].isdigit() and re.search(r"[가-힣]", text_code):
+            lead += r"(?:(?<=제)|(?<![가-힣]))"
+        pattern = re.compile(lead + r"[\s._-]*".join(map(re.escape, pieces)) +
                              r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9])", re.IGNORECASE)
-        return any(pattern.search(unicodedata.normalize("NFC", hit.text)) for hit in hits)
+        return any(pattern.search(text) for text in texts)
 
     def _run_safe_path(self, ctx, scope, on_stage=None, cancel_requested=None):
         with self._stage(ctx, "expand_retrieve_2", on_stage, cancel_requested):
