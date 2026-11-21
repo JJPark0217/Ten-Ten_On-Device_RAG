@@ -322,13 +322,17 @@ class SqliteConnector:
             yield conn
 
 
-def open_device_database(paths: DevicePaths) -> None:
+def open_device_database(paths: DevicePaths, *, posix: bool | None = None) -> None:
     """2.3절 1단계: 폴더를 만들고 스키마를 적용한 뒤 DB 파일 권한을 600으로 둔다(T-04, 등록 비밀값·토큰이 들어 있다).
 
-    스키마는 CREATE … IF NOT EXISTS라 몇 번 적용해도 된다. Windows는 POSIX 권한이 없어 권한 설정을 건너뛴다."""
+    스키마는 CREATE … IF NOT EXISTS라 몇 번 적용해도 된다. Windows는 POSIX 권한이 없어 권한 설정을 건너뛴다.
+    posix는 권한을 걸지 정하는 값이고, 주지 않으면 지금 OS(os.name)를 따른다. 시험은 os.name을 바꾸는 대신 이 값을
+    넘겨 두 분기를 본다(os.name을 바꾸면 Python 3.11의 Path가 다른 OS의 경로를 만들려다 실패한다, ISS-190)."""
+    if posix is None:
+        posix = os.name == "posix"
     paths.create()
     initialize_database(paths.db, SCHEMA_PATH, timeout=DB_TIMEOUT_S)
-    if os.name == "posix":
+    if posix:
         for suffix in ("", "-wal", "-shm"):
             target = Path(str(paths.db) + suffix)
             if target.exists():
