@@ -9,8 +9,10 @@ _VERSION = re.compile(r"(?<![\w.])(?:v\s*|버전\s*|version\s*)(\d+(?:\.\d+)*)\b
 _VERSION_SUFFIX = re.compile(r"(?<!\d)(\d+(?:\.\d+)*)\s*판\b")
 # Alphanumeric tokens can be alarms, sensors or standards, not only models.
 _EQUIPMENT_ID = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z]{2,}[ _-]?\d+[A-Za-z0-9_-]*)(?![A-Za-z0-9_-])")
+# The Hangul word glued in front ('급수펌프 2호기', '진공펌프 2호기') is part of the device name: dropping it
+# would let the SAFE evidence check confirm '진공펌프 2호기' with a '급수펌프 2호기' document (ISS-194).
 _KOREAN_EQUIPMENT_ID = re.compile(
-    r"(?:펌프|모터|압축기|밸브)\s*\d+\s*(?:호기|호|번)|"
+    r"[가-힣]*(?:펌프|모터|압축기|밸브)\s*\d+\s*(?:호기|호|번)|"
     r"\d+\s*(?:호기|호|번)\s*(?:펌프|모터|압축기|밸브)"
 )
 # These prefixes describe voltage, ingress protection or a version, not a device ID.

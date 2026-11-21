@@ -80,6 +80,10 @@ def test_code_after_korean_compound_or_prefix_is_recognized(code, evidence):
 ])
 def test_code_after_korean_prefix_answers_in_complete_query_pipeline(question, evidence):
     """ISS-194: the question's own wording in the evidence must not abstain with NO_RESULT."""
+    assert _run(question, evidence).status is QueryStatus.ANSWERED
+
+
+def _run(question, evidence):
     class Store:
         def search_similar(self, vector, k, where, collection=None):
             return [replace(_chunk(1, "A", evidence, "PUMP-01"), similarity=0.95)]
@@ -87,8 +91,30 @@ def test_code_after_korean_prefix_answers_in_complete_query_pipeline(question, e
     with TemporaryDirectory() as folder:
         pipeline = QueryPipeline(embedder=FakeEmbedder(), vector_store=Store(),
                                  engine=FakeEngine(), log_writer=QueryLogWriter(folder))
-        outcome = pipeline.run(question, _scope())
-    assert outcome.status is QueryStatus.ANSWERED
+        return pipeline.run(question, _scope())
+
+
+@pytest.mark.parametrize("question,evidence", [
+    # 앞말만 다른 장비는 다른 장비다: 질문 코드가 앞말까지 담아('진공펌프 2호기') 다른 장비 근거로 답하지 않는다
+    ("진공펌프 2호기 정지 방법", "급수펌프 2호기는 정지 버튼을 3초간 누른다"),
+    ("급수펌프 2호기 정지 방법", "진공펌프 2호기는 정지 버튼을 3초간 누른다"),
+    ("안전밸브 1번 점검 방법", "체크밸브 1번은 매월 점검한다"),
+])
+def test_device_differing_only_in_the_glued_word_abstains(question, evidence):
+    outcome = _run(question, evidence)
+    assert outcome.status is QueryStatus.ABSTAINED
+    assert outcome.abstain.reason is AbstainReason.NO_RESULT
+
+
+@pytest.mark.parametrize("question,code", [
+    ("진공펌프 2호기 정지 방법", "진공펌프 2호기"),
+    ("급수펌프 2호기 압력", "급수펌프 2호기"),
+    ("펌프 2호기 압력", "펌프 2호기"),
+    ("제2호기 펌프 상태", "2호기 펌프"),
+])
+def test_question_code_keeps_the_glued_hangul_word(question, code):
+    from ondevice_rag.ragcore.analysis.query_metadata_extractor import QueryMetadataExtractor
+    assert QueryMetadataExtractor().extract(question).unknown_codes == (code,)
 
 
 def test_code_with_particle_in_evidence_answers_in_complete_query_pipeline():

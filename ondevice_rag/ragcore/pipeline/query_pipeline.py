@@ -211,9 +211,9 @@ class QueryPipeline:
         if not pieces:
             return False
         # Only a Latin letter or a digit next to the code ends it, on either side (ISS-194). Hangul
-        # before the code is a compound or prefix ('급수펌프 2호기', '제2호기 펌프', '경보AL05'):
-        # QueryMetadataExtractor already takes '펌프 2호기' out of '급수펌프 2호기', so the
-        # evidence check must accept the same text. '12호기'·'XAL05'·'AL050' stay rejected.
+        # before the code is a compound or prefix ('급수펌프 2호기', '제2호기 펌프', '경보AL05').
+        # QueryMetadataExtractor keeps a glued Hangul word in the code ('급수펌프 2호기'), so a
+        # different device ('진공펌프 2호기') is still not confirmed. '12호기'·'XAL05'·'AL050' stay rejected.
         pattern = re.compile(r"(?<![A-Za-z0-9])" + r"[\s._-]*".join(map(re.escape, pieces)) +
                              r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9])", re.IGNORECASE)
         return any(pattern.search(unicodedata.normalize("NFC", hit.text)) for hit in hits)
