@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import itertools
 import logging
 import sys
@@ -716,6 +717,9 @@ def test_count_tokens_does_not_wait_for_generation_lock():
 
 # ---------------------------------------------------------------- ISS-002 프롬프트 처리 중 취소
 
+_NULL_ABORT_CALLBACK = object()  # 실제 라이브러리의 ggml_abort_callback()(널 함수 포인터) 흉내
+
+
 class _FakeLlamaCpp:
     """llama_cpp 모듈의 중단 콜백 API 흉내. ggml_abort_callback은 ctypes 대신 그대로 돌려준다."""
 
@@ -724,11 +728,15 @@ class _FakeLlamaCpp:
         self.history: list = []  # llama_set_abort_callback에 넘긴 콜백(None이면 해제)
 
     @staticmethod
-    def ggml_abort_callback(func):
-        return func
+    def ggml_abort_callback(func=_NULL_ABORT_CALLBACK):
+        return func  # 인자 없이 부르면 실제 라이브러리처럼 널 함수 포인터를 돌려준다
 
     def llama_set_abort_callback(self, ctx, callback, user_data):
         assert ctx == "CTX"
+        if callback is None:
+            # 실제 0.3.36의 argtypes는 None을 받지 않는다(ctypes.ArgumentError). 가짜가 받아 주면 놓친다(ISS-196)
+            raise ctypes.ArgumentError("argument 2: TypeError: expected CFunctionType instance instead of NoneType")
+        callback = None if callback is _NULL_ABORT_CALLBACK else callback
         self.installed = callback
         self.history.append(callback)
 
@@ -913,3 +921,29 @@ def test_missing_ctx_warning_is_logged_once_per_engine(caplog):
     msgs = [r for r in caplog.records if "llama_context" in r.getMessage()]
     assert len(msgs) == 1
     assert lib.history == []  # 콜백은 걸지 않는다
+
+
+def test_abort_hook_values_pass_real_llama_cpp_argtypes():
+    # ISS-196: 가짜만 쓰면 실제 ctypes 시그니처를 놓친다. 모델 없이, 엔진이 걸고 푸는 값을
+    # 실제 llama_cpp의 llama_set_abort_callback.argtypes로 검사한다(None이면 여기서 TypeError)
+    real = pytest.importorskip("llama_cpp")
+    argtypes = getattr(real.llama_set_abort_callback, "argtypes", None)
+    if not argtypes or len(argtypes) < 2:
+        pytest.skip("이 llama_cpp 판에는 llama_set_abort_callback.argtypes가 없습니다")
+
+    class _CheckingLlamaCpp(_FakeLlamaCpp):
+        ggml_abort_callback = staticmethod(real.ggml_abort_callback)
+
+        def llama_set_abort_callback(self, ctx, callback, user_data):
+            assert ctx == "CTX"
+            argtypes[1].from_param(callback)  # 실제 라이브러리가 거절하는 값이면 오류
+            self.installed = callback if callback else None  # 널 함수 포인터는 거짓
+            self.history.append(self.installed)
+
+    lib = _CheckingLlamaCpp()
+    llama = _PromptFakeLlama(lib, nodes=3)
+    engine = _prompt_engine(llama, lib, cancel_requested=lambda: False)
+    assert engine.generate("p", OPTIONS).text
+    assert lib.history[0] is not None and lib.history[-1] is None  # 걸었다가 널 포인터로 풀었다
+    with pytest.raises(TypeError):
+        argtypes[1].from_param(None)  # 예전 코드가 넘기던 값은 실제로 거절된다

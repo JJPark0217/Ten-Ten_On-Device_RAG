@@ -1,6 +1,6 @@
 # Raspberry Pi 5 단말기 구성 절차 (초안)
 
-> **초안입니다.** Pi 5와 7인치 화면 실물이 오기 전에 썼습니다. 명령, 설정 파일 위치, 회전 방향은 실물에서 확인한 뒤 고칩니다. 확인한 단계는 ☐를 ☑로 바꾸고, 다르게 한 것은 그 자리에 적습니다.
+> **초안입니다.** Pi 5와 7인치 화면 실물이 오기 전에 썼습니다. 명령, 설정 파일 위치, 회전 방향은 실물에서 확인한 뒤 고칩니다. 확인한 단계는 ☐를 ☑로 바꾸고, 다르게 한 것은 그 자리에 적습니다. 실물 확인은 11-17에 0절(기준 환경), 1절 기본 패키지, 2절(R-18 화면 회전·터치 위치)을 했고, 11-21에 2절 4번 터치 설정(`mouseEmulation`)과 4절 가상 키보드 시험(E-26)을 했습니다. 3절에도 11-21에 확인한 내용을 본문에 적었습니다. 모델 받기, 가상 환경, 서비스 등록 등은 아직 확인 전입니다.
 
 | 항목 | 내용 |
 |---|---|
@@ -15,7 +15,7 @@
 - 7인치 IPS 터치스크린 1024×600. 화면은 HDMI, 터치는 USB로 연결합니다. 세로(600×1024)로 씁니다.
 - Python 3.11 (설계서 기준)
   - Python 3.11이 기본으로 들어 있는 판은 Bookworm(Debian 12)입니다. 그 뒤 판(Trixie)은 3.13입니다.
-  - 어느 판을 쓸지는 실물을 준비할 때 정합니다.
+  - ☑ 실물 확인(11-17): Raspberry Pi OS(Debian 12 Bookworm), Python 3.11.2, aarch64(64비트), 화면 관리자 labwc(`XDG_CURRENT_DESKTOP=labwc:wlroots`). 설계서 기준(Python 3.11)과 같아서 패키지 판을 따로 맞추지 않습니다.
 - 화면 관리자(compositor)는 판과 업데이트에 따라 labwc 또는 Wayfire입니다. 아래 R-18 절차는 labwc 기준입니다.
   - 확인 명령: `echo $XDG_CURRENT_DESKTOP`, `ps -e | grep -E 'labwc|wayfire'`
 
@@ -24,9 +24,17 @@
 자세한 순서는 실물에서 채웁니다. 설치 위치(프로그램, `var/`, `models/`, `certs/`)는 [deploy/README.md](../README.md) 2절과 맞춥니다.
 
 - ☐ Raspberry Pi Imager로 OS를 설치하고, 데스크톱 자동 로그인을 켭니다. 키오스크 화면이 로그인 없이 떠야 합니다.
+- ☑ 기본 패키지를 설치합니다(11-17). cmake와 컴파일러는 llama-cpp-python을 Pi에서 빌드하게 될 때 필요합니다.
+  ```sh
+  sudo apt install -y python3-venv python3-dev build-essential cmake git
+  ```
 - ☐ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 설치합니다.
 - ☐ llama-cpp-python을 빌드합니다. 폐쇄망에 설치한다면 인터넷이 되는 곳에서 aarch64 wheel을 미리 만들어 옮깁니다(ISS-100).
-- ☐ 모델 파일을 `models/` 아래에 둡니다.
+- ☐ 모델 파일을 `models/` 아래에 둡니다(아래 1-2).
+- ☐ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다).
+  ```sh
+  ONDEVICE_RAG_TEST_GGUF=<GGUF 경로> .venv/bin/python -m pytest dev/tests/ragcore/test_llama_cpp_engine_real.py -v
+  ```
 - ☐ 시계: Pi 5의 RTC는 배터리가 없으면 전원을 끈 동안 멈춥니다. 내부망 NTP 서버나 RTC 배터리 중 하나를 정합니다(ISS-131). 오래된 DB 경고 기간 계산이 이 시계를 씁니다.
 - ☐ 단말기 App을 systemd 서비스로 등록합니다(아래 1-1).
 - ☐ 아래 R-18 → R-19 순서로 화면을 맞춘 뒤 E-26을 합니다.
@@ -92,9 +100,50 @@ App을 손으로 돌릴 때:
   - 시연이 끝나면 덮어쓰기를 지우고 다시 시작합니다: `sudo systemctl revert ondevice-rag-device`, `sudo systemctl restart ondevice-rag-device`
 - 개발 PC 시험: `dev/tests/device/test_device_systemd_unit.py`가 서비스 파일의 실행 명령, 계정, 다시 띄우기 설정, 폐쇄망 설정, 주석 형식, 이 문서·키오스크 스크립트와의 경로 일치를 확인합니다. 실제 systemd에서 도는지는 Pi에서 위 4·5번으로 확인합니다.
 
+### 1-2. 단말기 모델 파일
+
+모델 파일은 저장소에 넣지 않습니다(`.gitignore`의 `models/`, GitHub는 100MB가 넘는 파일을 받지 않음). 아래 목록대로 받아 `/opt/ondevice-rag/models/` 아래에 둡니다. 위치는 `config/config.local.yaml`의 `models.*_path`가 가리킵니다(`config/config.local.example.yaml` 기본값과 같음).
+
+| 용도 | 받는 곳 | 둘 곳(`models.*_path`) | 크기 | 라이선스 |
+|---|---|---|---|---|
+| 단말기 sLLM(C-30) | Hugging Face `Qwen/Qwen2.5-1.5B-Instruct-GGUF`의 `qwen2.5-1.5b-instruct-q4_k_m.gguf` 한 파일 | `models/llm/` (`device_llm_path`. 폴더에는 `.gguf` 파일 하나만 둔다) | 1,117,320,736바이트(약 1.1GB) | Apache-2.0 |
+| 임베딩(C-25, 서버와 같은 모델) | Hugging Face `intfloat/multilingual-e5-small`의 아래 파일들 | `models/embedding/` (`embedding_path`) | 가중치 `model.safetensors` 470,641,600바이트, 나머지 약 22MB | MIT |
+| 위험도 분류기(C-34, 선택) | 받는 것이 아니라 학습해서 만든다(E-04, `dev/scripts/train_risk_classifier.py`) | `models/risk_classifier/` (`risk_classifier_path`) | — | — |
+
+- 확인한 판(revision): Qwen GGUF `91cad51170dc346986eccefdc2dd33a9da36ead9`, e5-small `614241f622f53c4eeff9890bdc4f31cfecc418b3`(11-17 기준). 같은 판을 받으면 아래 SHA-256과 같아야 합니다.
+  - `qwen2.5-1.5b-instruct-q4_k_m.gguf`: `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`
+  - e5-small `model.safetensors`: `1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477`
+- e5-small에서 받을 파일: `config.json`, `model.safetensors`, `modules.json`, `sentence_bert_config.json`, `1_Pooling/config.json`, `sentencepiece.bpe.model`, `special_tokens_map.json`, `tokenizer.json`, `tokenizer_config.json`. `onnx/`, `openvino/`, `pytorch_model.bin`(같은 가중치의 다른 형식)은 받지 않습니다.
+- 위험도 분류기 파일이 없으면 키워드 규칙만으로 위험도를 판정하고 시작은 멈추지 않습니다(설계 4.5절). 분류기는 위 임베딩 모델로 학습한 것이어야 합니다(다르면 시작할 때 '분류기 없음'으로 다룸).
+- 설정의 모델 이름(`config/config.yaml`의 `models.device_llm: qwen2.5-1.5b-instruct-q4_k_m`, `models.embedding: multilingual-e5-small`)은 바꾸지 않습니다. 임베딩 모델 이름은 서버와 같아야 동기화 계획이 맞습니다.
+- 서버의 Ollama 모델(주 모델·앙상블)은 서버 쪽 설치에서 다루며 이 문서의 범위가 아닙니다.
+
+받기(인터넷이 되는 곳에서. 가상 환경의 `huggingface_hub`는 sentence-transformers와 함께 설치됨):
+
+```sh
+cd /opt/ondevice-rag
+.venv/bin/python - <<'PY'
+from huggingface_hub import hf_hub_download, snapshot_download
+hf_hub_download("Qwen/Qwen2.5-1.5B-Instruct-GGUF", "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                revision="91cad51170dc346986eccefdc2dd33a9da36ead9", local_dir="models/llm")
+snapshot_download("intfloat/multilingual-e5-small", revision="614241f622f53c4eeff9890bdc4f31cfecc418b3",
+                  local_dir="models/embedding",
+                  allow_patterns=["config.json", "model.safetensors", "modules.json", "sentence_bert_config.json",
+                                  "1_Pooling/config.json", "sentencepiece.bpe.model", "special_tokens_map.json",
+                                  "tokenizer.json", "tokenizer_config.json"])
+PY
+sha256sum models/llm/qwen2.5-1.5b-instruct-q4_k_m.gguf models/embedding/model.safetensors
+```
+
+- ☐ 확인: 두 SHA-256이 위 값과 같습니다.
+- ☐ 확인: `models/llm/`에 `.gguf` 파일이 하나만 있고(내려받기가 남긴 `.cache/` 폴더는 지워도 됨), `models/embedding/`에 위 9개 파일이 있습니다.
+- 폐쇄망 설치(R-07)에서는 인터넷이 되는 곳에서 같은 명령으로 받은 `models/` 폴더를 그대로 옮깁니다.
+
 ## 2. R-18 화면·터치 세로 구성
 
 화면만 돌리면 터치 좌표는 가로 그대로라서, 누른 곳과 반응하는 곳이 어긋납니다. 화면과 터치를 함께 돌려야 합니다.
+
+실물 결과(11-17): 터미널 없이 데스크톱의 화면 설정 도구만으로 됐습니다(3번). 1·2번 명령은 방향을 시험해 볼 때만 씁니다.
 
 1. ☐ 화면 출력 이름을 확인합니다.
    ```sh
@@ -105,13 +154,15 @@ App을 손으로 돌릴 때:
    wlr-randr --output HDMI-A-1 --transform 90    # 반대 방향이면 270
    ```
    - 90과 270 중 어느 쪽인지는 거치대에 화면을 세운 방향(케이블 쪽)에 따라 정합니다.
-3. ☐ 회전을 고정합니다.
+3. ☑ 회전을 고정합니다.
    - 방법: 데스크톱의 화면 구성(Screen Configuration) 도구에서 해당 출력의 방향(Orientation)을 바꾸고 적용합니다.
+   - 11-17: 기본 가로 화면에서 방향을 '오른쪽'(시계 방향 90°)으로 바꾸고 적용했습니다.
    - 확인할 것: labwc에서는 이 값이 `~/.config/kanshi/config`에 다음처럼 저장되는지 봅니다.
      ```
      output HDMI-A-1 mode 1024x600 transform 90
      ```
-4. ☐ 터치를 화면에 묶습니다. 아래 둘 중 **하나만** 씁니다. 둘을 함께 쓰면 두 번 돌아갑니다.
+4. ☑ 터치를 화면에 묶습니다. 아래 둘 중 **하나만** 씁니다. 둘을 함께 쓰면 두 번 돌아갑니다.
+   - 11-17: 화면을 돌린 뒤 터치 위치가 맞았습니다. 방법 B는 쓰지 않았습니다. 이때는 위치만 봤고, 앱에 들어가는 이벤트 종류는 11-21에 확인해서 방법 A에 `mouseEmulation="no"` 설정을 추가했습니다(아래).
    - 먼저 터치 장치 이름을 확인합니다.
      ```sh
      sudo apt install libinput-tools
@@ -135,11 +186,13 @@ App을 손으로 돌릴 때:
      - 화면을 시계 방향 90°로 돌렸으면 `0 -1 1 1 0 0`, 270°로 돌렸으면 `0 1 0 -1 0 1`을 씁니다(libinput 회전 행렬).
      - 적용한 뒤 재부팅합니다.
 5. ☐ (선택) 부팅 중 콘솔 글자도 세로로 보이게 하려면 `/boot/firmware/cmdline.txt` 한 줄 끝에 다음을 덧붙입니다. 데스크톱 화면에는 영향이 없습니다.
+   - 11-17: 이 설정 없이 재부팅하면 처음 부팅 화면만 가로로 나오고, 바로 뒤 바탕화면은 세로로 나옵니다.
    ```
    video=HDMI-A-1:1024x600@60,rotate=90
    ```
 6. ☐ 거치대가 세로로 세워지는지 확인합니다.
-7. ☐ 확인: 재부팅한 뒤 화면 네 모서리와 가운데를 눌러, 누른 곳에서 반응하는지 봅니다.
+7. ☑ 확인: 재부팅한 뒤 화면 네 모서리와 가운데를 눌러, 누른 곳에서 반응하는지 봅니다.
+   - 11-17: 재부팅한 뒤에도 바탕화면이 세로로 유지되고 터치 위치도 맞는 것을 확인했습니다.
 
 ## 3. R-14·R-19 키오스크 실행·OS 화면 키보드
 
