@@ -41,7 +41,7 @@ def test_real_generation_is_repeatable():
     first = engine.generate(PROMPT, OPTIONS)
     second = engine.generate(PROMPT, OPTIONS)
     assert first.text
-    assert first.text == second.text  # temperature 0이면 같은 입력에 같은 답(NFR-05)
+    assert first.text == second.text  # temperature 0이면 같은 입력에 같은 답(NFR-10 재현성)
     assert first.elapsed_ms > 0
 
 

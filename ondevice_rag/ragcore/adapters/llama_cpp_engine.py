@@ -253,10 +253,14 @@ class LlamaCppEngine:
         return True
 
     def _remove_abort_hook(self) -> None:
-        """콜백을 푼다. 객체(self._abort_callback)는 그대로 붙잡아 둔다."""
+        """콜백을 푼다. 객체(self._abort_callback)는 그대로 붙잡아 둔다.
+
+        llama-cpp-python 0.3.36의 argtypes는 두 번째 인자로 None이 아니라 CFunctionType을 받는다(None이면
+        ctypes.ArgumentError). 인자 없이 만든 ggml_abort_callback()이 널 함수 포인터라 이것으로 푼다.
+        """
         ctx = self._abort_ctx()
         if ctx is not None:
-            self._llama_cpp.llama_set_abort_callback(ctx, None, None)
+            self._llama_cpp.llama_set_abort_callback(ctx, self._llama_cpp.ggml_abort_callback(), None)
 
     def _on_abort_check(self, _user_data: Any = None) -> bool:
         """llama.cpp 중단 콜백(ISS-002 ②). 그래프 노드마다 불리므로 가볍게 Event 읽기만 하고, 예외는 밖으로 내지 않는다.

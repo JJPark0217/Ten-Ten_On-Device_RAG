@@ -31,6 +31,10 @@
 - ☐ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 설치합니다.
 - ☐ llama-cpp-python을 빌드합니다. 폐쇄망에 설치한다면 인터넷이 되는 곳에서 aarch64 wheel을 미리 만들어 옮깁니다(ISS-100).
 - ☐ 모델 파일을 `models/` 아래에 둡니다(아래 1-2).
+- ☐ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다).
+  ```sh
+  ONDEVICE_RAG_TEST_GGUF=<GGUF 경로> .venv/bin/python -m pytest dev/tests/ragcore/test_llama_cpp_engine_real.py -v
+  ```
 - ☐ 시계: Pi 5의 RTC는 배터리가 없으면 전원을 끈 동안 멈춥니다. 내부망 NTP 서버나 RTC 배터리 중 하나를 정합니다(ISS-131). 오래된 DB 경고 기간 계산이 이 시계를 씁니다.
 - ☐ 단말기 App을 systemd 서비스로 등록합니다(아래 1-1).
 - ☐ 아래 R-18 → R-19 순서로 화면을 맞춘 뒤 E-26을 합니다.
