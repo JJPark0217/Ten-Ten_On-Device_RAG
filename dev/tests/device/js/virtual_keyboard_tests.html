@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=600, initial-scale=1">
+  <title>가상 키보드 시험</title>
+  <link rel="stylesheet" href="../../../../ondevice_rag/device/ui/static/keyboard.css">
+  <style>
+    /* 시험은 키 좌표를 바로 읽으므로 키보드가 올라오는 전환 효과를 끈다 */
+    .vk-panel { transition: none !important; }
+  </style>
+</head>
+<body>
+  <form id="f">
+    <label id="qlabel" for="q">질문</label>
+    <input id="q" type="text" placeholder="질문을 입력하세요">
+    <textarea id="t"></textarea>
+    <input id="n" type="number">
+    <input id="tel" type="tel">
+    <input id="pw" type="password">
+    <input id="off" type="text" data-vk="off">
+    <button id="other" type="button">다른 버튼</button>
+    <button id="stopper" type="button">전파를 막는 버튼</button>
+  </form>
+  <div id="blank" style="height: 120px">빈 곳</div>
+  <pre id="vk-test-result">running</pre>
+  <script src="../../../../ondevice_rag/device/ui/static/hangul.js"></script>
+  <script src="../../../../ondevice_rag/device/ui/static/keyboard.js"></script>
+  <script src="virtual_keyboard_tests.js"></script>
+</body>
+</html>

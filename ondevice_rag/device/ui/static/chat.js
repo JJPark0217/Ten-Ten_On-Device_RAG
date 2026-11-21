@@ -21,6 +21,7 @@
   // 요청 하나의 제한 시간. 127.0.0.1이라 보통 바로 오지만, 서버가 DB 쓰기 잠금을 기다리는 시간(busy_timeout 10초,
   // ragcore/database.py)보다 길게 둔다. 짧으면 서버는 바꿨는데 화면은 실패로 알리는 일이 생긴다
   const REQUEST_TIMEOUT_MS = 15000;
+  const BOTTOM_SLACK_PX = 8;        // 대화 맨 아래에서 이만큼 안이면 맨 아래를 보는 중으로 친다(손가락 스크롤이 몇 px 덜 갈 수 있다)
 
   const MODE_CLASS = { INTERNAL: "net", OFFLINE: "off", OFFLINE_LOCKED: "off" };
   const MODE_ICON = { INTERNAL: "ic-wifi", OFFLINE: "ic-wifioff", OFFLINE_LOCKED: "ic-lock" };
@@ -126,6 +127,8 @@
       this.statusAgain = false;
       this.stopped = true;
       this.events = null;
+      this.chatResize = null;      // 대화 영역 크기를 지켜보는 ResizeObserver
+      this.chatHeight = 0;         // 마지막으로 본 대화 영역 높이
       const byId = (id) => root.querySelector("#" + id);
       this.el = {
         head: root.querySelector(".head"),
@@ -158,6 +161,14 @@
       on(this.el.sheet, "click", (e) => {
         if (e.target === this.el.sheet) this.closeSheet();   // 어두운 바깥을 누르면 닫는다
       });
+      // 가상 키보드가 올라오거나 안내 줄이 생겨 대화 영역이 줄면, 맨 아래를 보던 중이었으면 맨 아래를 그대로 보여 준다(ISS-187).
+      // 키보드는 0.22초 동안 조금씩 올라오므로 줄어들 때마다 '줄기 직전 높이로 보면 맨 아래였는가'로 정한다.
+      // scroll 이벤트로 정하면 맨 아래로 맞춘 뒤 이벤트가 올 때쯤 영역이 더 줄어 있어 '맨 아래 아님'으로 잘못 보게 된다
+      this.chatHeight = this.el.chat.clientHeight;
+      if (typeof ResizeObserver === "function") {
+        this.chatResize = new ResizeObserver(() => this._keepBottomOnShrink());
+        this.chatResize.observe(this.el.chat);
+      }
       this._renderInput();
       this.refreshStatus();
     }
@@ -169,6 +180,8 @@
       this.statusTimer = this.jobTimer = null;
       if (this.events) this.events.abort();
       this.events = null;
+      if (this.chatResize) this.chatResize.disconnect();
+      this.chatResize = null;
     }
 
     // ------------------------------------------------------------ 위쪽 상태 표시 (I-36)
@@ -759,6 +772,14 @@
 
     _scrollToEnd() {
       this.el.chat.scrollTop = this.el.chat.scrollHeight;
+    }
+
+    _keepBottomOnShrink() {
+      const c = this.el.chat;
+      const before = this.chatHeight;
+      this.chatHeight = c.clientHeight;
+      // 커질 때는 브라우저가 스크롤 위치를 알아서 당기므로 줄 때만 본다. 위로 올려 읽던 중이면 그 자리를 둔다
+      if (c.clientHeight < before && c.scrollHeight - c.scrollTop - before <= BOTTOM_SLACK_PX) this._scrollToEnd();
     }
   }
 

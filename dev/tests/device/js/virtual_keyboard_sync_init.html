@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{#
+  실제 base.html을 쓰는 시험 화면. test_virtual_keyboard.py가 이 템플릿을 렌더링해 헤드리스 브라우저로 연다.
+  base.html의 순서(.vk-page → hangul.js → keyboard.js → scripts 블록)가 틀어지면 결과가 달라진다.
+#}
+{% block title %}가상 키보드 즉시 생성 시험{% endblock %}
+{% block content %}<input id="q" type="text">{% endblock %}
+{% block scripts %}
+  <script>
+    // {% raw %}{% block scripts %}{% endraw %} 자리: 여기서 바로 instance를 쓸 수 있어야 한다
+    const vk = window.OndeviceKeyboard && window.OndeviceKeyboard.instance;
+    const result = {
+      instanceDuringParse: Boolean(vk),
+      panelInBody: Boolean(vk) && vk.panel.parentNode === document.body,
+      wrappedOnce: document.querySelectorAll(".vk-page").length === 1,
+      contentInPage: document.getElementById("q").closest(".vk-page") !== null,
+    };
+    document.body.insertAdjacentHTML("beforeend", "<div id='late'>나중에 붙은 요소</div>");
+    window.addEventListener("load", () => {
+      const late = document.getElementById("late").getBoundingClientRect();
+      result.lateAbovePanel = Boolean(vk) && late.bottom <= vk.panel.getBoundingClientRect().top + 0.5; // order로 키보드가 여전히 맨 아래
+      const box = document.createElement("pre");
+      box.id = "vk-test-result";
+      box.textContent = JSON.stringify(result);
+      (document.querySelector(".vk-page") || document.body).appendChild(box);
+    });
+  </script>
+{% endblock %}

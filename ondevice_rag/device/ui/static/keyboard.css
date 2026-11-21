@@ -1,0 +1,131 @@
+/*
+ * 단말기 가상 키보드(keyboard.js). 7인치 세로 화면(600×1024)에서 키 폭은 약 54px, 높이 약 57px이다.
+ * 모든 키는 장갑을 낀 손으로도 누를 수 있게 48px 이상으로 둔다(I-40).
+ *
+ * 화면 구조: body.vk-host는 세로 flex다. .vk-page(화면 내용)가 남은 높이를 쓰고, .vk-panel(키보드)은
+ * 높이 0에서 --vk-height까지 늘어난다. 그래서 키보드가 올라오면 화면 내용이 그만큼 위로 밀린다.
+ * 키보드는 order로 맨 아래, z-index로 맨 위층에 둔다. 나중에 body에 붙는 요소가 키보드 아래로 가거나
+ * position: fixed 요소가 키를 가리지 않게 하기 위해서다.
+ */
+:root {
+  --vk-height: 264px;
+  --vk-gap: 6px;
+  --vk-panel-bg: #d9d8d3;
+  --vk-key-bg: #ffffff;
+  --vk-key-fn-bg: #b4b2a9;
+  --vk-key-pressed-bg: #c9c8c2;
+  --vk-key-text: #1f1e1c;
+  --vk-key-on-bg: #e6f1fb;
+  --vk-key-on-text: #185fa5;
+}
+
+html.vk-host,
+body.vk-host {
+  height: 100%;
+  margin: 0;
+}
+
+body.vk-host {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 키보드 위를 빠르게 쓸면 브라우저가 '뒤로 가기'를 해서 키오스크 화면을 벗어날 수 있었다.
+   키오스크 실행 옵션(start-kiosk.sh)에도 --overscroll-history-navigation=0을 넣는다 */
+html.vk-host,
+body.vk-host {
+  overscroll-behavior: none;
+}
+
+.vk-page {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.vk-panel {
+  position: relative;
+  z-index: 10000;
+  order: 1;
+  flex: none;
+  height: 0;
+  touch-action: none; /* 키보드 위에서는 스크롤·확대·쓸기 동작을 하지 않는다 */
+  overflow: hidden;
+  background: var(--vk-panel-bg);
+  transition: height 0.22s ease-out;
+}
+
+.vk-panel.vk-open {
+  height: var(--vk-height);
+}
+
+/* 키는 패널 위쪽에 붙어 있어서, 패널이 자라면 키보드가 아래에서 밀려 올라오는 것처럼 보인다 */
+.vk-keys {
+  box-sizing: border-box;
+  height: var(--vk-height);
+  padding: 8px 5px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--vk-gap);
+}
+
+.vk-row {
+  flex: 1 1 0;
+  display: flex;
+  gap: var(--vk-gap);
+}
+
+/* 키는 포커스를 받지 않도록 div(role="button")다 */
+.vk-key {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 48px;
+  padding: 0;
+  border: none;
+  cursor: default;
+  border-radius: 8px;
+  background: var(--vk-key-bg);
+  color: var(--vk-key-text);
+  font: inherit;
+  font-size: 22px;
+  line-height: 1;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.vk-key.vk-fn {
+  flex-grow: 1.5;
+  background: var(--vk-key-fn-bg);
+  font-size: 17px;
+}
+
+.vk-key.vk-space {
+  flex-grow: 5;
+}
+
+.vk-key.vk-pressed {
+  background: var(--vk-key-pressed-bg);
+}
+
+.vk-key.vk-on {
+  background: var(--vk-key-on-bg);
+  color: var(--vk-key-on-text);
+}
+
+.vk-key.vk-lock {
+  text-decoration: underline;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vk-panel {
+    transition: none;
+  }
+}

@@ -4,17 +4,29 @@
   title·head·content·scripts 블록을 채운다. 화면은 7인치 터치스크린을 세로(600×1024)로 쓴다.
   url_for가 동작하려면 단말기 앱(FastAPI 객체)에 StaticFiles를 name="static"으로 마운트하고(APIRouter에
   마운트하면 include_router 때 빠진다), 템플릿 응답에 request를 넘긴다.
+
+  가상 키보드(ISS-101): 화면 내용은 .vk-page 안에 들어가고, 가상 키보드(keyboard.js)가 body 맨 아래에 붙는다.
+  키보드가 올라오면 .vk-page 높이가 줄어 화면이 위로 밀린다.
+  팝업처럼 화면 위에 띄우는 요소는 .vk-page 안에 position: absolute로 둔다(키보드와 함께 밀린다).
+  html·body의 vk-host는 처음부터 넣는다. 스크립트가 늦거나 실패해도 .vk-page가 화면 높이에 맞고 스크롤된다.
+  그래서 화면 CSS·스크립트는 .vk-page를 스크롤 영역으로 보고, body 스크롤이나 position: fixed에 기대지 않는다.
+  keyboard.js는 .vk-page 뒤에서 읽혀 바로 만들어지므로, {% block scripts %}에서 OndeviceKeyboard.instance를 쓸 수 있다.
 #}
-<html lang="ko">
+<html lang="ko" class="vk-host">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}On-Device RAG{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', path='/style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', path='/keyboard.css') }}">
   {% block head %}{% endblock %}
 </head>
-<body>
-  {% block content %}{% endblock %}
+<body class="vk-host">
+  <div class="vk-page">
+    {% block content %}{% endblock %}
+  </div>
+  <script src="{{ url_for('static', path='/hangul.js') }}"></script>
+  <script src="{{ url_for('static', path='/keyboard.js') }}"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

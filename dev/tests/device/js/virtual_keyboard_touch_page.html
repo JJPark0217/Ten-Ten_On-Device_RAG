@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko" class="vk-host">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>가상 키보드 터치 시험</title>
+  <link rel="stylesheet" href="../../../../ondevice_rag/device/ui/static/keyboard.css">
+  <style>
+    /* 대화 화면처럼: 위에 머리, 가운데 스크롤되는 대화, 맨 아래 입력창 */
+    body { font-family: sans-serif; }
+    .app { height: 100%; display: flex; flex-direction: column; }
+    .head { flex: none; height: 64px; display: flex; align-items: center; gap: 12px; padding: 0 12px; }
+    #dis { width: 120px; height: 48px; }
+    #chat { flex: 1; min-height: 0; overflow: auto; padding: 0 12px; }
+    .msg { height: 72px; margin: 8px 0; background: #eee; }
+    #f { flex: none; display: flex; gap: 8px; padding: 10px 12px; }
+    #q { flex: 1; height: 56px; font-size: 18px; }
+    #send { width: 64px; height: 56px; }
+  </style>
+</head>
+<body class="vk-host">
+  <div class="vk-page">
+    <div class="app">
+      <div class="head"><span id="title">시험</span><button id="dis" type="button" disabled>비활성</button></div>
+      <div id="chat"></div>
+      <form id="f"><input id="q" type="text"><button id="send" type="submit">보내기</button></form>
+    </div>
+  </div>
+  <script src="../../../../ondevice_rag/device/ui/static/hangul.js"></script>
+  <script src="../../../../ondevice_rag/device/ui/static/keyboard.js"></script>
+  <script>
+    window.LOG = [];
+    document.getElementById("f").addEventListener("submit", (e) => {
+      e.preventDefault();
+      window.LOG.push({ type: "submit", value: document.getElementById("q").value });
+    });
+    // 키보드의 contextmenu 처리(패널) 뒤에 document에서 받으므로 막혔는지 볼 수 있다
+    document.addEventListener("contextmenu", (e) => window.LOG.push({ type: "contextmenu", prevented: e.defaultPrevented }));
+    const chat = document.getElementById("chat");
+    for (let i = 0; i < 20; i += 1) {
+      const row = document.createElement("div");
+      row.className = "msg";
+      row.textContent = `메시지 ${i}`;
+      chat.appendChild(row);
+    }
+    chat.scrollTop = chat.scrollHeight;
+    window.STATE = () => {
+      const vk = window.OndeviceKeyboard.instance;
+      const q = document.getElementById("q");
+      return { open: vk.isOpen, active: document.activeElement.id || document.activeElement.tagName, value: q.value };
+    };
+    window.RESET = () => {
+      const vk = window.OndeviceKeyboard.instance;
+      if (vk.isOpen) vk.close();
+      if (document.activeElement) document.activeElement.blur();
+      document.getElementById("q").value = "";
+      window.LOG.length = 0;
+      return true;
+    };
+  </script>
+</body>
+</html>
