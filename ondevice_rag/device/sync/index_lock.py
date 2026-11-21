@@ -49,6 +49,9 @@ class IndexLockCancelled(Exception):
 
 # cancel을 확인하는 간격(초). Event.set()은 잠금의 Condition을 깨우지 않으므로 이 간격으로 깨어나 확인한다
 _CANCEL_POLL_S = 0.1
+# 한 번에 기다리는 시간의 상한(초). timeout=inf나 1e300을 Condition.wait에 그대로 넘기면 OverflowError(timestamp out of range)다.
+# 깨어날 때마다 조건과 마감을 다시 보므로 이렇게 나눠 기다려도 동작은 같다(ISS-117 ⑤).
+_MAX_WAIT_S = 3600.0
 
 
 class IndexLock:
@@ -110,7 +113,8 @@ class IndexLock:
 
         timeout이 None이면 무한정 기다리고, 숫자(초)면 그 안에 못 얻을 때 TimeoutError(0이어도 바로 얻을 수
         있으면 얻는다). cancel은 `is_set()`을 가진 객체(threading.Event)로, 기다리는 중에 켜지면
-        IndexLockCancelled를 낸다. 기다려야 할 때만 확인하며 0.1초 간격이다. 이 객체의 is_set()은 잠금 안에서
+        IndexLockCancelled를 낸다. 기다려야 할 때만 확인하며 0.1초 간격이다. timeout=inf는 None처럼 무한정 기다리고(대기를
+        상한 조각으로 나눠 OverflowError를 피한다), 음수·-inf는 기다려야 하면 바로 TimeoutError다. 이 객체의 is_set()은 잠금 안에서
         불리므로 블로킹하지 않고 이 잠금을 건드리지 않아야 한다."""
         self._check_not_held(_READ)
         if timeout is not None and math.isnan(timeout):
@@ -131,7 +135,7 @@ class IndexLock:
                         if remaining <= 0:
                             raise TimeoutError(f"인덱스 읽기 잠금을 {timeout}초 안에 얻지 못했습니다")
                         wait_s = min(wait_s, remaining)
-                    self._cond.wait(wait_s)
+                    self._cond.wait(min(wait_s, _MAX_WAIT_S))
                 self._readers += 1
                 acquired = True   # 늘린 바로 다음에 표시해, 그 사이 예외로 읽기 수가 새는 틈을 최소로 한다
             self._local.mode = _READ
@@ -149,7 +153,8 @@ class IndexLock:
     def writing(self, timeout: float | None = None) -> Iterator[None]:
         """쓰기 잠금. 진행 중인 읽기가 모두 끝나고 다른 쓰기가 없을 때 얻는다.
 
-        timeout이 None이면 무한정 기다리고, 숫자(초)면 그 안에 못 얻을 때 TimeoutError."""
+        timeout이 None이면 무한정 기다리고, 숫자(초)면 그 안에 못 얻을 때 TimeoutError. timeout=inf는 None처럼 무한정
+        기다리고(대기를 상한 조각으로 나눠 OverflowError를 피한다), 음수·-inf는 기다려야 하면 바로 TimeoutError다."""
         self._check_not_held(_WRITE)
         if timeout is not None and math.isnan(timeout):
             raise ValueError("timeout에 nan을 줄 수 없습니다")   # nan과의 비교는 늘 거짓이라 무한정 기다리게 된다
@@ -166,7 +171,7 @@ class IndexLock:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError(f"인덱스 쓰기 잠금을 {timeout}초 안에 얻지 못했습니다")
-                        self._cond.wait(remaining)
+                        self._cond.wait(min(remaining, _MAX_WAIT_S))
                     self._writer_active = True
                     acquired = True   # 바로 다음에 표시해, 그 사이 예외로 쓰기 잠금이 새는 틈을 최소로 한다
                 finally:

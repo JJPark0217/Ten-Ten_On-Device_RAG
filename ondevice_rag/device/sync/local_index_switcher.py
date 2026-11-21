@@ -908,6 +908,8 @@ class LocalIndexSwitcher:
             - 활성 컬렉션에는 ACTIVE 행이 없고 다른 컬렉션에만 ACTIVE 행이 있음. 검색 범위가 비는데 문서는 있는
               상태(활성 컬렉션 이름이 어긋남)이며, 아래 "활성 컬렉션이 없는데"와 같은 성격이다. 전체 재동기화가
               새 활성 컬렉션에 ACTIVE 행을 만들면 남은 행은 경고만 남아 반복되지 않는다.
+            - device_settings의 db_version·applied_level이 있는데 정수가 아님(ISS-112). 값이 없는 것은 정상이다.
+              current_scope는 이 값으로 버티므로(db_version은 0, applied_level은 '반영된 등급 없음') 여기서 보고해야 고쳐진다.
             - 활성 컬렉션이 없는데 ACTIVE 행이 있음(설정 손상). commit_switch는 ACTIVE 전환과 활성 컬렉션
               설정을 한 트랜잭션에서 쓰므로 정상 흐름에서는 생기지 않는다. 이때 계획 요청의 doc_ids는 비어
               서버가 어차피 전체 재동기화를 하지만(5.7절), 원인이 드러나도록 손상으로 보고한다.
@@ -953,16 +955,38 @@ class LocalIndexSwitcher:
             with self._connect() as conn:
                 if not conn.in_transaction:
                     conn.execute("BEGIN")   # 설정과 목록을 같은 시점에 읽는다
-                collection = self._settings.get_many(conn, ["active_collection"]).get("active_collection") or ""
+                raw = self._settings.get_many(conn, ["active_collection", "db_version", "applied_level"])
+                collection = raw.get("active_collection") or ""
                 active_rows = self._catalog.list_docs(conn, None, LocalDocStatus.ACTIVE)
             # 여기서부터 DB 연결은 닫혀 있다
+            # 문서 대조(_check_rows)를 먼저 끝까지 하고 설정 손상을 합친다(or의 단락 평가로 대조를 건너뛰지 않는다)
             damaged = self._check_rows(collection, active_rows)
+            damaged = self._settings_damaged(raw) or damaged
         self._catalog_damaged = damaged
         if damaged:
             logger.warning("무결성 검사: 손상을 찾았습니다. 다음 동기화 계획 요청에 catalog_damaged=true로 보냅니다.")
         else:
             logger.info("무결성 검사: 정상(활성 컬렉션 %r).", collection)
         return damaged
+
+    @staticmethod
+    def _settings_damaged(raw: dict[str, str | None]) -> bool:
+        """db_version·applied_level이 있는데 정수가 아니면 손상(ISS-112). 없음은 정상(첫 동기화 전·wipe_all 뒤).
+        질문은 이 값으로 버티고(current_scope), 전체 재동기화(commit_switch)가 두 값을 모두 다시 쓰므로 반복되지 않는다."""
+        bad = False
+        for key in ("db_version", "applied_level"):
+            text = raw.get(key)
+            if text is None:
+                continue
+            try:
+                int(text)
+            except ValueError:
+                bad = True
+                logger.warning(
+                    "무결성 검사: device_settings[%r]=%r는 정수가 아닙니다. 손상으로 봅니다(전체 재동기화가 다시 씁니다).",
+                    key, text,
+                )
+        return bad
 
     def _check_rows(self, collection: str, active_rows: list[LocalDocument]) -> bool:
         """읽어 둔 ACTIVE 행을 Vector DB와 대조해 손상 여부를 돌려준다(DB 연결 없이)."""
@@ -1060,7 +1084,10 @@ class LocalIndexSwitcher:
                         (SearchScope.doc_ids_with_version. 깨진 버전은 어떤 질문 버전과도 일치하지 않는다).
         collection, db_version  활성 컬렉션이 없으면(한 번도 동기화하지 않음) 빈 집합, collection ''을 돌려준다.
                         db_version이 없으면 0. 비었을 때의 EmptyLocalIndex는 호출 쪽(6.3절)이 올린다.
-        db_version이 정수가 아니면 ValueError를 그대로 올린다(검색 범위를 지어내지 않는다).
+        db_version이 정수가 아니면(직접 손상) WARNING을 한 번 남기고 0(없는 것과 같은 값)으로 본다(ISS-112). db_version은
+        검색 범위(doc_ids·등급 필터)에 쓰이지 않고 로그·이력에만 남으므로, 깨진 값 하나 때문에 모든 오프라인 질문이 실패하지
+        않게 한다(깨진 문서 버전·등급 행과 같은 정책). 일반 동기화로는 고쳐지지 않으므로 무결성 검사(check_integrity)가
+        손상으로 보고해 전체 재동기화가 값을 다시 쓴다.
 
         설정과 문서 목록은 한 연결, 한 읽기 트랜잭션에서 읽어 같은 시점의 값이다. 읽는 사이에 commit_switch가
         끼어들어도 (이전 컬렉션 + 새 db_version) 같은 조합을 보지 않는다. 읽기 트랜잭션은 이 메서드 안에서만 열려
@@ -1073,7 +1100,7 @@ class LocalIndexSwitcher:
                 conn.execute("BEGIN")   # sqlite3는 SELECT 앞에서 트랜잭션을 열지 않으므로 직접 연다
             raw = self._settings.get_many(conn, ["active_collection", "db_version"])
             collection = raw.get("active_collection") or ""
-            db_version = self._int_setting(raw.get("db_version"), "db_version")
+            db_version = self._db_version_setting(raw.get("db_version"))
             docs = (
                 self._catalog.list_docs(conn, collection, LocalDocStatus.ACTIVE) if collection else []
             )
@@ -1090,7 +1117,7 @@ class LocalIndexSwitcher:
 
         applied_level부터 해석한다. 없거나(첫 동기화 전·wipe_all 뒤) 정수가 아니면(DeviceSettingsView와 같이 WARNING
         한 번 뒤 없는 것으로 본다) db_version을 보기 전에 None을 돌려준다. 호출 쪽(6.3절)이 EmptyLocalIndex로 바꾼다
-        (ISS-107). 그 밖의 동작(db_version이 깨지면 ValueError, 활성 컬렉션이 없으면 빈 범위)은 current_scope와 같다.
+        (ISS-107). 그 밖의 동작(db_version이 깨지면 WARNING 뒤 0, 활성 컬렉션이 없으면 빈 범위)은 current_scope와 같다.
         """
         with self._connect() as conn:
             if not conn.in_transaction:
@@ -1100,7 +1127,7 @@ class LocalIndexSwitcher:
             if access_level is None:
                 return None
             collection = raw.get("active_collection") or ""
-            db_version = self._int_setting(raw.get("db_version"), "db_version")
+            db_version = self._db_version_setting(raw.get("db_version"))
             docs = (
                 self._catalog.list_docs(conn, collection, LocalDocStatus.ACTIVE) if collection else []
             )
@@ -1108,7 +1135,7 @@ class LocalIndexSwitcher:
 
     def _applied_level_setting(self, text: str | None) -> int | None:
         """저장된 applied_level 해석. 없으면 None, 정수가 아니면 WARNING(같은 값은 한 번만) 뒤 None.
-        _int_setting은 없을 때 0을 돌려주고 깨지면 예외라 쓰지 않는다(없음과 깨짐 모두 '반영된 등급 없음')."""
+        db_version과 달리 없음과 깨짐 모두 '반영된 등급 없음'이다(0으로 바꾸지 않는다)."""
         if text is None:
             return None
         try:
@@ -1182,12 +1209,21 @@ class LocalIndexSwitcher:
                 doc.doc_id, doc.collection, field, value, action,
             )
 
-    @staticmethod
-    def _int_setting(text: str | None, key: str) -> int:
-        """없으면 0, 정수가 아니면 ValueError(DeviceSettingsRepository.get_int와 같은 규칙)."""
+    def _db_version_setting(self, text: str | None) -> int:
+        """저장된 db_version 해석. 없으면 0, 정수가 아니면 WARNING(같은 값은 한 번만) 뒤 0(ISS-112).
+        DeviceSettingsView·연결 모니터·동기화 계획 요청의 '없음 = 0' 규칙과 같다."""
         if text is None:
             return 0
         try:
             return int(text)
-        except ValueError as e:
-            raise ValueError(f"device_settings[{key!r}]={text!r}는 정수가 아닙니다") from e
+        except ValueError:
+            mark = ("device_settings", "db_version", repr(text))
+            with self._warned_lock:
+                first = mark not in self._warned
+                self._warned.add(mark)
+            if first:
+                logger.warning(
+                    "device_settings['db_version']=%r는 읽을 수 없는 값입니다. 0으로 봅니다. 무결성 검사가 손상으로 "
+                    "보고해 다음 전체 재동기화가 값을 다시 씁니다.", text,
+                )
+            return 0

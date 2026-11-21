@@ -1488,3 +1488,233 @@ def test_알림에서_저장_잠금을_못_잡으면_기다리지_않고_건너�
     assert pending_seq(connect) is None and "건너뜁니다" in caplog.text
     agent.run_connected_cycle(())                          # 주기 시작에서 저장하고 지운다
     assert rows(connect) == [] and api.reports == [WIPED]
+
+
+# ------------------------------------------------------------ 실행 중 새로 생긴 손상(ISS-111)
+
+INTERVAL = 100.0
+
+
+def scripted_integrity(switcher, results):
+    """check_integrity가 results를 차례로 돌려주게 한다(실제 검사처럼 catalog_damaged도 갱신). 호출 목록을 돌려준다."""
+    calls = []
+    queue = list(results)
+
+    def check():
+        calls.append(1)
+        value = queue.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        switcher._catalog_damaged = value
+        return value
+
+    switcher.check_integrity = check
+    return calls
+
+
+def armed(make, clock, **kwargs):
+    """start()가 정하는 첫 확인 시각을 같은 식으로 정한 에이전트(스레드는 띄우지 않는다)."""
+    kwargs.setdefault("integrity_check_interval_s", INTERVAL)
+    agent = make(**kwargs)
+    agent._next_integrity_at = clock() + INTERVAL
+    return agent
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("inf"), float("nan"), True, "3600"])
+def test_integrity_check_interval이_잘못되면_ValueError(make, bad):
+    with pytest.raises(ValueError):
+        make(prime=False, integrity_check_interval_s=bad)
+
+
+def test_integrity_check_interval이_None이면_확인하지_않는다(make, switcher, clock):
+    agent = make(integrity_check_interval_s=None)
+    calls = scripted_integrity(switcher, [True])
+    agent.start()
+    try:
+        clock.t += 10_000
+        agent._maybe_check_integrity()
+    finally:
+        agent.stop(WAIT_S)
+    assert calls == [] and agent._next_integrity_at is None
+
+
+def test_간격_전에는_확인하지_않고_간격_뒤에는_확인하고_다음_시각을_정한다(make, switcher, clock):
+    agent = armed(make, clock)
+    calls = scripted_integrity(switcher, [False, False])
+    clock.t += INTERVAL - 1
+    agent._maybe_check_integrity()
+    assert calls == []
+    clock.t += 1
+    agent._maybe_check_integrity()
+    assert len(calls) == 1 and agent._next_integrity_at == clock() + INTERVAL
+    agent._maybe_check_integrity()                           # 방금 했으므로 다시 하지 않는다
+    assert len(calls) == 1
+
+
+def test_start는_한_간격_뒤를_첫_확인으로_정한다(make, clock):
+    agent = make(integrity_check_interval_s=INTERVAL)
+    agent.start()
+    try:
+        assert agent._next_integrity_at == clock() + INTERVAL
+    finally:
+        agent.stop(WAIT_S)
+
+
+@pytest.mark.parametrize("before, results, pending", [
+    (False, [True], True),          # 정상 → 손상: 새로 생긴 손상
+    (None, [True], True),           # 검사 결과가 없었다(wipe_all 뒤): 새로 본 손상
+    (True, [True], False),          # 이미 손상이던 것(전체 재동기화로도 안 고쳐짐): 다시 세우지 않는다
+    (False, [False], False),
+    (True, [False], False),
+])
+def test_정상에서_손상으로_바뀐_순간에만_표지를_세운다(make, switcher, clock, before, results, pending):
+    agent = armed(make, clock)
+    scripted_integrity(switcher, results)
+    switcher._catalog_damaged = before
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()
+    assert agent._damage_pending is pending
+
+
+def test_표지가_서면_트리거_없이도_주기가_돌고_계획_요청에_손상을_싣고_표지를_내린다(make, switcher, api, clock, events):
+    agent = armed(make, clock)
+    finish_first_sync(agent, api, clock, events)
+    switcher._catalog_damaged = False
+    scripted_integrity(switcher, [True])
+    api.plan = full_plan(ent(1), version=5)
+    assert agent._periodic_due() is False                    # 평소에는 할 일이 없다
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()
+    assert agent._damage_pending is True and agent._periodic_due() is True
+    result = agent.run_connected_cycle(())
+    assert "sync" in result.ran
+    assert api.requests[-1].catalog_damaged is True
+    assert agent._damage_pending is False
+
+
+def test_계획_요청이_실패하면_표지가_남아_다음_주기에_다시_보낸다(make, switcher, api, clock, events):
+    agent = armed(make, clock)
+    finish_first_sync(agent, api, clock, events)
+    switcher._catalog_damaged = False
+    scripted_integrity(switcher, [True])
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()
+    api.plan_error = ServerUnreachable("끊김")
+    agent.run_connected_cycle(())
+    assert agent._damage_pending is True
+    api.plan_error = None
+    api.plan = full_plan(ent(1), version=5)
+    clock.t += 1000                                          # 백오프를 지난다
+    agent.run_connected_cycle(())
+    assert agent._damage_pending is False
+
+
+def test_연결이_끊겨_주기를_건너뛰어도_표지가_남고_재연결_뒤_동기화한다(make, switcher, api, monitor, clock, events):
+    agent = armed(make, clock)
+    finish_first_sync(agent, api, clock, events)
+    switcher._catalog_damaged = False
+    scripted_integrity(switcher, [True])
+    api.plan = full_plan(ent(1), version=5)
+    monitor.put(reachable=False)
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()                           # 확인은 가드와 무관하게 한다
+    assert agent._damage_pending is True
+    assert agent.run_connected_cycle({T.RECONNECTED}).skipped_reason == "unreachable" and agent._damage_pending is True
+    monitor.put(reachable=True)
+    result = agent.run_connected_cycle({T.RECONNECTED})      # RECONNECTED만으로는 4~9단계가 안 돈다. 표지가 돌게 한다
+    assert "sync" in result.ran and api.requests[-1].catalog_damaged is True and agent._damage_pending is False
+
+
+@pytest.mark.parametrize("change", [{"device_status": SUSPENDED}, {"reachable": False}])
+def test_사용_중지_끊김에서도_확인은_하되_동기화는_가드가_막는다(make, switcher, api, monitor, clock, events, change):
+    agent = armed(make, clock)
+    finish_first_sync(agent, api, clock, events)
+    switcher._catalog_damaged = False
+    calls = scripted_integrity(switcher, [True])
+    monitor.put(**change)
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()
+    result = agent.run_connected_cycle(())
+    assert len(calls) == 1 and agent._damage_pending is True and "sync" not in result.ran
+
+
+def test_오프라인_고정에서도_확인은_한다(make, switcher, api, view, clock, events):
+    agent = armed(make, clock)
+    finish_first_sync(agent, api, clock, events)
+    switcher._catalog_damaged = False
+    scripted_integrity(switcher, [True])
+    view.locked = True
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()
+    assert agent._damage_pending is True
+    assert "sync" not in agent.run_connected_cycle(()).ran
+
+
+def test_백오프_중에는_주기가_돌지_않고_4_9단계를_건너뛰며_MANUAL은_실행한다(make, switcher, api, clock, events):
+    agent = armed(make, clock)
+    finish_first_sync(agent, api, clock, events)
+    switcher._catalog_damaged = False
+    scripted_integrity(switcher, [True])
+    api.plan = full_plan(ent(1), version=5)
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()
+    agent._next_auto_at = clock() + 500                      # 백오프 중
+    assert agent._periodic_due() is False
+    assert agent.run_connected_cycle(()).skipped_reason == "backoff"
+    assert agent._damage_pending is True
+    assert "sync" in agent.run_connected_cycle({T.MANUAL}).ran
+
+
+def test_check_integrity가_예외를_내도_삼키고_다음_시각을_정한다(make, switcher, clock, caplog):
+    agent = armed(make, clock)
+    calls = scripted_integrity(switcher, [RuntimeError("chroma 오류"), False])
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()
+    assert len(calls) == 1 and agent._damage_pending is False and agent._next_integrity_at == clock() + INTERVAL
+    assert "주기 무결성 검사에 실패" in caplog.text
+
+
+def test_멈춘_뒤에는_확인하지_않는다(make, switcher, clock):
+    agent = armed(make, clock)
+    calls = scripted_integrity(switcher, [True])
+    agent._stop.set()
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()
+    assert calls == [] and agent._damage_pending is False
+
+
+def test_고쳐지지_않는_손상은_표지를_다시_세우지_않아_전체_재동기화가_반복되지_않는다(make, switcher, api, clock, events):
+    agent = armed(make, clock)
+    finish_first_sync(agent, api, clock, events)
+    switcher._catalog_damaged = False
+    scripted_integrity(switcher, [True, True, True])
+    api.plan = full_plan(ent(1), version=5)
+    clock.t += INTERVAL
+    agent._maybe_check_integrity()                           # 새로 생긴 손상
+    agent.run_connected_cycle(())
+    assert agent._damage_pending is False
+    syncs = len([e for e in events if e == "plan"])
+    for _ in range(2):
+        clock.t += INTERVAL
+        agent._maybe_check_integrity()                       # 여전히 손상(True → True)
+        assert agent._damage_pending is False
+        agent.run_connected_cycle(())
+    assert len([e for e in events if e == "plan"]) == syncs
+
+
+def test_워커가_간격이_지나면_확인해_트리거_없이_동기화한다(make, switcher, api, clock, events):
+    agent = make(cls=RecordingAgent, integrity_check_interval_s=INTERVAL, poll_interval_s=0.01)
+    finish_first_sync(agent, api, clock, events)
+    switcher._catalog_damaged = False
+    scripted_integrity(switcher, [True])
+    api.plan = full_plan(ent(1), version=5)
+    base = len(agent.results)                                # finish_first_sync가 직접 돈 주기는 뺀다
+    agent.start()
+    try:
+        agent.wait_until(lambda: agent.periodic_calls >= 1)  # 워커의 첫 반복(아직 간격 전이라 할 일 없음)
+        assert len(agent.results) == base and agent._damage_pending is False
+        clock.t += INTERVAL + 1
+        agent.wait_until(lambda: len(agent.results) > base and "sync" in agent.results[-1].ran)
+    finally:
+        agent.stop(WAIT_S)
+    assert api.requests[-1].catalog_damaged is True

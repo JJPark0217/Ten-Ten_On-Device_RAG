@@ -43,4 +43,4 @@ def test_rule_v3_splits_allowed_limit_from_the_range_word():
         {k: w for k, w in v2["numeric_qualifier_groups"].items() if k != "범위"}
     assert {k: v for k, v in v3.items() if k not in ("version", "numeric_qualifier_groups")} == \
         {k: v for k, v in v2.items() if k not in ("version", "numeric_qualifier_groups")}
-    assert default_rules_path().name == "v3.json"
+    assert default_rules_path().name != "v1.json"   # 기본 경로는 최신 판이다(test_rule_v4.py가 고정한다)

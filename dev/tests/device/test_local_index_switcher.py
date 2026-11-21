@@ -240,10 +240,24 @@ def test_db_version이_없으면_0이다(switcher, connect):
     assert (scope.db_version, scope.doc_ids) == (0, frozenset({1}))
 
 
-def test_db_version이_깨졌으면_ValueError(switcher, connect):
+def test_db_version이_깨졌으면_WARNING_한_번_뒤_0으로_범위를_만든다(switcher, connect, caplog):
+    """ISS-112: db_version은 검색 범위에 쓰이지 않으므로 깨진 값 하나로 모든 오프라인 질문이 실패하지 않게 한다."""
     put_setting(connect, active_collection=OLD, db_version="abc")
-    with pytest.raises(ValueError, match="db_version"):
+    put_doc(connect, 1)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.sync.local_index_switcher"):
+        first = switcher.current_scope(1)
+        second = switcher.current_scope(1)
+    assert (first.db_version, first.doc_ids) == (0, frozenset({1})) and second == first
+    assert len([r for r in caplog.records if "db_version" in r.getMessage() and "'abc'" in r.getMessage()]) == 1
+
+
+def test_깨진_값이_바뀌면_WARNING을_다시_남긴다(switcher, connect, caplog):
+    put_setting(connect, active_collection=OLD, db_version="abc")
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.sync.local_index_switcher"):
         switcher.current_scope(1)
+        put_setting(connect, db_version="xyz")
+        switcher.current_scope(1)
+    assert len([r for r in caplog.records if "db_version" in r.getMessage()]) == 2
 
 
 def test_반환_집합은_frozenset이다(switcher, connect, ready):

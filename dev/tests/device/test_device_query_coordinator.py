@@ -822,7 +822,7 @@ def test_문서가_없으면_EmptyLocalIndex(connect):
     assert pipeline.calls == [] and index.index_lock.readers == 0
 
 
-@pytest.mark.parametrize("error", [ValueError("db_version 깨짐"), TypeError("등급"), sqlite3.OperationalError("잠김")])
+@pytest.mark.parametrize("error", [ValueError("범위 계산 오류"), TypeError("등급"), sqlite3.OperationalError("잠김")])
 def test_검색_범위를_못_만들면_처리_실패를_돌려준다(connect, error, caplog):
     index = FakeIndex(error=error)
     c, _, pipeline = make(connect, index=index)
@@ -1310,3 +1310,31 @@ def test_첫_조회_제한_시간은_마감과_기본값_사이로_정한다(con
                    clock=FakeClock(step=100.0))
     c.ask("질문")
     assert server.poll_timeouts[0] == expected_first
+
+
+class SwitcherIndex(FakeIndex):
+    """진짜 LocalIndexSwitcher로 검색 범위를 만드는 색인(깨진 설정이 질문에 미치는 영향 확인용)."""
+
+    def __init__(self, switcher):
+        super().__init__()
+        self.switcher = switcher
+
+    def current_scope_at_applied_level(self):
+        return self.switcher.current_scope_at_applied_level()
+
+
+def test_db_version이_깨져도_질문은_답으로_끝나고_결과의_db_version은_0이다(connect):
+    """ISS-112: 깨진 db_version 하나로 모든 오프라인 질문이 FAILED가 되지 않는다(무결성 검사가 손상으로 보고)."""
+    from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
+    from ondevice_rag.device.sync.local_index_switcher import LocalIndexSwitcher
+
+    with connect() as conn:
+        DeviceSettingsRepository().set_many(conn, {"active_collection": "chunks_3_x", "db_version": "abc", "applied_level": 2})
+        conn.execute(
+            "INSERT INTO local_documents (doc_id, collection, doc_name, version, access_level, equipment, chunk_count, status) "
+            "VALUES (1, 'chunks_3_x', '매뉴얼1', '1', 1, '공통', 2, 'ACTIVE')")
+    index = SwitcherIndex(LocalIndexSwitcher(connect))
+    c, _, pipeline = make(connect, index=index)
+    result = c.ask("질문")
+    assert result.status is QueryStatus.ANSWERED
+    assert pipeline.calls[0][1].db_version == 0 and pipeline.calls[0][1].doc_ids == frozenset({1})
