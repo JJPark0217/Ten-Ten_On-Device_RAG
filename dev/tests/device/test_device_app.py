@@ -1575,6 +1575,9 @@ def test_single_file_missing_path_message(tmp_path):
         m.single_file(tmp_path / "none", (".pem",), "고정 인증서")
 
 
+# 아래 세 시험은 os.name을 바꾸지 않는다. Pi(Python 3.11)에서 os.name을 "nt"로 바꾸자 pytest가 WindowsPath 오류로
+# 통째로 멈췄다(ISS-190). 3.11의 Path는 os.name대로 다른 OS의 경로를 만들려다 실패한다. 분기는 posix 값으로 고른다.
+
 def test_database_permission_branch_sets_600_on_db_and_sidecar_files(tmp_path, monkeypatch):
     # POSIX가 아닌 PC에서도 권한을 거는 분기를 본다(실제 권한은 위 test_database_file_is_private가 POSIX에서 확인한다)
     cfg = config_for(tmp_path)
@@ -1584,9 +1587,8 @@ def test_database_permission_branch_sets_600_on_db_and_sidecar_files(tmp_path, m
         Path(str(db) + suffix).write_bytes(b"")
     calls = []
     monkeypatch.setattr(m, "initialize_database", lambda *args, **kwargs: None)   # 스키마 적용은 위에서 끝났다
-    monkeypatch.setattr(m.os, "chmod", lambda path, mode: calls.append((str(path), mode)))   # os.name이 posix면 Path가 PosixPath를 만들어 문자열로 비교한다
-    monkeypatch.setattr(m.os, "name", "posix")
-    m.open_device_database(cfg.paths)
+    monkeypatch.setattr(m.os, "chmod", lambda path, mode: calls.append((str(path), mode)))
+    m.open_device_database(cfg.paths, posix=True)
     assert sorted(calls) == sorted([(str(db), 0o600), (str(db) + "-wal", 0o600), (str(db) + "-shm", 0o600)])
 
 
@@ -1594,9 +1596,21 @@ def test_database_permission_branch_is_skipped_off_posix(tmp_path, monkeypatch):
     cfg = config_for(tmp_path)
     calls = []
     monkeypatch.setattr(m.os, "chmod", lambda path, mode: calls.append(path))
-    monkeypatch.setattr(m.os, "name", "nt")
-    m.open_device_database(cfg.paths)
+    m.open_device_database(cfg.paths, posix=False)
     assert calls == [] and cfg.paths.db.exists()
+
+
+def test_database_permission_default_follows_os(tmp_path, monkeypatch):
+    # posix를 주지 않으면(단말기 App 시작 경로) 지금 OS를 따른다: POSIX면 권한을 걸고 Windows면 건너뛴다
+    cfg = config_for(tmp_path)
+    calls = []
+    monkeypatch.setattr(m.os, "chmod", lambda path, mode: calls.append((str(path), mode)))
+    m.open_device_database(cfg.paths)
+    db = str(cfg.paths.db)
+    if os.name == "posix":   # -wal·-shm은 연결을 닫을 때 지워질 수 있어 DB 파일만 꼭 있어야 한다
+        assert (db, 0o600) in calls and all(path in (db, db + "-wal", db + "-shm") and mode == 0o600 for path, mode in calls)
+    else:
+        assert calls == []
 
 
 def test_dimension_that_cannot_be_read_skips_the_check(app_factory):
