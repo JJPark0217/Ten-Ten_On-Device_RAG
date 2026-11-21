@@ -47,12 +47,48 @@ def test_code_followed_by_korean_particle_is_recognized(code, evidence):
 
 @pytest.mark.parametrize("code,evidence", [
     ("AL05", "AL050 발생"),
+    ("AL05", "XAL05 발생"),
     ("PUMP-01", "PUMP-012 점검"),
     ("2호기", "12호기 점검"),
-    ("2호기", "제2호기 점검"),
+    ("펌프 2호기", "펌프 12호기 점검"),
+    # 뒤쪽 경계의 영문자 쪽: 다른 모델(MEP-803A)을 MEP-803으로 보지 않는다
+    ("MEP-803", "MEP-803A 점검"),
 ])
 def test_code_inside_longer_alphanumeric_run_is_not_confirmed(code, evidence):
     assert not QueryPipeline._code_in_chunks(code, (_hit(evidence),))
+
+
+@pytest.mark.parametrize("code,evidence", [
+    # ISS-194: 코드 앞에 한글(복합어·'제')이 붙어도 같은 코드다. 질문 쪽 추출기도 '급수펌프 2호기'에서
+    # '펌프 2호기'를 뽑으므로, 근거 확인이 같은 글자에서 그 코드를 찾아야 한다
+    ("펌프 2호기", "급수펌프 2호기는 정지 상태"),
+    ("펌프 2호기", "냉각수펌프 2호기 점검"),
+    ("2호기 펌프", "제2호기 펌프 점검"),
+    ("2호기", "제2호기 점검"),
+    ("AL05", "경보AL05가 뜨면"),
+    ("MEP-803A", "형식MEP-803A 점검"),
+    ("RS485", "통신RS485로 연결"),
+])
+def test_code_after_korean_compound_or_prefix_is_recognized(code, evidence):
+    assert QueryPipeline._code_in_chunks(code, (_hit(evidence),))
+
+
+@pytest.mark.parametrize("question,evidence", [
+    ("급수펌프 2호기 정지 방법", "급수펌프 2호기는 정지 버튼을 3초간 누른다"),
+    ("제2호기 펌프 정지 방법", "제2호기 펌프는 정지 버튼을 누른다"),
+    ("AL05 경보 조치 방법", "경보AL05 발생 시 전원 확인"),
+])
+def test_code_after_korean_prefix_answers_in_complete_query_pipeline(question, evidence):
+    """ISS-194: the question's own wording in the evidence must not abstain with NO_RESULT."""
+    class Store:
+        def search_similar(self, vector, k, where, collection=None):
+            return [replace(_chunk(1, "A", evidence, "PUMP-01"), similarity=0.95)]
+
+    with TemporaryDirectory() as folder:
+        pipeline = QueryPipeline(embedder=FakeEmbedder(), vector_store=Store(),
+                                 engine=FakeEngine(), log_writer=QueryLogWriter(folder))
+        outcome = pipeline.run(question, _scope())
+    assert outcome.status is QueryStatus.ANSWERED
 
 
 def test_code_with_particle_in_evidence_answers_in_complete_query_pipeline():

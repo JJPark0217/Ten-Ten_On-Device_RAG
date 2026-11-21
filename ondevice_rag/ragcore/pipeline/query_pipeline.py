@@ -210,7 +210,11 @@ class QueryPipeline:
         pieces = re.findall(r"[A-Za-z가-힣]+|[0-9]+", text_code)
         if not pieces:
             return False
-        pattern = re.compile(r"(?<![A-Za-z0-9가-힣])" + r"[\s._-]*".join(map(re.escape, pieces)) +
+        # Only a Latin letter or a digit next to the code ends it, on either side (ISS-194). Hangul
+        # before the code is a compound or prefix ('급수펌프 2호기', '제2호기 펌프', '경보AL05'):
+        # QueryMetadataExtractor already takes '펌프 2호기' out of '급수펌프 2호기', so the
+        # evidence check must accept the same text. '12호기'·'XAL05'·'AL050' stay rejected.
+        pattern = re.compile(r"(?<![A-Za-z0-9])" + r"[\s._-]*".join(map(re.escape, pieces)) +
                              r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9])", re.IGNORECASE)
         return any(pattern.search(unicodedata.normalize("NFC", hit.text)) for hit in hits)
 
