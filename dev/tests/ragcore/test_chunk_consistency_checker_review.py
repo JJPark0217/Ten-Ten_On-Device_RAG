@@ -339,3 +339,195 @@ def test_single_allowed_value_at_the_interval_upper_end_is_the_same_value(right)
 
 def test_operating_value_inside_interval_stays_equivalent():
     assert _result("운전 압력 120 kPa", "운전 압력 100~150 kPa").passed
+
+
+# ---- ISS-193: 말로 쓴 범위('이상…이하'·'부터…까지'·'에서…사이'·'와…사이')도 '~' 범위와 같은 구간이다
+
+def _facts(text, terms=("압력",)):
+    from ondevice_rag.ragcore.safe.numeric_fact_extractor import NumericFactExtractor
+    return NumericFactExtractor().extract_facts(text, terms)
+
+
+@pytest.mark.parametrize("left,right", [
+    # #64 뒤로 '범위'라는 말이 들어가면 두 끝값이 '범위' 단일값으로 남아 '~' 범위와 비교되지 않았다
+    ("압력 범위 100 kPa 이상 200 kPa 이하", "압력 100~150 kPa"),
+    ("운전 압력 범위 100 kPa 이상 200 kPa 이하", "운전 압력 범위 100~150 kPa"),
+    ("사용 압력 범위는 100 kPa부터 200 kPa까지", "사용 압력 범위 100~150 kPa"),
+    ("압력 범위 100 kPa 초과 200 kPa 미만", "압력 범위 100~150 kPa"),
+    ("압력 범위는 100 kPa와 200 kPa 사이", "압력 범위 100~150 kPa"),
+    ("압력 범위는 100 kPa에서 200 kPa 사이", "압력 범위 100~150 kPa"),
+    # '범위'라는 말이 없어도 다른 범위끼리는 충돌이다(구간끼리 비교, main은 놓침)
+    ("운전 압력 100 kPa 이상 150 kPa 이하", "운전 압력 100~200 kPa"),
+    ("흡입 압력 100 kPa 이상 120 kPa 이하", "흡입 압력 100~200 kPa"),
+    ("압력은 흡입측 100 kPa 이상 150 kPa 이하", "흡입 압력 100~200 kPa"),
+    # 닫는 말 뒤에 말이 더 붙어도 구간이다
+    ("압력은 100 kPa 이상 150 kPa 이하로 유지", "압력 100~200 kPa"),
+    ("압력 100 kPa부터 150 kPa까지 유지", "압력 100~200 kPa"),
+    ("운전 압력은 100 kPa에서 150 kPa까지이다", "운전 압력 100~200 kPa"),
+    ("압력 100 kPa에서 150 kPa까지는 정상", "압력 100~200 kPa"),
+    ("압력 100 kPa부터 150 kPa까지 운전", "압력 100~200 kPa"),
+    ("압력 100 kPa부터 150 kPa까지 사용", "압력 100~200 kPa"),
+    ("압력 100 kPa부터 150 kPa까지 (정상)", "압력 100~200 kPa"),
+    # 앞 값의 '허용 오차'가 뒤 운전 범위를 허용 오차로 만들지 않는다
+    ("압력 허용 오차 2 kPa 범위 100~150 kPa", "압력 범위 100~200 kPa"),
+])
+def test_spoken_range_is_compared_with_tilde_range(left, right):
+    for a, b in ((left, right), (right, left)):
+        assert _result(a, b).reason is AbstainReason.VALUE_CONFLICT
+
+
+@pytest.mark.parametrize("left,right", [
+    ("압력 범위 100 kPa 이상 150 kPa 이하", "압력 100~150 kPa"),
+    ("사용 압력 범위는 100 kPa부터 150 kPa까지", "사용 압력 범위 100~150 kPa"),
+    ("압력 범위는 100 kPa와 150 kPa 사이", "압력 범위 100~150 kPa"),
+    ("운전 온도 10 °C 이상 40 °C 이하", "운전 온도 10~40 °C"),
+    ("흡입 압력 100 kPa 이상 120 kPa 이하", "토출 압력 200 kPa"),
+    # 구간 안의 운전 단일값은 같은 값(말로 쓴 범위도 '~' 범위와 같게)
+    ("운전 압력 120 kPa", "운전 압력 100 kPa 이상 150 kPa 이하"),
+    # 수식어가 라벨 뒤에 와도 같은 경보 구간이다
+    ("압력 경보 150 kPa 이상 200 kPa 이하", "경보 압력 150~200 kPa"),
+])
+def test_spoken_range_equal_to_the_same_interval_passes(left, right):
+    terms = ("온도",) if "온도" in left else ("압력",)
+    for a, b in ((left, right), (right, left)):
+        assert _result(a, b, terms=terms).passed
+
+
+def test_operating_value_outside_a_spoken_range_conflicts():
+    assert _result("운전 압력 180 kPa", "운전 압력 100 kPa 이상 150 kPa 이하").reason is AbstainReason.VALUE_CONFLICT
+
+
+@pytest.mark.parametrize("operating,passed", [
+    # 말로 쓴 허용 범위는 허용 구간이다: 운전 범위가 그 안이면 정상, 벗어나면 모순
+    ("운전 압력 100~150 kPa", True),
+    ("운전 압력 100~250 kPa", False),
+    ("운전 압력 50 kPa", False),
+])
+def test_spoken_allowed_range_is_an_allowed_interval(operating, passed):
+    report = _result("허용 압력 100 kPa 이상 200 kPa 이하", operating)
+    assert report.passed is passed
+    if not passed:
+        assert report.reason is AbstainReason.VALUE_CONFLICT
+
+
+def test_spoken_allowed_ranges_differing_from_each_other_conflict():
+    assert _result("허용 압력 100 kPa 이상 200 kPa 이하", "허용 압력 80~200 kPa").reason is AbstainReason.VALUE_CONFLICT
+
+
+@pytest.mark.parametrize("text,context", [
+    ("압력 범위 100 kPa 이상 200 kPa 이하", "운전값/범위"),
+    ("압력 경보 150 kPa 이상 200 kPa 이하", "경보값/범위"),
+    ("흡입 압력 경보 150 kPa 이상 200 kPa 이하", "흡입/경보값/범위"),
+    ("허용 압력 100 kPa 이상 200 kPa 이하", "허용값/범위"),
+])
+def test_spoken_range_endpoints_share_one_interval_and_context(text, context):
+    facts = _facts(text)
+    assert [f.context for f in facts] == [context, context]
+    assert facts[0].range_id is not None and facts[0].range_id == facts[1].range_id
+
+
+@pytest.mark.parametrize("text,terms", [
+    # 두 번째 값에만 경보·차단·상한 같은 자기 수식어가 붙으면 구간이 아니라 따로 읽은 두 값이다(네 형태 모두)
+    ("압력 150 kPa 이상 200 kPa 이하에서 경보", ("압력",)),
+    ("압력 100 kPa 초과 150 kPa 미만에서 경보", ("압력",)),
+    ("압력 100 kPa에서 150 kPa 사이에서 경보", ("압력",)),
+    ("압력 100 kPa와 150 kPa 사이에서 경보", ("압력",)),
+    ("압력 100 kPa부터 150 kPa 사이에서 경보", ("압력",)),
+    ("압력 100 kPa에서 150 kPa 사이에서 차단", ("압력",)),
+    ("압력이 100 kPa에서 150 kPa까지 오르면 차단", ("압력",)),
+    ("압력 100 kPa 이상 최대 150 kPa 이하", ("압력",)),
+    # 사이의 말과 뒤의 말이 짝으로 맞지 않으면 구간이 아니다
+    ("압력 100 kPa 이상 150 kPa에서 운전", ("압력",)),
+    ("압력 100 kPa 이상 150 kPa까지", ("압력",)),
+    ("압력 100 kPa와 150 kPa까지 두 단계로 시험", ("압력",)),
+    ("압력 100 kPa 이상 150 kPa에서 운전하고 200 kPa 이하에서 정지", ("압력",)),
+    ("압력 100 kPa 이상에서 밸브를 열고 150 kPa 이하에서 닫는다", ("압력",)),
+    ("하한 압력 50 kPa 이상, 상한 압력 150 kPa 이하", ("압력",)),
+    # 단위가 다르면 구간이 아니다
+    ("진동 2 mm/s 이상 50 Hz 이하", ("진동",)),
+    # 값이 바뀌는 절차·변화 문장은 범위가 아니다('까지' 뒤 변화 동사), '사이클'의 '사이'는 닫는 말이 아니다
+    ("압력을 100 kPa에서 150 kPa까지 올린다", ("압력",)),
+    ("압력을 150 kPa에서 100 kPa까지 낮춘다", ("압력",)),
+    ("압력을 100 kPa에서 150 kPa까지 올려 10 분간 유지한다", ("압력",)),
+    ("압력이 100 kPa에서 150 kPa까지 상승하면 밸브를 연다", ("압력",)),
+    ("기동 시 압력을 0 kPa에서 150 kPa까지 서서히 올린다", ("압력",)),
+    ("온도를 20 °C에서 80 °C까지 가열한다", ("온도",)),
+    ("온도가 20 °C에서 80 °C까지 올라가면 팬이 돈다", ("온도",)),
+    # 활용형·한자어 동사·부사가 끼어도 절차 문장이다('까지' 뒤가 마디 끝이거나 정적인 말일 때만 범위)
+    ("압력이 100 kPa에서 150 kPa까지 높아지면 밸브를 연다", ("압력",)),
+    ("압력을 100 kPa에서 150 kPa까지 올렸다", ("압력",)),
+    ("압력을 100 kPa에서 150 kPa까지 가압한다", ("압력",)),
+    ("압력을 150 kPa에서 100 kPa까지 줄인다", ("압력",)),
+    ("온도를 20 °C에서 80 °C까지 승온한다", ("온도",)),
+    ("압력을 100 kPa에서 150 kPa까지 천천히 그리고 아주 조심스럽게 올린다", ("압력",)),
+    ("온도를 80 °C에서 20 °C까지 냉각한다", ("온도",)),
+    ("압력이 150 kPa에서 100 kPa까지 떨어지면 정상", ("압력",)),
+    ("압력이 100 kPa에서 150 kPa까지 도달하면 밸브를 연다", ("압력",)),
+    ("압력 100 kPa에서 150 kPa 사이클 10회", ("압력",)),
+    ("압력 100 kPa와 150 kPa 사이클로 반복 시험", ("압력",)),
+    # 한쪽 끝값이 라벨에서 너무 멀어 빠지면 짝을 짓지 않는다(남은 끝값이 혼자 구간이 되지 않게)
+    ("압력은 펌프를 켠 뒤 충분히 안정된 상태가 되었을 때 100 kPa 이상 150 kPa 이하", ("압력",)),
+    ("100 kPa 이상 150 kPa 이하를 유지해야 하는 장비의 정상 운전 시 압력", ("압력",)),
+])
+def test_values_that_only_look_like_a_spoken_range_stay_separate(text, terms):
+    assert all(f.range_id is None for f in _facts(text, terms))
+
+
+def test_second_value_with_its_own_alarm_qualifier_keeps_it():
+    facts = _facts("압력 150 kPa 이상 200 kPa 이하에서 경보")
+    assert facts[-1].value == 200.0 and facts[-1].context == "경보값"
+
+
+@pytest.mark.parametrize("left,right", [
+    # 절차 문장은 더 넓은 운전 범위와 충돌하지 않는다(main과 같음)
+    ("압력을 100 kPa에서 150 kPa까지 올린다", "운전 압력 100~200 kPa"),
+    ("온도를 20 °C에서 80 °C까지 가열한다", "운전 온도 10~90 °C"),
+    # 한쪽 끝값만 남은 구간이 같은 값과 충돌하지 않는다
+    ("압력은 펌프를 켠 뒤 충분히 안정된 상태가 되었을 때 100 kPa 이상 150 kPa 이하", "압력 100~150 kPa"),
+    ("압력은 펌프를 켠 뒤 충분히 안정된 상태가 되었을 때 100 kPa 이상 150 kPa 이하", "압력 100 kPa"),
+])
+def test_sentences_that_are_not_ranges_do_not_create_new_conflicts(left, right):
+    terms = ("온도",) if "온도" in left else ("압력",)
+    for a, b in ((left, right), (right, left)):
+        assert _result(a, b, terms=terms).passed
+
+
+def test_range_right_endpoint_never_takes_another_measurements_context():
+    """'~' 범위의 첫 끝값이 라벨에서 멀어 빠져도, 남은 끝값이 앞 문장의 다른 측정값(경보 온도) 맥락을 물려받지 않는다."""
+    facts = _facts("경보 온도 80 °C. 100 kPa~150 kPa를 꾸준히 유지하도록 관리해야 하는 장비의 정상 운전 시 압력",
+                   ("압력", "온도"))
+    pressure = [f for f in facts if f.term == "압력"]
+    assert pressure and all(f.context == "운전값/범위" for f in pressure)
+
+
+@pytest.mark.parametrize("left,right", [
+    # 상한·하한끼리는 짝을 짓지 않아 한계 검사(ISS-186)를 그대로 받는다(main과 같음)
+    ("압력은 최소 100 kPa 이상 200 kPa 이하", "운전 압력 80 kPa"),
+    ("압력 최대 150 kPa 이상 200 kPa 이하", "운전 압력 250 kPa"),
+])
+def test_spoken_upper_and_lower_limits_keep_the_limit_check(left, right):
+    for a, b in ((left, right), (right, left)):
+        assert _result(a, b).reason is AbstainReason.VALUE_CONFLICT
+
+
+@pytest.mark.parametrize("tolerance", [
+    "압력 허용 오차 -5 kPa 이상 +5 kPa 이하",
+    "압력 허용 오차 -5~+5 kPa",
+    # '허용 오차 범위'처럼 일반 '범위'가 값에 더 가까워도 허용 오차다
+    "압력 허용 오차 범위 -5 kPa 이상 +5 kPa 이하",
+    "압력 허용 오차 범위 -5~+5 kPa",
+    "압력 허용 편차 범위 -5~+5 kPa",
+    "압력 허용 오차의 범위 -5 kPa 이상 +5 kPa 이하",
+    "압력 허용 오차의 범위 -5~+5 kPa",
+    "압력 허용 오차(범위) -5~+5 kPa",
+])
+def test_tolerance_interval_is_not_an_operating_range(tolerance):
+    for operating in ("운전 압력 100 kPa", "운전 압력 100~150 kPa"):
+        for a, b in ((tolerance, operating), (operating, tolerance)):
+            assert _result(a, b).passed
+    facts = _facts(tolerance)
+    assert [f.context for f in facts] == ["허용오차/범위", "허용오차/범위"]
+
+
+def test_tolerance_intervals_differing_from_each_other_conflict():
+    assert _result("압력 허용 오차 -5~+5 kPa", "압력 허용 오차 -2 kPa 이상 +2 kPa 이하").reason is AbstainReason.VALUE_CONFLICT
