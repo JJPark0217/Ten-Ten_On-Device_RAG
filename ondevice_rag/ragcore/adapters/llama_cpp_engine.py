@@ -91,6 +91,9 @@ class LlamaCppEngine:
         self._abort_ctx_warned = False  # llama_context를 못 찾는다는 경고를 이 엔진에서 이미 남겼는지(1회만)
         self._abort_error_logged = False  # 이번 생성에서 확인 함수 오류를 이미 경고했는지(노드마다 불려 한 번만 남긴다)
         self._abort_fired = False  # 이번 생성에서 중단 콜백이 True를 줬는지(ISS-002 ④). 생성은 잠금 안에서 하나뿐이다
+        # V-07: 직전에 '끝까지 성공한' 생성의 프롬프트. KV 캐시가 이 프롬프트의 처리 결과를 담고 있다고 믿어도 되는
+        # 경우에만 값이 있다. 취소·오류로 끝나면 None으로 비워 다음 생성이 반드시 reset하게 한다.
+        self._cached_prompt: str | None = None
         # ISS-002 ③: 콜백 객체를 붙잡는다. GC되면 llama.cpp가 해제된 함수를 불러 프로세스가 죽는다.
         # llama_cpp가 없으면 만들지 않는다(가짜 시험, 취소 확인 없음).
         self._abort_callback: Any = (
@@ -146,30 +149,52 @@ class LlamaCppEngine:
         kwargs.setdefault("llama_cpp", llama_cpp)
         return cls(llama, model_id or _SPLIT_PART.sub("", gguf.stem), **kwargs)
 
-    def generate(self, prompt: str, options: GenerationOptions) -> LlmOutput:
+    def generate(self, prompt: str, options: GenerationOptions, *, reuse_prompt_cache: bool = False) -> LlmOutput:
         """프롬프트로 답변을 생성한다(C-30).
 
         첫 생성은 temperature 0·고정 시드로 불린다(NFR-10). 토큰을 하나씩 받으며 취소 여부를 확인한다(C-31).
-        토큰 로그확률(want_logprobs)은 검증 확장(V-06)에서 logits_processor로 모은다. 그 전에 요청하면
-        조용히 None을 돌려주지 않고 NotImplementedError를 던진다.
+        options.want_logprobs면 생성 단계마다 '고른 토큰의 로그확률'을 모아 LlmOutput.token_logprobs로 돌려준다(V-06).
 
         첫 토큰 전의 프롬프트 처리(Pi에서 수십 초)는 토큰 단위 확인으로 끊을 수 없으므로, 이미 취소된 상태면
         시작하지 않고(이때는 생성 종료도 알리지 않는다), 처리 중에는 llama.cpp 중단 콜백으로 끊는다(ISS-002).
         프롬프트 본문의 '<|im_end|>' 같은 특수 토큰 표기는 제어 토큰이 되지 않게 일반 글자로 바꿔 넣는다(ISS-163).
+
+        reuse_prompt_cache(V-07, ISS-197): llama-cpp-python은 직전 생성과 앞부분이 같은 토큰의 KV 캐시를 말없이
+        재사용하므로, 직전에 무엇을 생성했느냐에 따라 같은 입력의 첫 생성이 달라진다(Pi 5 실측). 그래서 기본값
+        False는 생성 전에 항상 reset해 첫 생성을 직전 이력과 무관하게(NFR-10) 만들고, 재생성만 True로 불러
+        같은 프롬프트의 처리 결과를 이어 쓴다(프롬프트 처리 약 35~145초 절약, ISS-198).
+        True여도 직전 생성이 '같은 프롬프트로 끝까지 성공'한 경우에만 재사용한다. 그렇지 않으면(처음, 다른 프롬프트,
+        직전이 취소·오류로 끝나 캐시 상태를 믿을 수 없음) reset한다. 판단은 이 엔진이 직접 하므로 호출 쪽이
+        프롬프트를 비교할 필요가 없고, 잘못 켜도 결과가 틀어지지 않고 느려지기만 한다.
         """
-        if options.want_logprobs:
-            raise NotImplementedError("토큰 로그확률(want_logprobs)은 검증 확장 V-06에서 구현합니다")
         with self._lock:
             self._raise_if_cancelled()
             started = time.perf_counter()  # monotonic은 Windows(Python 3.12 이하)에서 15.6ms 단위라 짧은 생성이 0ms가 된다
+            collector = _LogprobCollector() if options.want_logprobs else None
+            self._prepare_cache(prompt, reuse_prompt_cache)
             try:
-                text, finish_reason = self._stream_text(prompt, options)
+                text, finish_reason = self._stream_text(prompt, options, collector)
+                self._cached_prompt = prompt  # 끝까지 성공했을 때만 캐시를 믿는다
             finally:
                 self._notify_end()
             elapsed_ms = (time.perf_counter() - started) * 1000
         if finish_reason == "length":  # ISS-003: 근본 해결(C-51) 전까지 INFO로 남긴다
             logger.info("생성 토큰 상한(%d)에 닿아 답변이 잘렸을 수 있습니다", options.max_tokens)
-        return LlmOutput(text=text, token_logprobs=None, elapsed_ms=elapsed_ms)
+        logprobs = collector.result() if collector is not None else None
+        return LlmOutput(text=text, token_logprobs=logprobs, elapsed_ms=elapsed_ms)
+
+    def _prepare_cache(self, prompt: str, reuse: bool) -> None:
+        """재사용할 수 없으면 KV 캐시를 비운다(V-07). 잠금 안에서만 부른다.
+
+        생성이 실패해도 다음 생성이 믿지 않도록, 시작할 때 _cached_prompt를 먼저 비우고 성공 때 다시 채운다.
+        """
+        reusable = reuse and self._cached_prompt is not None and self._cached_prompt == prompt
+        self._cached_prompt = None
+        if reusable:
+            return
+        reset = getattr(self._llama, "reset", None)
+        if callable(reset):
+            reset()
 
     def count_tokens(self, text: str) -> int:
         """text를 이 모델의 토크나이저로 센 토큰 수(C-30, ISS-161).
@@ -193,7 +218,9 @@ class LlamaCppEngine:
 
     # ------------------------------------------------------------ 내부 보조
 
-    def _stream_text(self, prompt: str, options: GenerationOptions) -> tuple[str, str | None]:
+    def _stream_text(
+        self, prompt: str, options: GenerationOptions, collector: _LogprobCollector | None = None
+    ) -> tuple[str, str | None]:
         """스트리밍으로 토큰을 받아 이어 붙인다. 취소되면 생성을 멈추고 GenerationCancelled.
 
         스트림(generator)은 이 함수 밖으로 넘기지 않고 끝에서 반드시 닫는다. 멈춰 둔 스트림을 같은 Llama로
@@ -206,6 +233,9 @@ class LlamaCppEngine:
         stream: Iterator[dict] | None = None
         pieces: list[str] = []
         finish_reason: str | None = None
+        extra: dict[str, Any] = {}
+        if collector is not None:  # 처리기는 이 호출에만 붙는다. 엔진·Llama 객체에는 남지 않는다
+            extra["logits_processor"] = _logits_processor_list(self._llama_cpp, collector)
         try:
             stream = self._llama.create_chat_completion(
                 messages=[{"role": "user", "content": _neutralize_special_marks(prompt)}],   # ISS-163
@@ -213,6 +243,7 @@ class LlamaCppEngine:
                 temperature=options.temperature,
                 seed=options.seed,
                 stream=True,
+                **extra,
             )
             for chunk in stream:
                 if hooked:  # 첫 조각이 왔으면 프롬프트 처리가 끝났다. 생성 중에는 콜백 비용을 치르지 않는다
@@ -292,6 +323,80 @@ class LlamaCppEngine:
             self._on_generation_end()
         except Exception:
             logger.exception("생성 종료 알림을 처리하지 못했습니다")
+
+
+class _LogprobCollector:
+    """생성 한 건의 토큰 로그확률 수집기(V-06). logits_processor 하나가 이것을 부른다.
+
+    설계 근거(llama-cpp-python 0.3.x): logits_processor(input_ids, scores)는 토큰을 '고르기 전'에, 그 단계의 로짓과
+    함께 불린다. 고른 토큰은 다음 호출의 input_ids[-1]에야 나타난다. 그래서
+      - 호출 i에서 로짓과 그 로그합지수를 '대기' 상태로 두고,
+      - 호출 i+1에서 input_ids[-1]이 고른 토큰이므로 대기해 둔 로짓에서 그 토큰의 로그확률을 읽는다.
+    logits_all=True(모든 위치의 로짓 보관, 메모리·속도 큼)를 쓰지 않고 한 번에 로짓 한 줄(어휘 크기)만 복사해 둔다.
+    첫 호출의 input_ids는 프롬프트 토큰뿐이므로(마지막 원소가 생성 토큰이 아님) 처음 불린 것을 기억해 구분한다.
+
+    마지막 토큰: 마지막으로 고른 토큰은 이어지는 호출이 없어 id를 알 수 없다. 모델이 종료 토큰으로 끝낸 경우(정상)
+    그 토큰은 답변 글자에 들어가지 않으므로 로그확률도 넣지 않아, 개수가 '답변 글자를 이루는 토큰 수'와 같다.
+    출력 상한(length)으로 끝난 경우에는 마지막 글자 토큰 하나의 로그확률이 빠져 개수가 1 모자란다(평균 p_tok에는
+    영향이 미미하다).
+    기록은 로짓 그대로(온도 1)의 분포다. temperature가 0보다 커도 온도를 적용하기 전 값이다.
+    처리기 안의 오류는 생성을 망치지 않게 삼키고(경고 1회), 이 수집기를 무효로 표시해 result()가 None을 준다
+    (일부만 모은 값으로 신뢰도를 계산하지 않는다).
+    """
+
+    def __init__(self) -> None:
+        self._values: list[float] = []
+        self._pending: Any = None  # 직전 호출의 로짓 복사본(float64)
+        self._pending_lse: float = 0.0
+        self._first_len: int | None = None
+        self._broken = False
+
+    def __call__(self, input_ids: Any, scores: Any) -> Any:
+        """llama-cpp-python 처리기 규격. scores를 바꾸지 않고 그대로 돌려준다."""
+        if not self._broken:
+            try:
+                self._observe(input_ids, scores)
+            except Exception:
+                self._broken = True
+                self._pending = None
+                try:  # 로그 호출이 실패해도 생성 쪽으로 예외를 내지 않는다
+                    logger.warning("토큰 로그확률을 모으다 오류가 나 이번 생성의 로그확률을 버립니다", exc_info=True)
+                except Exception:
+                    pass
+        return scores
+
+    def _observe(self, input_ids: Any, scores: Any) -> None:
+        import numpy as np
+
+        length = len(input_ids)
+        if self._first_len is None:
+            self._first_len = length  # 첫 호출: 프롬프트 토큰뿐
+        else:
+            if length != self._first_len + len(self._values) + 1:
+                raise ValueError(f"input_ids 길이가 예상과 다릅니다({length})")
+            token = int(input_ids[-1])
+            self._values.append(float(self._pending[token] - self._pending_lse))
+        row = np.array(scores, dtype=np.float64)  # 복사. llama-cpp-python이 같은 배열을 이어 쓸 수 있다
+        peak = float(np.max(row))
+        self._pending_lse = peak + float(np.log(np.sum(np.exp(row - peak))))
+        self._pending = row
+
+    def result(self) -> list[float] | None:
+        """모은 로그확률(생성 끝 뒤에 부른다). 무효면 None. 대기 중이던 로짓은 여기서 버린다."""
+        self._pending = None
+        return None if self._broken else list(self._values)
+
+
+def _logits_processor_list(llama_cpp: Any, processor: Any) -> Any:
+    """llama-cpp-python의 LogitsProcessorList로 처리기를 감싼다. 모듈이 없으면(가짜 시험) 평범한 list.
+
+    실제 Llama는 이 목록 자체를 함수처럼 부르므로(list 하위 클래스에 __call__이 있다) 평범한 list로는 안 된다.
+    최상위에 없으면 llama_cpp.llama 안에서 찾는다.
+    """
+    factory = getattr(llama_cpp, "LogitsProcessorList", None) or getattr(
+        getattr(llama_cpp, "llama", None), "LogitsProcessorList", None
+    )
+    return factory([processor]) if factory is not None else [processor]
 
 
 def _decode_status(exc: BaseException) -> int | None:
