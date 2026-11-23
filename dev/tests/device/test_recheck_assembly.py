@@ -227,3 +227,135 @@ def test_app_hands_the_recheck_generator_to_the_pipeline_only_for_recheck(tmp_pa
     assert recheck_app.pipeline.parts.answer_generator is marker.regenerator
     none_app = _start(tmp_path / "b", Core(), "NONE")
     assert none_app.pipeline.parts.answer_generator is None
+
+
+# ---------------------------------------------------------------- 규칙 묶음 전달(독립 변이 시험 #22~27·35·39·40·43)
+
+RULES = {"equipment": {"펌프 P-101": ["P-101"]}, "measured_terms": ["압력"],
+         "numeric_qualifier_groups": {"운전": ["운전"]}}
+
+
+class _Capture:
+    """생성자 인자를 남기는 가짜 클래스."""
+
+    made: list = []
+
+    def __init__(self, *args, **kwargs):
+        self.args, self.kwargs = args, kwargs
+        type(self).made.append(self)
+
+    def find_majority(self, answers):
+        raise AssertionError("부르지 않는다")
+
+
+def _capture_class():
+    return type("Capture", (_Capture,), {"made": []})
+
+
+def test_rule_bundle_reaches_both_grounding_checker_and_judge(tmp_path, monkeypatch):
+    from ondevice_rag.device.verification import grounding_checker as grounding_module
+    from ondevice_rag.ragcore.verification import answer_agreement_judge as judge_module
+
+    grounding_cls, judge_cls = _capture_class(), _capture_class()
+    monkeypatch.setattr(grounding_module, "GroundingChecker", grounding_cls)
+    monkeypatch.setattr(judge_module, "AnswerAgreementJudge", judge_cls)
+    checker = _checker(_mapping(tmp_path))
+    expected = dict(equipment_dictionary=RULES["equipment"], measured_terms=RULES["measured_terms"],
+                    qualifier_groups=RULES["numeric_qualifier_groups"])
+    none = dict(equipment_dictionary=None, measured_terms=None, qualifier_groups=None)
+
+    assert grounding_cls.made[-1].kwargs == none                       # 규칙 묶음 없음
+    assert {k: judge_cls.made[-1].kwargs[k] for k in none} == none
+    checker.with_rules(RULES)
+    assert grounding_cls.made[-1].kwargs == expected                   # 점수기의 근거 일치율 검사기도 새 규칙으로
+    assert {k: judge_cls.made[-1].kwargs[k] for k in none} == expected
+    assert judge_cls.made[-1].kwargs["embedder"] is not None
+
+
+def test_pipeline_passes_the_loaded_rule_bundle_to_with_rules_and_to_query_pipeline(tmp_path):
+    cfg = _mapping(tmp_path)
+    m.open_device_database(cfg.paths)
+    connect = m.SqliteConnector(cfg.paths.db)
+    flat = json.loads((m.PROJECT_ROOT / "rules" / "v1.json").read_text(encoding="utf-8"))
+    dictionaries = {key: value for key, value in flat.items() if key != "version"}
+    dictionaries["risk_keywords"] = {**dictionaries["risk_keywords"],
+                                     "HIGH": [*dictionaries["risk_keywords"]["HIGH"], "시험전용위험어"]}
+
+    class Recording:
+        calls: list = []
+
+        def check(self, ctx, answer):
+            raise AssertionError("부르지 않는다")
+
+        def with_rules(self, rule_bundle):
+            self.calls.append(rule_bundle)
+            return Recording()
+
+    # ① 동기화 규칙이 없으면 함께 설치된 규칙 파일의 묶음이 넘어간다
+    Recording.calls = []
+    DefaultDeviceCore().pipeline(_parts(cfg, Recording(), connect=connect))
+    assert Recording.calls and "risk_keywords" in Recording.calls[-1] and Recording.calls[-1] != m.builtin_rule_bundle()
+
+    # ② 동기화 규칙이 있으면 그 묶음이 검사기와 QueryPipeline 양쪽에 간다
+    (cfg.paths.rules / "7.json").write_text(json.dumps({"version": 7, "dictionaries": dictionaries}, ensure_ascii=False),
+                                            encoding="utf-8")
+    with connect() as conn:
+        conn.execute("INSERT INTO device_settings (key, value) VALUES ('rules_version', '7')")
+    Recording.calls = []
+    pipeline = DefaultDeviceCore().pipeline(_parts(cfg, Recording(), connect=connect))
+    assert Recording.calls and Recording.calls[-1] != m.builtin_rule_bundle()
+    assert pipeline._pipeline.risk_assessor.keyword_rule.match_level("시험전용위험어 조치").name == "HIGH"
+
+
+def test_app_passes_only_the_keywords_the_core_accepts(tmp_path):
+    from dev.tests.device.test_device_app import FakeCore
+
+    seen = {}
+
+    class EmbedderOnlyCore(FakeCore):
+        def answer_checker(self, config, engine, *, embedder=None):
+            seen["embedder"] = embedder
+            return super().answer_checker(config, engine)
+
+    app = _start(tmp_path, EmbedderOnlyCore(), "NONE")
+    assert seen["embedder"] is app.embedder
+
+
+def test_builtin_rule_bundle_is_passed_when_no_rule_file_is_usable(tmp_path, monkeypatch):
+    from ondevice_rag.device.sync import device_rule_store
+    from ondevice_rag.ragcore.pipeline import query_pipeline
+
+    broken = tmp_path / "broken_v1.json"
+    broken.write_text("{깨진 JSON", encoding="utf-8")
+    monkeypatch.setattr(device_rule_store, "default_rules_path", lambda: broken)
+    monkeypatch.setattr(query_pipeline, "default_rules_path", lambda: broken)
+    cfg = _mapping(tmp_path)
+    m.open_device_database(cfg.paths)
+
+    class Recording:
+        calls: list = []
+
+        def check(self, ctx, answer):
+            raise AssertionError("부르지 않는다")
+
+        def with_rules(self, rule_bundle):
+            self.calls.append(rule_bundle)
+            return Recording()
+
+    pipeline = DefaultDeviceCore().pipeline(_parts(cfg, Recording(), connect=m.SqliteConnector(cfg.paths.db)))
+    assert pipeline.current_source == "builtin"
+    assert Recording.calls and Recording.calls[-1] == m.builtin_rule_bundle()   # None이 아니라 내장 묶음
+
+
+def test_app_passes_progress_only_to_a_core_that_accepts_it(tmp_path):
+    from dev.tests.device.test_device_app import FakeCore
+
+    seen = {}
+
+    class ProgressOnlyCore(FakeCore):
+        def answer_checker(self, config, engine, *, progress=None):
+            seen["progress"] = progress
+            return super().answer_checker(config, engine)
+
+    app = _start(tmp_path, ProgressOnlyCore(), "NONE")
+    assert seen["progress"] is app.progress

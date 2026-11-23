@@ -751,8 +751,8 @@ class DeviceApp:
         self.engine = self._part("sLLM", lambda: core.engine(
             config, cancel_requested=self.cancel_link, on_generation_end=self.runtime.mark_generation_finished))
         self.progress = QueryProgress()   # 질문마다 reset한다. RECHECK의 "다시 확인" 안내도 이 객체로 남는다
-        checker_kwargs = ({"embedder": self.embedder, "progress": self.progress}
-                          if _accepts_keyword(core.answer_checker, "embedder") else {})
+        checker_kwargs = {name: value for name, value in (("embedder", self.embedder), ("progress", self.progress))
+                          if _accepts_keyword(core.answer_checker, name)}   # 받는 키워드만 넘긴다(기존 코어 호환)
         self.answer_checker = self._part("답변 검증기", lambda: core.answer_checker(config, self.engine, **checker_kwargs))
         # 같은 인스턴스(같은 index_lock)를 질문 처리(검색 범위)와 동기화가 함께 쓴다(D-31)
         self.switcher = LocalIndexSwitcher(self.connect, index_lock=self.index_lock, vector_store=self.vector_store)
