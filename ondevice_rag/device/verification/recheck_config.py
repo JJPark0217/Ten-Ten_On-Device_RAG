@@ -19,6 +19,8 @@ DEFAULT_ANSWER_CONFIDENCE_MIN = 0.6
 DEFAULT_WEIGHTS = (0.4, 0.2, 0.4)
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_SEEDS = (11, 23)
+# AnswerAgreementJudge.find_majority는 답변 5개까지 받는다(첫 답변 + 재생성 4회)
+MAX_REGENERATIONS = 4
 _KEYS = ("answer_confidence_min", "weights", "temperature", "seeds")
 _WEIGHT_SUM_TOLERANCE = 1e-6
 _MAX_TEMPERATURE = 2.0
@@ -74,6 +76,9 @@ class RecheckConfig:
         seeds_raw = section.get("seeds", DEFAULT_SEEDS)
         if not isinstance(seeds_raw, (list, tuple)) or not seeds_raw:
             raise RecheckConfigError(f"recheck.seeds는 비어 있지 않은 정수 목록이어야 합니다: {seeds_raw!r}")
+        if len(seeds_raw) > MAX_REGENERATIONS:
+            raise RecheckConfigError(f"recheck.seeds는 {MAX_REGENERATIONS}개 이하여야 합니다(판정기는 답변 5개까지): "
+                                     f"{seeds_raw!r}")
         if any(isinstance(item, bool) or not isinstance(item, int) for item in seeds_raw):
             raise RecheckConfigError(f"recheck.seeds는 정수여야 합니다: {seeds_raw!r}")
         if any(item < 0 for item in seeds_raw):   # llama-cpp-python에서 -1은 무작위 시드라 재현이 깨진다(NFR-10)

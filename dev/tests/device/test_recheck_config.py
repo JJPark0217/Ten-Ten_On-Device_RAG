@@ -104,6 +104,12 @@ def test_seeds_rejected(seeds):
         RecheckConfig.from_mapping(_cfg(seeds=seeds))
 
 
+def test_seeds_count_limit_matches_judge_capacity():
+    assert RecheckConfig.from_mapping(_cfg(seeds=[1, 2, 3, 4])).seeds == (1, 2, 3, 4)
+    with pytest.raises(RecheckConfigError, match="seeds"):
+        RecheckConfig.from_mapping(_cfg(seeds=[1, 2, 3, 4, 5]))
+
+
 def test_unknown_key_and_non_mapping_section_rejected():
     with pytest.raises(RecheckConfigError, match="answer_confidence_mim"):
         RecheckConfig.from_mapping(_cfg(answer_confidence_mim=0.5))
