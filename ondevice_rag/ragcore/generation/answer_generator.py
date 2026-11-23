@@ -1,5 +1,6 @@
 """Generate one answer and attach sources from the evidence actually used."""
 from __future__ import annotations
+import dataclasses
 import inspect
 from ..domain.enums import ProcessingMode
 from ..domain.exceptions import GenerationCancelled
@@ -16,10 +17,12 @@ class AnswerGenerator:
     # output limit. Keep headroom (twice the measured amount) in the reserve.
     CHAT_TEMPLATE_RESERVE = 64
 
-    def __init__(self, prompt_builder=None, k_by_mode=None, tokens_by_mode=None, seed: int = 42):
+    def __init__(self, prompt_builder=None, k_by_mode=None, tokens_by_mode=None, seed: int = 42,
+                 want_logprobs: bool = False):
         self.k_by_mode = {**self.DEFAULT_K, **(k_by_mode or {})}
         self.tokens_by_mode = {**self.DEFAULT_MAX_TOKENS, **(tokens_by_mode or {})}
         self.seed = seed
+        self.want_logprobs = bool(want_logprobs)  # 검증 확장(V-05·V-06): 토큰 로그확률을 엔진에 요청할지
         self.prompt_builder = prompt_builder or EvidencePromptBuilder()
 
     def generate(self, question: str, evidence, mode: ProcessingMode, engine, cancel_requested=None) -> GeneratedAnswer:
@@ -40,17 +43,10 @@ class AnswerGenerator:
         prompt, actual_hits = self.prompt_builder.build_with_evidence(
             question, chosen, reserve_tokens=limit + self.CHAT_TEMPLATE_RESERVE,
             token_counter=counter)
-        options = GenerationOptions(max_tokens=limit, temperature=0, seed=self.seed, want_logprobs=False)
+        options = GenerationOptions(max_tokens=limit, temperature=0, seed=self.seed,
+                                   want_logprobs=self.want_logprobs)
+        kwargs = self._engine_kwargs(engine, cancel_requested)
         generate = engine.generate
-        kwargs = {}
-        try:
-            parameters = inspect.signature(generate).parameters
-            if "cancel_requested" in parameters or any(
-                item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
-            ):
-                kwargs["cancel_requested"] = cancel_requested
-        except (TypeError, ValueError):
-            pass
         response = generate(prompt, options, **kwargs)
         if cancel_requested is not None and cancel_requested():
             raise GenerationCancelled("Query cancelled")
@@ -58,3 +54,53 @@ class AnswerGenerator:
                         for i, hit in enumerate(actual_hits, 1))
         return GeneratedAnswer(str(response.text), sources, mode, len(actual_hits), engine.model_id, prompt,
                                tuple(response.token_logprobs) if response.token_logprobs is not None else None, self.seed)
+
+    @staticmethod
+    def _engine_kwargs(engine, cancel_requested, **optional) -> dict:
+        """engine.generate가 받는 선택 인자만 골라 넘긴다(포트 시그니처는 prompt·options뿐이다).
+
+        cancel_requested는 받을 수 있으면 그대로 넘기고, optional(예: reuse_prompt_cache)은 값이 있는 것만
+        엔진이 이름을 받을 때 넘긴다. **kwargs를 받는 엔진은 모두 받는다.
+        """
+        kwargs: dict = {}
+        try:
+            parameters = inspect.signature(engine.generate).parameters
+        except (TypeError, ValueError):
+            return kwargs
+        takes_any = any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+        if "cancel_requested" in parameters or takes_any:
+            kwargs["cancel_requested"] = cancel_requested
+        for name, value in optional.items():
+            if name in parameters or takes_any:
+                kwargs[name] = value
+        return kwargs
+
+    def regenerate(self, answer: GeneratedAnswer, seed: int, engine, *, temperature: float,
+                   cancel_requested=None) -> GeneratedAnswer:
+        """같은 프롬프트로 다른 시드·온도로 다시 생성한다(V-05, AnswerRegenerator 계약).
+
+        answer.prompt를 그대로 쓰므로 근거 선택·프롬프트 조립은 다시 하지 않는다. 출력 토큰 상한은 첫 생성과 같은
+        모드 설정값이다. 바뀌는 것은 text·token_logprobs·seed·model_id뿐이고 sources·mode·k·prompt는 그대로다.
+        엔진이 reuse_prompt_cache를 받으면 켜서 넘긴다(V-07): 같은 프롬프트의 KV 캐시를 재사용해 Pi 5에서
+        수십 초 걸리는 프롬프트 처리를 건너뛴다. 첫 생성(generate)은 켜지 않으므로 재현성(NFR-10)은 그대로다.
+        """
+        if answer.mode is ProcessingMode.ABSTAIN:
+            raise ValueError("ABSTAIN must not call an LLM")
+        if not isinstance(answer.prompt, str) or not answer.prompt.strip():
+            raise ValueError("The answer has no prompt to regenerate from")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("The regeneration seed must be an integer")
+        limit = int(self.tokens_by_mode[answer.mode.value])
+        if limit <= 0:
+            raise ValueError("The output token budget must be positive")
+        if cancel_requested is not None and cancel_requested():
+            raise GenerationCancelled("Query cancelled")
+        options = GenerationOptions(max_tokens=limit, temperature=temperature, seed=seed,
+                                    want_logprobs=self.want_logprobs)
+        kwargs = self._engine_kwargs(engine, cancel_requested, reuse_prompt_cache=True)
+        response = engine.generate(answer.prompt, options, **kwargs)
+        if cancel_requested is not None and cancel_requested():
+            raise GenerationCancelled("Query cancelled")
+        logprobs = tuple(response.token_logprobs) if response.token_logprobs is not None else None
+        return dataclasses.replace(answer, text=str(response.text), token_logprobs=logprobs,
+                                   seed=seed, model_id=engine.model_id)
