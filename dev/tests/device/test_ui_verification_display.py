@@ -173,3 +173,43 @@ def test_abstain_message_matches_design_table():
     responder = AbstainResponder()
     assert responder.build_notice(AbstainReason.ENSEMBLE_DISAGREE).message == "모델 간 답변이 일치하지 않습니다. 아래 원문을 확인하세요."
     assert responder.build_notice(AbstainReason.OFFLINE_UNCERTAIN).message == "답변을 확신할 수 없습니다. 아래 원문을 확인하세요."
+
+
+# ---------------------------------------------------------------- 변이 시험 공백(독립 변이 시험 #4·13·14·16·26·31·33)
+
+def test_verification_text_function_cases():
+    from ondevice_rag.device.ui.ui_routes import VERIFICATION_INCOMPLETE, verification_text
+    server = ProcessedBy.SERVER
+    # 통과하지 못한 앙상블은 표시하지 않는다(#4)
+    assert verification_text(_ensemble(1, 3, passed=False), server) is None
+    assert verification_text(_ensemble(1, 2, timed_out=1, passed=False), server) is None
+    # 미응답이 정확히 1건인 NONE도 '서버 검증 미완료'(#13)
+    assert verification_text(AnswerCheck(method=AnswerCheckMethod.NONE, passed=True, agreeing=1, total=1,
+                                         timed_out=1), server) == VERIFICATION_INCOMPLETE
+    # NONE이 아닌 방식은 미응답이 있어도 '서버 검증 미완료'가 아니다(#14)
+    recheck = AnswerCheck(method=AnswerCheckMethod.RECHECK, passed=False, agreeing=1, total=3, timed_out=2)
+    assert verification_text(recheck, server) is None
+    assert verification_text(_ensemble(1, 3, timed_out=2, passed=False), server) is None
+    # 미응답 문구의 total·agreeing 자리(#16)
+    assert verification_text(_ensemble(2, 3, timed_out=1), server) == "3개 모델 응답, 2개 일치"
+    assert verification_text(_ensemble(3, 3), server) == "3개 모델 중 3개 일치"
+
+
+def test_no_verification_text_for_abstained_result_even_with_passed_ensemble_check(screen):
+    _, show = screen
+    notice = AbstainResponder().build_notice(AbstainReason.LOW_CONFIDENCE)
+    result = show(_result(status=QueryStatus.ABSTAINED, abstain=notice, check=_ensemble(3, 3)))
+    assert result["verification_text"] is None
+
+
+def test_ensemble_disagree_notice_has_both_sentences():
+    notice = AbstainResponder().build_notice(AbstainReason.ENSEMBLE_DISAGREE)
+    assert notice.message == "모델 간 답변이 일치하지 않습니다. 아래 원문을 확인하세요."
+    assert notice.next_action == "근거 문서를 직접 확인하세요."
+
+
+def test_verify_slot_is_hidden_until_the_script_fills_it():
+    from pathlib import Path
+    from ondevice_rag.device.ui import ui_routes
+    template = (Path(ui_routes.__file__).parent / "templates" / "answer.html").read_text(encoding="utf-8")
+    assert 'data-slot="verify" hidden' in template
