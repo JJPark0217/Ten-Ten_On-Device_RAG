@@ -252,7 +252,16 @@ class AnswerCheck:
     chosen_answer: str | None = None
     chosen_model_id: str | None = None
     chosen_token_logprobs: tuple[float, ...] | None = None
+    chosen_seed: int | None = None      # 대표 답변을 만든 시드. None이면 파이프라인이 첫 답변의 시드를 그대로 둔다(NFR-10)
     fail_reason: AbstainReason | None = None
+
+    @classmethod
+    def recheck_passed(cls, answer_confidence: float, chosen_answer: GeneratedAnswer) -> AnswerCheck:
+        """재확인 없이 통과(답변 신뢰도가 기준 이상). 대표 답변은 첫 답변 그대로다(6.4절)."""
+        return cls(method=AnswerCheckMethod.RECHECK, passed=True, agreeing=1, total=1,
+                   answer_confidence=answer_confidence, regenerations=0,
+                   chosen_answer=chosen_answer.text, chosen_model_id=chosen_answer.model_id,
+                   chosen_token_logprobs=chosen_answer.token_logprobs, chosen_seed=chosen_answer.seed)
 
 
 @dataclass(frozen=True)

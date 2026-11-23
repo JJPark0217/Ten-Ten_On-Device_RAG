@@ -296,6 +296,8 @@ class QueryPipeline:
                 if ctx.answer_check.chosen_model_id is not None:
                     changes["model_id"] = ctx.answer_check.chosen_model_id
                     changes["token_logprobs"] = ctx.answer_check.chosen_token_logprobs
+                if ctx.answer_check.chosen_seed is not None:
+                    changes["seed"] = ctx.answer_check.chosen_seed
                 ctx.answer = replace(ctx.answer, **changes)
         # Keep the chosen model metadata in the JSONL log as well as the returned answer.
         self._write_log(ctx)
