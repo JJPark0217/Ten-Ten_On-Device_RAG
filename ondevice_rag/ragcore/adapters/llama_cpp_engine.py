@@ -74,6 +74,9 @@ class LlamaCppEngine:
                       듣는다(ISS-002). 보통은 from_path()가 넘기고, 없으면(가짜 시험) 첫 토큰 전 취소는 듣지 않는다.
     """
 
+    # 토큰 로그확률(GenerationOptions.want_logprobs)을 낼 수 있다(V-06). 단말기 조립이 RECHECK를 허용할지 이 값으로 정한다
+    supports_logprobs = True
+
     def __init__(
         self,
         llama: Any,

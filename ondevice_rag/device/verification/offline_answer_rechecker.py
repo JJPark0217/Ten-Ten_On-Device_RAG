@@ -28,7 +28,8 @@ RECHECK_NOTICE = "답변을 다시 확인하고 있습니다"
 class OfflineAnswerRechecker:
     def __init__(self, scorer: ConfidenceScorer, regenerator: AnswerRegenerator, engine: Any,
                  config: RecheckConfig, judge_factory: JudgeFactory, *,
-                 rule_bundle: Mapping[str, Any] | None = None, progress: Any = None) -> None:
+                 rule_bundle: Mapping[str, Any] | None = None, progress: Any = None,
+                 rebuild: Callable[[Mapping[str, Any] | None], OfflineAnswerRechecker] | None = None) -> None:
         if len(config.seeds) > MAX_REGENERATIONS:
             raise ValueError(f"재생성 시드는 {MAX_REGENERATIONS}개 이하여야 합니다: {len(config.seeds)}개")
         self.scorer = scorer
@@ -38,10 +39,16 @@ class OfflineAnswerRechecker:
         self.judge_factory = judge_factory
         self.rule_bundle = rule_bundle
         self.progress = progress
+        self._rebuild = rebuild
         self._judge = judge_factory(rule_bundle)
 
     def with_rules(self, rule_bundle: Mapping[str, Any] | None) -> OfflineAnswerRechecker:
-        """같은 부품·설정으로 규칙 묶음만 바꾼 검사기. 판정기를 새로 만든다."""
+        """같은 설정으로 규칙 묶음만 바꾼 검사기.
+
+        rebuild가 있으면 그것으로 만든다(점수기의 GroundingChecker도 규칙 묶음의 장비 사전·측정 항목을 쓰므로 점수기까지
+        새로 만들어야 한다). 없으면 같은 점수기로 판정기만 새로 만든다."""
+        if self._rebuild is not None:
+            return self._rebuild(rule_bundle)
         return OfflineAnswerRechecker(self.scorer, self.regenerator, self.engine, self.config, self.judge_factory,
                                       rule_bundle=rule_bundle, progress=self.progress)
 

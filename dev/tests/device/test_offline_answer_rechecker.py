@@ -187,3 +187,16 @@ def test_works_inside_query_pipeline_call_convention():
     import inspect
 
     assert "cancel_requested" in inspect.signature(OfflineAnswerRechecker.check).parameters
+
+
+def test_with_rules_uses_rebuild_when_given():
+    built = []
+
+    def rebuild(rule_bundle):
+        built.append(rule_bundle)
+        return "새 검사기"
+
+    scorer, regen, judge = Scorer(0.3), Regen({}), Judge()
+    rechecker = OfflineAnswerRechecker(scorer, regen, object(), RecheckConfig(), lambda b: judge, rebuild=rebuild)
+    assert rechecker.with_rules({"v": 3}) == "새 검사기" and built == [{"v": 3}]
+    assert rechecker.with_rules(None) == "새 검사기" and built == [{"v": 3}, None]

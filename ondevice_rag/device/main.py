@@ -75,6 +75,7 @@ import yaml
 
 from ondevice_rag.device.query.device_query_coordinator import SERVER_TIMEOUT_S, DeviceQueryCoordinator
 from ondevice_rag.device.query.query_progress import QueryProgress
+from ondevice_rag.device.verification.recheck_config import RecheckConfig, RecheckConfigError
 from ondevice_rag.device.query.query_summary_log import QuerySummaryLog
 from ondevice_rag.device.query.rule_aware_pipeline import RuleAwarePipeline, RulesVersionSetting
 from ondevice_rag.device.remote.device_identity_store import DeviceIdentityStore
@@ -244,6 +245,7 @@ class DeviceConfig:
     server_timeout_s: float = SERVER_TIMEOUT_S
     page_size: int = 200
     answer_check: str = "NONE"
+    recheck: RecheckConfig | None = None   # answer_check.device가 RECHECK일 때만 읽는다(V-14). NONE이면 None
     device_llm_path: Path | None = None
     embedding_path: Path | None = None
     risk_classifier_path: Path | None = None
@@ -273,6 +275,10 @@ class DeviceConfig:
         if answer_check not in ANSWER_CHECK_MODES:
             raise DeviceConfigError(f"answer_check.device는 {'·'.join(ANSWER_CHECK_MODES)} 중 하나여야 합니다: "
                                     f"{check.get('device')!r}")
+        try:   # 틀린 recheck 설정은 모델을 읽기 전에 시작을 멈춘다. NONE이면 읽지 않는다
+            recheck = RecheckConfig.from_mapping(cfg) if answer_check == "RECHECK" else None
+        except RecheckConfigError as error:
+            raise DeviceConfigError(str(error)) from error
         llm_id = _text(models.get("device_llm"), "models.device_llm")
         embedding_id = _text(models.get("embedding"), "models.embedding")
         if llm_id is None or embedding_id is None:
@@ -289,6 +295,7 @@ class DeviceConfig:
                                               SERVER_TIMEOUT_S),
             page_size=_positive_int(sync.get("page_size"), "sync.page_size", 200),
             answer_check=answer_check,
+            recheck=recheck,
             device_llm_path=_path(models.get("device_llm_path"), "models.device_llm_path", base_dir),
             embedding_path=_path(models.get("embedding_path"), "models.embedding_path", base_dir),
             risk_classifier_path=_path(models.get("risk_classifier_path"), "models.risk_classifier_path", base_dir),
@@ -360,6 +367,9 @@ class CoreParts:
     risk_classifier: Any = None  # RiskClassifier. 모델 파일이 없으면 None(RiskAssessment.classifier_level이 None, 4.3절)
     # 단말기 DB 연결(규칙 적재가 device_settings.rules_version을 읽는다, D-21). 없으면 동기화 규칙 없이 만든다
     connect: Callable[[], Any] | None = None
+    # 첫 생성에도 쓸 생성기. 재확인(RECHECK)은 첫 답변의 토큰 로그확률이 필요해 want_logprobs=True인 생성기를 파이프라인에도
+    # 넣는다(V-16). None이면 QueryPipeline이 기본 생성기를 만든다
+    answer_generator: Any = None
 
 
 class DeviceCore(Protocol):
@@ -377,7 +387,10 @@ class DeviceCore(Protocol):
     def engine(self, config: DeviceConfig, *, cancel_requested: Callable[[], bool],
                on_generation_end: Callable[[], None]) -> Any: ...
 
-    def answer_checker(self, config: DeviceConfig, engine: Any) -> Any: ...
+    def answer_checker(self, config: DeviceConfig, engine: Any, *, embedder: Any = None,
+                       progress: Any = None) -> Any:
+        """embedder·progress는 RECHECK(검증 확장)에서 쓴다. 이 키워드를 받지 않는 코어에는 넘기지 않는다."""
+        ...
 
     def pipeline(self, parts: CoreParts) -> _Pipeline: ...
 
@@ -473,14 +486,57 @@ class DefaultDeviceCore:
         except FileNotFoundError as error:   # 빈 models/llm/ 등. 경로가 없을 때와 같게 빠진 부품으로 본다
             raise MissingComponent("LlamaCppEngine(C-30)", f"모델 파일이 없습니다: {error}") from error
 
-    def answer_checker(self, config: DeviceConfig, engine: Any) -> Any:
+    def answer_checker(self, config: DeviceConfig, engine: Any, *, embedder: Any = None,
+                       progress: Any = None) -> Any:
         if config.answer_check == "RECHECK":
-            _load_class("ondevice_rag.device.verification.offline_answer_rechecker", "OfflineAnswerRechecker",
-                        "OfflineAnswerRechecker(검증 확장)")
-            raise MissingComponent("OfflineAnswerRechecker(검증 확장)", "생성 방법이 아직 정해지지 않았습니다")
+            return self._recheck_checker(config, engine, embedder, progress)
         cls = _load_class("ondevice_rag.ragcore.verification.pass_through_answer_checker",
                           "PassThroughAnswerChecker", "PassThroughAnswerChecker")
         return self._construct(cls, "PassThroughAnswerChecker")
+
+    @staticmethod
+    def _recheck_checker(config: DeviceConfig, engine: Any, embedder: Any, progress: Any) -> Any:
+        """answer_check.device = RECHECK: 오프라인 재확인기(V-10)를 조립한다(V-16).
+
+        - 엔진이 토큰 로그확률을 낼 수 있어야 한다(supports_logprobs가 True). 못 내면 p_tok가 없어 모든 질문이
+          재생성으로 가므로 시작할 때 거부한다(Pi 5에서 질문마다 재생성 2회)
+        - 판정기는 규칙 묶음의 장비 사전·측정 항목·수치 한정어를 쓰고 규칙은 동기화로 바뀐다. 그래서 규칙 묶음마다
+          점수기(GroundingChecker)와 판정기를 새로 만드는 make()를 재확인기에 넘겨, with_rules가 그것을 부른다
+        - 첫 생성도 로그확률이 필요하다: 같은 AnswerGenerator(want_logprobs=True)를 재확인기가 재생성에 쓰고,
+          CoreParts.answer_generator로 파이프라인에도 넣는다"""
+        from ondevice_rag.device.verification.answer_confidence_scorer import AnswerConfidenceScorer
+        from ondevice_rag.device.verification.grounding_checker import GroundingChecker
+        from ondevice_rag.device.verification.offline_answer_rechecker import OfflineAnswerRechecker
+        from ondevice_rag.ragcore.generation.answer_generator import AnswerGenerator
+        from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+        if getattr(engine, "supports_logprobs", False) is not True:
+            raise MissingComponent("sLLM 토큰 로그확률(V-06)", "엔진이 토큰 로그확률을 내지 못해 RECHECK를 쓸 수 없습니다 "
+                                                                "(answer_check.device를 NONE으로 두세요)")
+        if embedder is None:
+            raise MissingComponent("임베딩 모델", "RECHECK의 판정기에 임베딩 모델이 필요합니다")
+        recheck = config.recheck or RecheckConfig()
+        raw = config.raw
+        mode_settings = raw.get("mode") or {}
+        agreement = raw.get("agreement") or {}
+        generator = AnswerGenerator(k_by_mode=mode_settings.get("k") or {},
+                                    tokens_by_mode=mode_settings.get("max_tokens") or {}, want_logprobs=True)
+        thresholds = {key: agreement[key] for key in ("numeric_tolerance", "step_order_min", "semantic_min")
+                      if key in agreement}
+
+        def make(bundle: Mapping[str, Any] | None) -> Any:
+            rules = bundle or {}
+            terms = dict(equipment_dictionary=rules.get("equipment"), measured_terms=rules.get("measured_terms"),
+                         qualifier_groups=rules.get("numeric_qualifier_groups"))
+            scorer = AnswerConfidenceScorer(recheck, GroundingChecker(**terms))
+            return OfflineAnswerRechecker(
+                scorer, generator, engine, recheck,
+                lambda b: AnswerAgreementJudge(embedder=embedder, **thresholds, **{
+                    "equipment_dictionary": (b or {}).get("equipment"), "measured_terms": (b or {}).get("measured_terms"),
+                    "qualifier_groups": (b or {}).get("numeric_qualifier_groups")}),
+                rule_bundle=bundle, progress=progress, rebuild=make)
+
+        return make(None)
 
     def pipeline(self, parts: CoreParts) -> _Pipeline:
         """QueryPipeline(C-20)에 부품을 넣고 규칙 적재 포장(RuleAwarePipeline, D-21)으로 감싼다.
@@ -500,11 +556,18 @@ class DefaultDeviceCore:
             embedder=parts.embedder, vector_store=parts.vector_store, engine=parts.engine,
             answer_checker=parts.answer_checker, classifier=parts.risk_classifier, processed_by=ProcessedBy.DEVICE,
             config=dict(config.raw), data_root=config.paths.data_root)
+        if parts.answer_generator is not None:
+            kwargs["answer_generator"] = parts.answer_generator
         if parts.connect is None:
             return self._construct(cls, "QueryPipeline(C-20)", **kwargs)
+        # 규칙 묶음에 따라 달라지는 검사기(RECHECK의 with_rules)는 규칙 판마다 새로 만든다(V-16). 없는 검사기는 그대로
+        rebind = getattr(type(parts.answer_checker), "with_rules", None)
 
         def build(rule_bundle: dict | None) -> Any:
             bundle = rule_bundle if rule_bundle is not None else builtin_rule_bundle()
+            if callable(rebind):
+                return self._construct(cls, "QueryPipeline(C-20)", **{**kwargs, "answer_checker": rebind(
+                    parts.answer_checker, bundle)}, rule_bundle=bundle)
             return self._construct(cls, "QueryPipeline(C-20)", **kwargs, rule_bundle=bundle)
 
         return RuleAwarePipeline(build, DeviceRuleStore(config.paths.rules), RulesVersionSetting(parts.connect))
@@ -687,14 +750,19 @@ class DeviceApp:
         self.cancel_link = CancelLink()
         self.engine = self._part("sLLM", lambda: core.engine(
             config, cancel_requested=self.cancel_link, on_generation_end=self.runtime.mark_generation_finished))
-        self.answer_checker = self._part("답변 검증기", lambda: core.answer_checker(config, self.engine))
+        self.progress = QueryProgress()   # 질문마다 reset한다. RECHECK의 "다시 확인" 안내도 이 객체로 남는다
+        checker_kwargs = ({"embedder": self.embedder, "progress": self.progress}
+                          if _accepts_keyword(core.answer_checker, "embedder") else {})
+        self.answer_checker = self._part("답변 검증기", lambda: core.answer_checker(config, self.engine, **checker_kwargs))
         # 같은 인스턴스(같은 index_lock)를 질문 처리(검색 범위)와 동기화가 함께 쓴다(D-31)
         self.switcher = LocalIndexSwitcher(self.connect, index_lock=self.index_lock, vector_store=self.vector_store)
         if self.missing:
             self.pipeline: _Pipeline = UnavailablePipeline(self.missing)
         else:
             parts = CoreParts(config, self.engine, self.embedder, self.vector_store, self.answer_checker,
-                              self.risk_classifier, connect=self.connect)
+                              self.risk_classifier, connect=self.connect,
+                              answer_generator=(getattr(self.answer_checker, "regenerator", None)
+                                                if config.answer_check == "RECHECK" else None))
             pipeline = self._part("질의 파이프라인", lambda: core.pipeline(parts))
             if pipeline is None and not self.missing:     # 부품을 만들었다는데 파이프라인이 없다(조립 결함)
                 raise DeviceStartError(2, "질의 파이프라인을 만들지 못했습니다(pipeline()이 None을 돌려줌)")
@@ -704,7 +772,6 @@ class DeviceApp:
             logger.warning("임베더 model_id(%s)가 models.embedding(%s)과 다릅니다. 동기화 계획 요청에는 임베더 값을 씁니다",
                            embedder_id, config.embedding_id)
         self.embedding_model_id = embedder_id or config.embedding_id
-        self.progress = QueryProgress()
         self.coordinator = DeviceQueryCoordinator(
             settings=self.settings, runtime=self.runtime, server=self.api, index=self.switcher,
             pipeline=self.pipeline, history=self.history, connect=self.connect, progress=self.progress,
