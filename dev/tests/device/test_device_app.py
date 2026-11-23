@@ -873,15 +873,10 @@ def test_default_core_embedder(tmp_path, monkeypatch):
     assert (made.model_path, made.model_id) == (tmp_path / "models" / "emb", "e5")
 
 
-def test_default_core_recheck_needs_extension(tmp_path, monkeypatch):
-    class Module:
-        OfflineAnswerRechecker = object
-        PassThroughAnswerChecker = object
-
-    monkeypatch.setattr(m.importlib, "import_module", lambda name: Module)
+def test_default_core_recheck_needs_logprob_engine(tmp_path):
     cfg = DeviceConfig.from_mapping({"device": {"server_url": "http://s"}, "models": {"device_llm": "q", "embedding": "e"},
                                      "answer_check": {"device": "RECHECK"}}, base_dir=tmp_path)
-    with pytest.raises(MissingComponent, match="검증 확장"):
+    with pytest.raises(MissingComponent, match="로그확률"):
         DefaultDeviceCore().answer_checker(cfg, engine=None)
     assert DefaultDeviceCore().answer_checker(config_for(tmp_path), engine=None) is not None   # NONE → PassThrough
 
