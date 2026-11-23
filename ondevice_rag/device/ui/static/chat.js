@@ -535,6 +535,9 @@
       place.className = "tag " + (result.processed_by === "DEVICE" ? "off" : "srv");
       slot(node, "meta").textContent = result.meta_text || "";
       this._fillAnswerText(slot(node, "text"), result.answer || "");
+      const verify = slot(node, "verify");
+      verify.hidden = !result.verification_text;
+      verify.textContent = result.verification_text || "";
       this._fillSources(slot(node, "sources"), result.sources || []);
       const note = slot(node, "offline-note");
       note.hidden = !result.offline_notice;

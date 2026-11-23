@@ -71,13 +71,14 @@ from ondevice_rag.device.storage.device_settings_repository import DeviceSetting
 from ondevice_rag.device.sync.device_sync_agent import SyncProgress, SyncStage, SyncTrigger
 from ondevice_rag.ragcore.domain.enums import (
     AbstainReason,
+    AnswerCheckMethod,
     DeviceStatus,
     OperatingMode,
     ProcessedBy,
     QueryStatus,
     ResourceLevel,
 )
-from ondevice_rag.ragcore.domain.objects import QueryResult, RetrievedChunk
+from ondevice_rag.ragcore.domain.objects import AnswerCheck, QueryResult, RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,7 @@ PLACE_LABELS = {ProcessedBy.SERVER: "서버 답변", ProcessedBy.DEVICE: "오프
 OFFLINE_NOTICE = "단말기에 저장된 문서로 답했습니다. 연결되면 서버에서 다시 확인합니다."
 FAILED_MESSAGE = "답변을 만들지 못했습니다. 다시 질문해 주세요."
 CANCELLED_MESSAGE = "질문을 취소했습니다."
+VERIFICATION_INCOMPLETE = "서버 검증 미완료"
 SOURCE_TEXT_MISSING = "원문을 단말기에서 찾지 못했습니다."
 
 # 답변 로딩 말풍선(SCR-D02)의 단계 줄. QueryProgress의 단계 문구를 이 순서의 칸으로 바꾼다
@@ -541,6 +543,23 @@ def _source_entries(refs: list[_Ref], text_of: Callable[[str], str | None]) -> l
     return entries
 
 
+def verification_text(check: AnswerCheck | None, processed_by: ProcessedBy) -> str | None:
+    """답변 말풍선의 검증 표시(SCR-D03, FR-21·FR-22). 서버 답변의 앙상블 결과만 보인다.
+
+    ENSEMBLE 통과: 'N개 모델 중 N개 일치'. 미응답(timed_out)이 있으면 total이 응답한 모델 수라서 'N개 모델 응답, M개 일치'.
+    NONE이고 timed_out이 1 이상이면 주 모델 말고 응답이 없던 것이라 '서버 검증 미완료'. 검증 없음(NONE, timed_out 0)·
+    재확인(RECHECK)·단말기 답변은 표시하지 않는다."""
+    if check is None or processed_by is not ProcessedBy.SERVER:
+        return None
+    if check.method is AnswerCheckMethod.ENSEMBLE and check.passed:
+        if check.timed_out > 0:
+            return f"{check.total}개 모델 응답, {check.agreeing}개 일치"
+        return f"{check.total}개 모델 중 {check.agreeing}개 일치"
+    if check.method is AnswerCheckMethod.NONE and check.timed_out > 0:
+        return VERIFICATION_INCOMPLETE
+    return None
+
+
 def _local_text(at: datetime, tz: tzinfo | None) -> str:
     return at.astimezone(tz).strftime("%m-%d %H:%M")
 
@@ -736,6 +755,8 @@ class UiEndpoints:
             "place_label": PLACE_LABELS[result.processed_by],
             "meta_text": meta,
             "answer": result.answer,
+            "verification_text": (verification_text(result.answer_check, result.processed_by)
+                                  if result.status is QueryStatus.ANSWERED else None),
             "sources": _source_entries(refs, text_of),
             "offline_notice": OFFLINE_NOTICE if offline and result.status is QueryStatus.ANSWERED else None,
             "stale_warning": stale_warning,
