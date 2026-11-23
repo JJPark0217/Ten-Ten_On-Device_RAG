@@ -8,7 +8,7 @@ _MESSAGES = {
     AbstainReason.EQUIPMENT_AMBIGUOUS: ("어떤 장비인지 선택해 주세요.", "장비를 선택한 뒤 다시 질문하세요."),
     AbstainReason.VALUE_CONFLICT: ("문서 간 수치가 다릅니다. 관리자 확인이 필요합니다.", "아래 출처를 확인하세요."),
     AbstainReason.OFFLINE_UNCERTAIN: ("답변을 확신할 수 없습니다. 아래 원문을 확인하세요.", "근거 문서를 직접 확인하세요."),
-    AbstainReason.ENSEMBLE_DISAGREE: ("모델 간 답변이 일치하지 않습니다.", "근거 문서를 직접 확인하세요."),
+    AbstainReason.ENSEMBLE_DISAGREE: ("모델 간 답변이 일치하지 않습니다. 아래 원문을 확인하세요.", "근거 문서를 직접 확인하세요."),
 }
 
 

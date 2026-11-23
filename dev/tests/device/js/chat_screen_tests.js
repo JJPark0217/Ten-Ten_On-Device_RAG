@@ -482,6 +482,53 @@
     check(bubble.querySelector('[data-slot="candidates"]').hidden, "장비 후보 없음");
   });
 
+  for (const [name, job, text] of [
+    ["verification-text", "job_verify_all", "3개 모델 중 3개 일치"],
+    ["verification-partial", "job_verify_partial", "2개 모델 응답, 2개 일치"],
+    ["verification-incomplete", "job_verify_incomplete", "서버 검증 미완료"],
+  ]) {
+    await scenario(name, async (ctx) => {
+      await started(ctx);
+      await askAndFinish(ctx, "질문", [F[job]]);
+      const note = $('[data-role="answer"] [data-slot="verify"]');
+      check(visible(note), "검증 표시 보임");
+      eq(note.textContent, text, "검증 표시 문구");
+      check(!!$('[data-role="answer"] [data-slot="text"]').textContent, "답변은 숨기지 않는다");
+    });
+  }
+
+  await scenario("verification-none", async (ctx) => {
+    await started(ctx);
+    await askAndFinish(ctx, "질문", [F.job_verify_none]);
+    check(!visible($('[data-role="answer"] [data-slot="verify"]')), "검증 기록이 없으면 표시 없음");
+  });
+
+  await scenario("abstain-ensemble-disagree", async (ctx) => {
+    await started(ctx);
+    await askAndFinish(ctx, "질문", [F.job_ensemble_disagree]);
+    const bubble = $('[data-role="abstain"]');
+    check(bubble.classList.contains("warnline") && visible(bubble.querySelector('[data-slot="warn-icon"]')), "주황 테두리·아이콘");
+    eq(bubble.querySelector('[data-slot="message"]').textContent, "모델 간 답변이 일치하지 않습니다.", "첫 문장");
+    const detail = bubble.querySelector('[data-slot="detail"]');
+    check(visible(detail), "나머지 문장 보임");
+    eq(detail.textContent, "아래 원문을 확인하세요.", "나머지 문장");
+    eq(Array.from(bubble.querySelectorAll(".src")).map((b) => b.textContent), ["[1] MEP-803A 운용교범 v2 p.34"], "출처 버튼");
+    bubble.querySelector(".src").click();
+    eq($("#sheet-text").textContent, "비상 시에는 먼저 주 차단기를 OFF 위치로 내려 부하를 분리한다.", "근거 원문");
+  });
+
+  await scenario("abstain-offline-uncertain", async (ctx) => {
+    await started(ctx);
+    await askAndFinish(ctx, "질문", [F.job_offline_uncertain]);
+    const bubble = $('[data-role="abstain"]');
+    check(bubble.classList.contains("warnline"), "주황 테두리");
+    eq(bubble.querySelector('[data-slot="message"]').textContent, "답변을 확신할 수 없습니다.", "첫 문장");
+    eq(bubble.querySelector('[data-slot="detail"]').textContent, "아래 원문을 확인하세요.", "나머지 문장");
+    eq(Array.from(bubble.querySelectorAll(".src")).map((b) => b.textContent), ["[1] MEP-803A 운용교범 v2 p.34"], "출처 버튼");
+    bubble.querySelector(".src").click();
+    eq([$("#sheet-title").textContent, $("#sheet-text").textContent], ["[1] MEP-803A 운용교범 v2", "오프라인 근거 원문"], "근거 원문");
+  });
+
   await scenario("abstain-equipment", async (ctx) => {
     await started(ctx);
     await askAndFinish(ctx, "연료 밸브 점검 주기는?", [F.job_ambiguous]);

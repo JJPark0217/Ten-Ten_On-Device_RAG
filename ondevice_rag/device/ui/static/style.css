@@ -80,6 +80,7 @@ svg.s { width: 18px; height: 18px; }
 .ref { color: var(--accent); }
 .answer-text { white-space: pre-wrap; }
 .offline-note { margin-top: 8px; }
+.verify-note { margin-top: 6px; }
 .inline-warn { font-size: 15px; color: var(--warn); margin-top: 6px; display: flex; gap: 6px; align-items: center; }
 
 .srcs { display: flex; flex-wrap: wrap; }

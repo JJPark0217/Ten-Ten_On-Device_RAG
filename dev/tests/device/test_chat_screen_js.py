@@ -32,6 +32,7 @@ from ondevice_rag.device.ui.ui_routes import (
 )
 from ondevice_rag.ragcore.domain.enums import (
     AbstainReason,
+    AnswerCheckMethod,
     DeviceStatus,
     FinalProcessingMode,
     OperatingMode,
@@ -41,11 +42,15 @@ from ondevice_rag.ragcore.domain.enums import (
 )
 from ondevice_rag.ragcore.domain.objects import (
     AbstainNotice,
+    AnswerCheck,
     ConflictingValue,
     QueryResult,
+    RetrievedChunk,
     SourceRef,
     ValueConflict,
 )
+
+from ondevice_rag.ragcore.generation.abstain_responder import AbstainResponder
 
 jinja2 = pytest.importorskip("jinja2")
 
@@ -105,13 +110,14 @@ def _view(**changes) -> DeviceStatusView:
     return replace(base, **changes)
 
 
-def _result(by=ProcessedBy.SERVER, *, status=QueryStatus.ANSWERED, text=None, sources=(), abstain=None) -> QueryResult:
+def _result(by=ProcessedBy.SERVER, *, status=QueryStatus.ANSWERED, text=None, sources=(), abstain=None,
+            check=None) -> QueryResult:
     return QueryResult(
         query_id="q", status=status,
         processing_mode={QueryStatus.ANSWERED: FinalProcessingMode.NORMAL, QueryStatus.ABSTAINED:
                          FinalProcessingMode.ABSTAIN, QueryStatus.FAILED: FinalProcessingMode.ERROR}[status],
         processed_by=by, operating_mode=OperatingMode.INTERNAL if by is ProcessedBy.SERVER else OperatingMode.OFFLINE,
-        db_version=57, answer=text, sources=tuple(sources), abstain=abstain)
+        db_version=57, answer=text, sources=tuple(sources), abstain=abstain, answer_check=check)
 
 
 def build_fixtures() -> dict:
@@ -167,6 +173,20 @@ def build_fixtures() -> dict:
     f["server_answer"] = ep.result_payload(_result(text=stop, sources=src))
     f["offline_answer"] = ep.result_payload(_result(ProcessedBy.DEVICE, text=stop, sources=src),
                                             _view(synced_at=OLD, db_stale=True))
+    for name, check in (
+            ("all", AnswerCheck(AnswerCheckMethod.ENSEMBLE, True, agreeing=3, total=3)),
+            ("partial", AnswerCheck(AnswerCheckMethod.ENSEMBLE, True, agreeing=2, total=2, timed_out=1)),
+            ("incomplete", AnswerCheck(AnswerCheckMethod.NONE, True, agreeing=1, total=1, timed_out=2)),
+            ("none", AnswerCheck(AnswerCheckMethod.NONE, True, agreeing=1, total=1))):
+        f[f"verify_{name}"] = ep.result_payload(_result(text=stop, sources=src, check=check))
+    responder = AbstainResponder()
+    f["ensemble_disagree"] = ep.result_payload(_result(status=QueryStatus.ABSTAINED, sources=src[:1],
+                                                       abstain=responder.build_notice(AbstainReason.ENSEMBLE_DISAGREE)))
+    f["offline_uncertain"] = ep.result_payload(_result(
+        ProcessedBy.DEVICE, status=QueryStatus.ABSTAINED, abstain=responder.build_notice(
+            AbstainReason.OFFLINE_UNCERTAIN, {"evidence": (RetrievedChunk(
+                chunk_id="803-34", doc_id=1, doc_name="MEP-803A 운용교범", version="2", page=34, section="비상 정지",
+                access_level=1, equipment="MEP-803A", text="오프라인 근거 원문", similarity=0.8),)})))
     f["xss_answer"] = ep.result_payload(_result(text='<img src=x onerror="window.__xss=1"> 확인 [1]', sources=src[:1]))
     f["conflict"] = ep.result_payload(_result(status=QueryStatus.ABSTAINED, sources=src, abstain=AbstainNotice(
         AbstainReason.VALUE_CONFLICT, "문서 간 내용이 다릅니다(A 문서: 30초 / B 문서: 60초). 관리자 확인이 필요합니다.",
@@ -194,7 +214,9 @@ def build_fixtures() -> dict:
     f["job_empty"] = job(JobState.ERROR, error=JobError.EMPTY_LOCAL_INDEX)
     f["job_pending"] = job(JobState.ERROR, error=JobError.DEVICE_NOT_ACTIVE, device_status=DeviceStatus.SUSPENDED)
     f["job_server_error"] = job(JobState.ERROR, error=JobError.SERVER_ERROR)
-    for name in ("server_answer", "offline_answer", "xss_answer", "conflict", "ambiguous", "no_result", "failed"):
+    for name in ("server_answer", "offline_answer", "xss_answer", "conflict", "ambiguous", "no_result", "failed",
+                 "verify_all", "verify_partial", "verify_incomplete", "verify_none", "ensemble_disagree",
+                 "offline_uncertain"):
         f[f"job_{name}"] = {**job(JobState.DONE), "result": f[name]}
     return f
 
@@ -244,11 +266,13 @@ def test_chat_screen_ran_every_scenario(js_results):
         "status", "status-stale", "status-token-rejected", "status-pending", "status-suspended", "status-locked", "status-critical",
         "status-unknown", "sync-progress", "sync-events", "link-toasts", "settings-unreadable", "query-busy-status",
         "ask-answer", "empty-question", "source-sheet", "offline-answer", "xss", "abstain-conflict",
-        "abstain-equipment", "abstain-no-result", "failed-result", "cancel", "cancel-failure", "empty-index",
+        "abstain-equipment", "abstain-no-result", "verification-text", "verification-partial", "verification-incomplete", "verification-none",
+        "abstain-ensemble-disagree",
+        "abstain-offline-uncertain", "failed-result", "cancel", "cancel-failure", "empty-index",
         "device-not-active", "server-error", "busy-409", "job-404", "new-chat", "new-chat-during-job",
         "lock-toggle", "lock-failure", "sync-request", "sync-refused", "touch-size", "busy-flag-cleared",
         "hidden-css", "sync-epoch", "http-api", "lock-pause-failure", "job-unreachable", "job-recovers",
         "job-unreachable-slow", "keep-bottom-on-shrink",
     }
     assert expected <= set(js_results["sections"]), expected - set(js_results["sections"])
-    assert js_results["cases"] >= 233     # 11-20 기준 확인 수(11-13에는 168, 11-14에는 223). 시험을 더하면 이 값도 올린다
+    assert js_results["cases"] >= 254     # 11-24 기준 확인 수(11-20에는 233)(11-13에는 168, 11-14에는 223). 시험을 더하면 이 값도 올린다
