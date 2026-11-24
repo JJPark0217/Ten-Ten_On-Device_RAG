@@ -40,6 +40,17 @@ _PV_COLUMNS = ("p.rowid, p.record_id, p.verdict, p.server_answer, p.server_sourc
 _JOIN_COLUMNS = _PV_COLUMNS + ", " + ", ".join(f"o.{c.strip()}" for c in _RECORD_COLUMNS.split(","))
 _PV_WIDTH = 9
 
+# CROSS JOIN은 SQLite가 왼쪽(판정)부터 읽게 고정한다. 기본 JOIN은 단말기 이력 인덱스에서 시작해 그 단말기의 이력
+# 전체(수만 건)를 훑었다(EXPLAIN QUERY PLAN으로 확인). 판정 쪽에서 시작하면 미전달 건·seq 범위만 읽는다.
+_HAS_UNDELIVERED_SQL = (
+    "SELECT EXISTS (SELECT 1 FROM post_verifications p CROSS JOIN offline_records o ON o.record_id = p.record_id "
+    "WHERE p.delivered_at IS NULL AND o.device_id = ?)"
+)
+_LIST_AFTER_SQL = (
+    "SELECT {columns} FROM post_verifications p CROSS JOIN offline_records o ON o.record_id = p.record_id "
+    "WHERE p.rowid > ? AND o.device_id = ? ORDER BY p.rowid LIMIT ?"
+)
+
 
 def _row_from(values: Sequence) -> PostVerificationRow:
     return PostVerificationRow(
@@ -117,9 +128,7 @@ class PostVerificationRepository:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError(f"limit은 1 이상의 정수여야 합니다: {limit!r}")
         rows = self._connection.execute(
-            f"SELECT {_JOIN_COLUMNS} FROM post_verifications p JOIN offline_records o ON o.record_id = p.record_id "
-            "WHERE o.device_id = ? AND p.rowid > ? ORDER BY p.rowid LIMIT ?",
-            (device_id, int(after_seq), limit),
+            _LIST_AFTER_SQL.format(columns=_JOIN_COLUMNS), (int(after_seq), device_id, limit)
         )
         return [_join_from(r) for r in rows]
 
@@ -134,12 +143,47 @@ class PostVerificationRepository:
 
     def has_undelivered(self, device_id: str) -> bool:
         """그 단말기에 delivered_at이 비어 있는 판정이 있는가(heartbeat의 results_ready)."""
-        row = self._connection.execute(
-            "SELECT EXISTS (SELECT 1 FROM post_verifications p JOIN offline_records o ON o.record_id = p.record_id "
-            "WHERE o.device_id = ? AND p.delivered_at IS NULL)",
-            (device_id,),
-        ).fetchone()
+        row = self._connection.execute(_HAS_UNDELIVERED_SQL, (device_id,)).fetchone()
         return bool(row[0])
+
+    @staticmethod
+    def _summary_where(device_id: str | None, asked_from: str | None, asked_to: str | None) -> tuple[str, list]:
+        clause, params = _range_clause("o.asked_at", asked_from, asked_to)
+        conditions = [c for c in (clause, "o.device_id = ?" if device_id is not None else "") if c]
+        if device_id is not None:
+            params.append(device_id)
+        return (f" WHERE {' AND '.join(conditions)}" if conditions else ""), params
+
+    def count_by_verdict(
+        self, device_id: str | None, asked_from: str | None, asked_to: str | None
+    ) -> dict[str, int]:
+        """list_for_summary와 같은 조건의 판정별 건수(Verdict 값 → 건수, 없는 판정은 빠진다)."""
+        where, params = self._summary_where(device_id, asked_from, asked_to)
+        rows = self._connection.execute(
+            "SELECT p.verdict, COUNT(*) FROM post_verifications p JOIN offline_records o ON o.record_id = p.record_id"
+            f"{where} GROUP BY p.verdict",
+            params,
+        )
+        return {verdict: int(count) for verdict, count in rows}
+
+    def list_for_summary_verdicts(
+        self, device_id: str | None, asked_from: str | None, asked_to: str | None,
+        verdicts: Sequence[Verdict], limit: int,
+    ) -> list[VerificationJoin]:
+        """list_for_summary와 같은 조건·순서에서 verdicts에 드는 판정만 최신순 최대 limit개."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError(f"limit은 1 이상의 정수여야 합니다: {limit!r}")
+        where, params = self._summary_where(device_id, asked_from, asked_to)
+        values = [Verdict(v).value for v in verdicts]
+        marks = ", ".join("?" for _ in values)
+        verdict_clause = f"p.verdict IN ({marks})"
+        where = f"{where} AND {verdict_clause}" if where else f" WHERE {verdict_clause}"
+        rows = self._connection.execute(
+            f"SELECT {_JOIN_COLUMNS} FROM post_verifications p JOIN offline_records o ON o.record_id = p.record_id"
+            f"{where} ORDER BY o.asked_at DESC, p.rowid DESC LIMIT ?",
+            [*params, *values, limit],
+        )
+        return [_join_from(r) for r in rows]
 
     def list_for_summary(
         self, device_id: str | None, asked_from: str | None, asked_to: str | None

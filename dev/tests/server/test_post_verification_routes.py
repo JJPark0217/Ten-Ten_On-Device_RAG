@@ -275,3 +275,16 @@ def test_admin_summary_empty_params_mean_no_filter(admin, params):
     response = admin.get(api_paths.ADMIN_POST_VERIFICATIONS, params=params)
     assert response.status_code == 200, response.text
     assert sum(response.json()["counts"].values()) == 3
+
+
+@pytest.mark.parametrize("params", [
+    {"date_from": "0001-01-01"},
+    {"date_to": "9999-12-31"},
+    {"date_from": "0001-01-01", "date_to": "9999-12-31"},
+])
+def test_admin_summary_extreme_dates_are_200(admin, params):
+    """날짜 범위 끝값(0001-01-01·9999-12-31)도 500이 아니라 전체 기간으로 계산된다."""
+    _login(admin)
+    response = admin.get(api_paths.ADMIN_POST_VERIFICATIONS, params=params)
+    assert response.status_code == 200, response.text
+    assert sum(response.json()["counts"].values()) == 3

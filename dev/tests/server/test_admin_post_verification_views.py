@@ -92,7 +92,7 @@ def test_post_verifications_page_renders_controls(admin):
     page = client.get("/admin/post-verifications")
     assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
     for element in ("pv-filter", "pv-device", "pv-from", "pv-to", "pv-search", "pv-rate", "pv-failed", "pv-pending",
-                    "pv-counts", "pv-mismatch-rows", "message"):
+                    "pv-counts", "pv-mismatch-rows", "pv-mismatch-limit", "message"):
         assert f'id="{element}"' in page.text, element
     assert 'type="date"' in page.text
     assert "/admin/api/post-verifications" in page.text and "/admin/api/devices" in page.text
@@ -101,6 +101,7 @@ def test_post_verifications_page_renders_controls(admin):
     for verdict in ("MATCH", "MISMATCH", "NEW_ANSWER", "BOTH_ABSTAINED", "SERVER_UNCONFIRMED"):
         assert verdict in page.text
     assert "시작 날짜가 끝 날짜보다 늦습니다" in page.text and "from&&to&&from>to" in page.text   # 날짜 역전 안내
+    assert "mismatches_total" in page.text and "최근" in page.text and "textContent" in page.text
     assert "esc(x.question)" in page.text           # 받은 글은 이스케이프해서 넣는다(다른 관리 화면과 같은 방식)
 
 

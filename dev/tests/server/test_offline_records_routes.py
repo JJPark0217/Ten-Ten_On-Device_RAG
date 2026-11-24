@@ -154,6 +154,57 @@ def test_on_queued_error_is_logged_not_raised(db, caplog):
     assert "알림에 실패" in caplog.text
 
 
+OTHER_ID = "123e4567-e89b-42d3-a456-426614174002"
+OTHER = DeviceIdentity(device_id=OTHER_ID, status=DeviceStatus.ACTIVE, access_level=2, applied_level=2,
+                       wipe_required=False, wipe_seq=0)
+RECEIVER_LOGGER = "ondevice_rag.server.verification.offline_record_receiver"
+
+
+def _add_other_device(conn):
+    conn.execute(
+        "INSERT INTO devices (device_id, status, access_level, reg_secret_hash, registered_at) "
+        "VALUES (?, 'ACTIVE', 2, 'h', ?)",
+        (OTHER_ID, utc_text(T0)),
+    )
+    conn.commit()
+
+
+def test_duplicate_from_other_device_logs_warning_without_changing_receipt(db, caplog):
+    """다른 단말기가 먼저 올린 record_id는 응답은 그대로(duplicates)이고 서버에 경고가 한 번 남는다. 본문은 로그에 없다."""
+    _add_other_device(db)
+    receiver = OfflineRecordReceiver(db, now=lambda: NOW)
+    receiver.receive_batch(IDENTITY, [rec("r1", question="비밀질문"), rec("r2")])
+    with caplog.at_level(logging.WARNING, logger=RECEIVER_LOGGER):
+        receipt = receiver.receive_batch(OTHER, [rec("r1"), rec("r2"), rec("r3")])
+    assert receipt.accepted == ("r3",) and receipt.duplicates == ("r1", "r2")
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    text = warnings[0].getMessage()
+    assert DEVICE_ID in text and OTHER_ID in text and "2" in text and "r1" in text and "r2" in text
+    assert "비밀질문" not in text
+    assert OfflineRecordRepository(db).get("r1").device_id == DEVICE_ID      # 덮어쓰지 않는다
+
+
+def test_duplicate_from_same_device_logs_no_warning(db, caplog):
+    receiver = OfflineRecordReceiver(db, now=lambda: NOW)
+    receiver.receive_batch(IDENTITY, [rec("r1")])
+    with caplog.at_level(logging.WARNING, logger=RECEIVER_LOGGER):
+        receipt = receiver.receive_batch(IDENTITY, [rec("r1"), rec("r1")])
+    assert receipt.duplicates == ("r1", "r1")
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_duplicate_ids_in_log_are_capped_to_first_few(db, caplog):
+    _add_other_device(db)
+    receiver = OfflineRecordReceiver(db, now=lambda: NOW)
+    ids = [f"id{n:02d}" for n in range(10)]
+    receiver.receive_batch(IDENTITY, [rec(i) for i in ids])
+    with caplog.at_level(logging.WARNING, logger=RECEIVER_LOGGER):
+        receiver.receive_batch(OTHER, [rec(i) for i in ids])
+    text = [r for r in caplog.records if r.levelno == logging.WARNING][0].getMessage()
+    assert "10" in text and "id00" in text and "id09" not in text
+
+
 # ---------------------------------------------------------------- 라우트
 
 class OkVerifier:
@@ -374,3 +425,12 @@ def test_upload_closes_connection_on_success_and_on_422(env, monkeypatch):
     assert closed == [1]
     assert env.post([wire(processing_mode="ERROR")], token).status_code == 422
     assert closed == [1, 1]
+
+
+def test_owners_of_returns_stored_device_ids_only_for_existing(db):
+    _add_other_device(db)
+    OfflineRecordReceiver(db, now=lambda: NOW).receive_batch(IDENTITY, [rec("r1")])
+    OfflineRecordReceiver(db, now=lambda: NOW).receive_batch(OTHER, [rec("r2")])
+    repository = OfflineRecordRepository(db)
+    assert repository.owners_of(["r1", "r2", "없음", "r1"]) == {"r1": DEVICE_ID, "r2": OTHER_ID}
+    assert repository.owners_of([]) == {}

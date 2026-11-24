@@ -11,7 +11,8 @@ BOTH_ABSTAINED·NEW_ANSWER와 검증 실패(FAILED)·대기(QUEUED·RUNNING)는 
 
 summarize의 기간(2026-11-24 결정): offline_records.asked_at(질문 시각) 기준. date_from·date_to는 서버 현지 시간의
 날짜이고 둘 다 포함한다. 내부에서는 [date_from 00:00, date_to+1일 00:00)을 UTC로 바꿔 비교한다. device_id가 None이면
-전체 단말기. 불일치 상세는 MISMATCH와 SERVER_UNCONFIRMED(질문 시각 최신순).
+전체 단말기. 불일치 상세는 MISMATCH와 SERVER_UNCONFIRMED(질문 시각 최신순, 최대 MISMATCH_DETAIL_MAX건).
+건수·일치율·mismatches_total은 상세 상한과 무관하게 전체로 센다.
 
 전달 커서(12장 37번, 2026-11-24 결정):
 - 커서는 "<서버 DB 식별값>:<seq>" 문자열이다. 식별값은 server_settings의 verification_db_id(없으면 처음 쓸 때
@@ -59,6 +60,7 @@ VERIFICATION_DB_ID_KEY = "verification_db_id"
 _RATE_DENOMINATOR = (Verdict.MATCH, Verdict.MISMATCH, Verdict.SERVER_UNCONFIRMED)
 # 관리 화면 불일치 상세에 싣는 판정
 _DETAIL_VERDICTS = frozenset({Verdict.MISMATCH, Verdict.SERVER_UNCONFIRMED})
+MISMATCH_DETAIL_MAX = 500   # 관리 화면 불일치 상세의 최대 건수(최신순). 건수·일치율은 이 상한과 무관한 전체 기준
 _MAX_SEQ = 2**63 - 1      # SQLite rowid 상한
 
 
@@ -69,6 +71,14 @@ def _local_tz() -> tzinfo:
 
 def _day_start_utc(day: date, tz: tzinfo) -> str:
     return utc_text(datetime.combine(day, time(0), tzinfo=tz))
+
+
+def _day_start_or_none(day: date, tz: tzinfo) -> str | None:
+    """날짜 시작 시각(UTC 문자열). 시간대 변환이 날짜 범위를 넘으면(0001-01-01 등) None: 그쪽 끝 제한을 두지 않는다."""
+    try:
+        return _day_start_utc(day, tz)
+    except OverflowError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -90,14 +100,15 @@ class AgreementSummary:
     agreement_rate: float | None     # 0~1. 분모 0이면 None
     failed: int                      # verify_status FAILED 건수(같은 단말기·기간)
     pending: int                     # QUEUED + RUNNING 건수(같은 단말기·기간)
-    mismatches: tuple[MismatchDetail, ...]
+    mismatches: tuple[MismatchDetail, ...]       # 최신순 최대 MISMATCH_DETAIL_MAX건
+    mismatches_total: int = 0        # 상한과 무관한 전체 불일치·서버 미확인 건수
 
     def to_json(self) -> dict:
         """GET /admin/api/post-verifications 응답 본문.
 
         {"counts": {"MATCH": n, ...}, "agreement_rate": 0.75 | null, "failed": n, "pending": n,
          "mismatches": [{record_id, device_id, verdict, asked_at, question, risk_level, offline_answer,
-                         server_answer, verified_at}, ...]}
+                         server_answer, verified_at}, ...], "mismatches_total": n}
         """
         return {
             "counts": {v.value: int(self.counts.get(v.value, 0)) for v in Verdict},
@@ -113,6 +124,7 @@ class AgreementSummary:
                 }
                 for m in self.mismatches
             ],
+            "mismatches_total": self.mismatches_total,
         }
 
 
@@ -130,23 +142,26 @@ class PostVerificationReporter:
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ValueError("시작 날짜가 끝 날짜보다 늦습니다.")
         tz = _local_tz()
-        asked_from = None if date_from is None else _day_start_utc(date_from, tz)
+        # 아주 이른 시작 날짜 등 시간대 변환이 범위를 넘는 쪽은 제한을 두지 않는다(None)
+        asked_from = None if date_from is None else _day_start_or_none(date_from, tz)
         # date_to가 date.max면 다음 날이 없으므로 끝 제한을 두지 않는다
         asked_to = (None if date_to is None or date_to == date.max
-                    else _day_start_utc(date_to + timedelta(days=1), tz))
+                    else _day_start_or_none(date_to + timedelta(days=1), tz))
         self._require_clean_connection()
         try:
             # 이 연결 설정(DEFERRED)에서는 SELECT가 트랜잭션을 열지 않는다. 두 조회가 같은 스냅샷을 보도록 직접 연다.
             self._connection.execute("BEGIN")
-            joins = PostVerificationRepository(self._connection).list_for_summary(device_id, asked_from, asked_to)
+            repository = PostVerificationRepository(self._connection)
+            verdict_counts = repository.count_by_verdict(device_id, asked_from, asked_to)
+            joins = repository.list_for_summary_verdicts(
+                device_id, asked_from, asked_to, tuple(_DETAIL_VERDICTS), MISMATCH_DETAIL_MAX
+            )
             statuses = OfflineRecordRepository(self._connection).count_by_status(device_id, asked_from, asked_to)
             self._connection.commit()
         except BaseException:
             self._connection.rollback()
             raise
-        counts = {v.value: 0 for v in Verdict}
-        for j in joins:
-            counts[j.result.verdict.value] += 1
+        counts = {v.value: int(verdict_counts.get(v.value, 0)) for v in Verdict}
         denominator = sum(counts[v.value] for v in _RATE_DENOMINATOR)
         rate = None if denominator == 0 else counts[Verdict.MATCH.value] / denominator
         mismatches = tuple(
@@ -157,11 +172,12 @@ class PostVerificationReporter:
                 verified_at=j.result.verified_at,
             )
             for j in joins                       # 저장소가 질문 시각 최신순으로 준다
-            if j.result.verdict in _DETAIL_VERDICTS
         )
+        mismatches_total = sum(counts[v.value] for v in _DETAIL_VERDICTS)
         return AgreementSummary(
             counts=counts, agreement_rate=rate, failed=statuses["FAILED"],
             pending=statuses["QUEUED"] + statuses["RUNNING"], mismatches=mismatches,
+            mismatches_total=mismatches_total,
         )
 
     def results_for(

@@ -114,5 +114,6 @@ CREATE TABLE IF NOT EXISTS server_settings (
 /* [server_settings에 들어가는 key 목록]
 * admin_password_hash, admin_password_salt,
 * embedding_model_id, rules_version, rules_sha256(배포한 규칙 묶음 내용 해시, RuleBundleService.publish가 rules_version과 함께 씀),
-* stale_warning_days
+* stale_warning_days,
+* verification_db_id(사후 검증 결과 커서의 서버 DB 식별값, PostVerificationReporter가 처음 쓸 때 만듦)
 */

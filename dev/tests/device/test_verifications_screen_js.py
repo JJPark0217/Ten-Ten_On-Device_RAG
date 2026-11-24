@@ -69,7 +69,7 @@ TEST_JS = r"""
     check(document.documentElement.scrollWidth <= 600, "세로 600px 안에 들어간다");
 
     const c2 = cards[1];    // 숨김 + 오프라인 보류
-    eq(slotOf(c2, "server").textContent, "권한 밖 근거라 서버 답변을 표시하지 않습니다", "숨김 안내");
+    eq(slotOf(c2, "server").textContent, "권한 밖이거나 삭제된 근거라 서버 답변을 표시하지 않습니다", "숨김 안내");
     eq(slotOf(c2, "server-sources").children.length, 0, "숨김이면 서버 출처 없음");
     eq(slotOf(c2, "offline").textContent, "단말기는 답하지 않고 보류했습니다 · 답변 확신이 낮음", "보류 사유");
 
