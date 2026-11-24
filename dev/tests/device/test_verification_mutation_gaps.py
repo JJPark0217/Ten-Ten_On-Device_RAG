@@ -153,7 +153,7 @@ def test_규칙을_바꿔도_진행_안내를_같은_객체로_남긴다_변이8
         def __init__(self):
             self.messages = []
 
-        def notify(self, message):
+        def notify(self, message, *, replace=True):
             self.messages.append(message)
 
     progress = Progress()

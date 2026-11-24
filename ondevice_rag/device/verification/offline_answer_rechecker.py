@@ -59,7 +59,8 @@ class OfflineAnswerRechecker:
             return AnswerCheck.recheck_passed(confidence, answer)
 
         if self.progress is not None:
-            self.progress.notify(RECHECK_NOTICE)
+            # 서버 연결이 끊겨 전환했다는 안내가 이미 있으면 그것을 지킨다(재확인 중임은 단계 문구로도 보인다)
+            self.progress.notify(RECHECK_NOTICE, replace=False)
         candidates = [answer]
         tried: list[int] = []
         for seed in self.config.seeds:

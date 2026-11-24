@@ -64,9 +64,11 @@ class Judge:
 class Progress:
     def __init__(self):
         self.messages = []
+        self.replace_flags = []
 
-    def notify(self, message):
+    def notify(self, message, *, replace=True):
         self.messages.append(message)
+        self.replace_flags.append(replace)
 
 
 def _make(score=0.3, texts=None, config=None, progress=None, judge=None):
@@ -273,3 +275,32 @@ def test_query_log_has_no_seeds_without_regeneration():
     rechecker, *_ = _make(score=0.9)
     ctx.answer_check = rechecker.check(ctx, _answer())
     assert QueryLogWriter().build_record(ctx)["answer_check"]["seeds"] is None
+
+
+# ---------------------------------------------------------------- 재확인 안내가 전환 안내를 덮어쓰지 않는다
+
+def test_recheck_notice_does_not_replace_an_existing_notice():
+    progress = Progress()
+    rechecker, *_ = _make(progress=progress)
+    rechecker.check(Ctx(), _answer())
+    assert progress.messages == [RECHECK_NOTICE] and progress.replace_flags == [False]
+
+
+def test_recheck_keeps_the_server_switch_notice_on_a_real_query_progress():
+    from ondevice_rag.device.query.query_progress import QueryProgress
+
+    switch = "서버 연결이 끊겨 단말기에서 답변합니다"
+    progress = QueryProgress()
+    progress.notify(switch)
+    rechecker, *_ = _make(progress=progress)
+    rechecker.check(Ctx(), _answer())
+    assert progress.snapshot().notice == switch
+
+
+def test_recheck_notice_shows_when_no_other_notice_exists():
+    from ondevice_rag.device.query.query_progress import QueryProgress
+
+    progress = QueryProgress()
+    rechecker, *_ = _make(progress=progress)
+    rechecker.check(Ctx(), _answer())
+    assert progress.snapshot().notice == RECHECK_NOTICE
