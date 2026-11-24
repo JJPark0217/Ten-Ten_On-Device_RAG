@@ -113,7 +113,7 @@ class PostVerificationWorker:
         max_backoff_s: float = 300.0,
         now: Callable[[], datetime] | None = None,
     ) -> None:
-        """db_connect는 호출마다 새 연결을 돌려준다(워커 스레드 전용). is_busy는 QueryJobBoard.active_count() > 0."""
+        """db_connect는 호출마다 새 연결을 돌려준다(워커 스레드 전용). is_busy는 QueryJobBoard.pool_count() > 0(결과 보관 중인 작업은 세지 않는다)."""
         for name, value in (("idle_wait_s", idle_wait_s), ("busy_wait_s", busy_wait_s),
                             ("failure_backoff_s", failure_backoff_s), ("max_backoff_s", max_backoff_s)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:

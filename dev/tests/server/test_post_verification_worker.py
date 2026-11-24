@@ -385,3 +385,86 @@ def test_restart_after_stop(connect):
         assert _wait_until(lambda: _status(connect, "r1") == "DONE")
     finally:
         w.stop()
+
+
+# ---- 변이 시험 보강 ----
+def test_abstained_server_never_stores_answer_or_sources(connect):
+    """서버가 보류인데 answer·sources가 채워져 와도 저장하지 않는다(보류의 근거 조각을 단말기로 보내지 않게)."""
+    import dataclasses
+    _device(connect)
+    _record(connect, "r1")
+    odd = dataclasses.replace(_result(QueryStatus.ABSTAINED), answer="누출 답변", sources=(SRC,))
+    assert _worker(connect, FakeCore(odd)).verify_next()
+    saved = _saved(connect, "r1")
+    assert saved.server_answer is None and saved.server_sources == ()
+
+
+def test_is_busy_exception_counts_as_busy(connect):
+    _device(connect)
+    _record(connect, "r1")
+    checks = []
+
+    def boom():
+        checks.append(1)
+        raise RuntimeError("풀 상태를 읽지 못함")
+
+    core = FakeCore(_result())
+    w = _worker(connect, core, is_busy=boom, busy_wait_s=0.02)
+    w.start()
+    try:
+        assert _wait_until(lambda: len(checks) >= 3)
+        assert core.calls == [] and _status(connect, "r1") == "QUEUED"
+    finally:
+        w.stop()
+
+
+def test_idle_worker_does_not_spin_after_notify(connect):
+    """notify로 깬 뒤 대기열이 비면 다시 idle_wait_s만큼 쉰다(깨움 표시를 지우지 않으면 쉬지 않고 돈다)."""
+    calls = []
+    w = _worker(connect, FakeCore(_result()), idle_wait_s=30)
+    original = w._process_next
+
+    def counted():
+        calls.append(1)
+        return original()
+
+    w._process_next = counted
+    w.start()
+    try:
+        assert _wait_until(lambda: len(calls) >= 1)
+        w.notify()
+        time.sleep(0.3)
+        assert len(calls) <= 3
+    finally:
+        w.stop()
+
+
+def test_create_app_worker_is_busy_follows_pool_count(tmp_path, monkeypatch):
+    from ondevice_rag.server import main as server_main
+    from ondevice_rag.server.query.query_job_board import QueryJobBoard
+
+    captured = {}
+
+    class Spy:
+        def __init__(self, db_connect, answer_with_level, judge, **kwargs):
+            captured.update(kwargs)
+
+        def start(self): ...
+        def stop(self, timeout=None): ...
+        def notify(self): ...
+
+    monkeypatch.setattr(server_main, "PostVerificationWorker", Spy)
+    counts = iter([0, 1])
+    monkeypatch.setattr(QueryJobBoard, "pool_count", lambda self: next(counts))
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "config.yaml").write_text("paths:\n  data_root: var/\nserver:\n  cookie_secure: false\n", encoding="utf-8")
+
+    class Pipeline:
+        def run(self, question, scope, resource, **kwargs): ...
+
+    server_main.create_app(config_dir=cfg, database_path=tmp_path / "var" / "db" / "s.sqlite3",
+                           data_root=tmp_path / "var", query_pipeline=Pipeline(),
+                           post_verification_judge=AnswerAgreementJudge())
+    is_busy = captured["is_busy"]
+    assert is_busy() is False and is_busy() is True     # 풀 사용 0 → 한가함, 1 → 바쁨
