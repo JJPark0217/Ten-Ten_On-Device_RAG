@@ -114,6 +114,16 @@ def test_with_rules_rebuilds_scorer_and_judge_with_the_rule_dictionaries(tmp_pat
     assert bound.with_rules(None).rule_bundle is None
 
 
+
+
+def test_recheck_checker_shares_grounding_checker_for_numeric_contradictions(tmp_path):
+    """점수기의 근거 일치율 검사기가 수치 모순 검사에도 쓰이고, 규칙을 바꾼 검사기도 새 규칙의 검사기를 쓴다(PR #90 리뷰 1번)."""
+    checker = _checker(_mapping(tmp_path))
+    assert checker.contradiction_checker is not None
+    assert checker.contradiction_checker is checker.scorer._grounding
+    bound = checker.with_rules({"equipment": {}, "measured_terms": ["압력"], "numeric_qualifier_groups": None})
+    assert bound.contradiction_checker is bound.scorer._grounding
+    assert bound.contradiction_checker is not checker.contradiction_checker
 # ---------------------------------------------------------------- 파이프라인 연결
 
 class _Store:
