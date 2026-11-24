@@ -30,6 +30,7 @@ from ondevice_rag.device.main import (
     UnavailablePipeline,
 )
 from ondevice_rag.device.models import ServerApiError
+from ondevice_rag.device.sync.offline_history_uploader import OfflineHistoryUploader
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
 from ondevice_rag.device.sync.local_index_switcher import LocalIndexSwitcher
 from ondevice_rag.device.ui.ui_routes import JobState
@@ -286,6 +287,10 @@ def test_start_wires_components_as_promised(app_factory):
 
     # 화면 API(ISS-139)
     assert app.worker._coordinator is app.coordinator and app.endpoints._sync is app.sync_agent
+    # 사후 검증(P-01·P-09·P-10): 업로더·수신함이 동기화 3·10단계에 들어가고, 화면은 같은 수신함을 쓴다
+    assert isinstance(app.sync_agent._uploader, OfflineHistoryUploader) and app.sync_agent._uploader._api is app.api
+    assert app.sync_agent._inbox is app.verification_inbox and app.verification_inbox._api is app.api
+    assert app.endpoints._verifications is app.verification_inbox
     status = app.endpoints.get_status()
     assert status.status == 200 and status.body["sync"]["available"] is True
 

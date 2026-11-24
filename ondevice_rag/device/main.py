@@ -875,7 +875,7 @@ class DeviceApp:
         self.endpoints = UiEndpoints(worker=self.worker, presenter=self.presenter, connect=self.connect,
                                      monitor=self.connection_monitor, sync=self.sync_agent,
                                      source_text=None,       # VectorStore에 본문 조회가 생기면 넘긴다(ISS-133)
-                                     unread_count=None)      # 사후 검증(P-10)이 들어오면 넘긴다
+                                     verifications=self.verification_inbox)   # 사후 검증 결과 패널·알림 배지(P-10·P-19)
         if self.sync_agent is not None:
             self.sync_agent.start()
             self._stoppers.append(("동기화 워커", self.sync_agent.stop))
