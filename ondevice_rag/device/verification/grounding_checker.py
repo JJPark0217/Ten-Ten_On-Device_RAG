@@ -19,7 +19,12 @@
 - 근거의 범위('100~150 kPa', '이상…이하')는 양 끝 사이의 값이면 일치로 본다.
 - 허용 오차는 상대 1%다(4.7·4.9절의 수치 비교와 같은 기준). 질문에 나온 값은 모순에서 뺀다("350 kPa인데 괜찮나요?"에
   "350 kPa는 한계를 넘습니다"라고 답하는 것은 정당하다).
-- 이름 없는 수치('30초 기다린 뒤')와 추출기가 단위로 모르는 수치('500시간마다')는 추출되지 않아 잡지 못한다.
+- 규칙 T(값 대조): 위 항목 비교는 이름 없는 수치('30초 기다린 뒤', '500시간마다')와 근거에 항목이 없는 수치를 보지 못한다.
+  그래서 항목 비교 뒤에 '숫자+단위' 토큰(unit_value_tokens)으로 한 번 더 본다. 답변 토큰은 (i) 근거에 같은 통일 단위의 토큰이
+  있고 값이 상대 1% 안이거나 근거 구간 안이면, (ii) 토큰의 원래 숫자가 근거에 단위 없이 나오면(표 머리에만 단위가 있는 경우)
+  뒷받침된 것이고, 둘 다 아니면 모순이다. 항목 이름이 아니라 값으로 대조하므로 근거에 같은 단위 값이 없어도 값이 근거
+  어디에도 없으면 모순이다. (ii)에서 근거의 단위 토큰에 속한 숫자는 세지 않는다('1시간 30분'의 1로 '1시간'을 통과시키지 않는다).
+  질문에 나온 값은 뺀다. T의 모순은 term이 빈 문자열이다.
 """
 from __future__ import annotations
 
@@ -31,6 +36,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ondevice_rag.ragcore.verification.key_fact_extractor import KeyFactExtractor
+from ondevice_rag.ragcore.verification.unit_value_tokens import bare_numbers, close, covers, extract_unit_tokens
 
 if TYPE_CHECKING:
     from ondevice_rag.ragcore.domain.objects import GeneratedAnswer, RetrievedChunk
@@ -123,22 +129,33 @@ class GroundingChecker:
     def contradictions(self, answer: GeneratedAnswer, evidence: Sequence[RetrievedChunk],
                        question: str = "") -> tuple[NumericContradiction, ...]:
         """답변의 수치 가운데 근거의 같은 항목·단위 값과 어긋나는 것(모듈 머리말의 규칙). 없으면 빈 튜플."""
-        text = unicodedata.normalize("NFC", answer.text or "")
-        facts = self._extractor.extract(text)
-        if not facts.numeric_facts or not evidence:
+        if not evidence:
             return ()
+        text = unicodedata.normalize("NFC", answer.text or "")
+        found, checked = self._named_contradictions(text, evidence, question)
+        found.extend(self._unit_value_contradictions(text, evidence, question, found, checked))
+        return tuple(found)
+
+    def _named_contradictions(self, text: str, evidence: Sequence[RetrievedChunk],
+                              question: str) -> tuple[list[NumericContradiction], list[tuple[str, float]]]:
+        """측정 항목 이름으로 같은 항목·단위의 근거 값과 비교한다(항목 비교). 모순과, 비교해 통과한 (단위, 값)을 돌려준다."""
+        facts = self._extractor.extract(text)
+        if not facts.numeric_facts:
+            return [], []
         extract = self._extractor.numeric_extractor.extract_facts
         evidence_facts = []
         for chunk in evidence:
             evidence_facts.extend(extract(unicodedata.normalize("NFC", chunk.text or ""), facts.measurement_targets))
         if not evidence_facts:
-            return ()
+            return [], []
         asked = [(fact.value, fact.unit) for fact in
                  extract(unicodedata.normalize("NFC", question or ""), facts.measurement_targets)] if question else []
         found: list[NumericContradiction] = []
+        passed: list[tuple[str, float]] = []
         for fact in facts.numeric_facts:
             if any(unit == fact.unit and math.isclose(value, fact.value, rel_tol=_REL_TOL, abs_tol=1e-9)
                    for value, unit in asked):
+                passed.append((fact.unit, fact.value))
                 continue                      # 질문이 말한 값을 되짚는 답
             same = [e for e in evidence_facts if e.term == fact.term and e.unit == fact.unit]
             same_context = [e for e in same if e.context == fact.context]
@@ -149,7 +166,49 @@ class GroundingChecker:
                 found.append(NumericContradiction(
                     term=fact.term, unit=fact.unit, answer_value=fact.value,
                     evidence_values=tuple(sorted({e.value for e in candidates}))))
-        return tuple(found)
+            else:
+                passed.append((fact.unit, fact.value))
+        return found, passed
+
+    @staticmethod
+    def _unit_value_contradictions(text: str, evidence: Sequence[RetrievedChunk], question: str,
+                                   already: Sequence[NumericContradiction],
+                                   checked: Sequence[tuple[str, float]]) -> list[NumericContradiction]:
+        """규칙 T: 답변의 숫자+단위 토큰이 근거의 값으로 뒷받침되는지 본다(모듈 머리말)."""
+        answer_tokens = extract_unit_tokens(text)
+        if not answer_tokens or not any((chunk.text or "").strip() for chunk in evidence):
+            return []
+        evidence_tokens: list = []
+        evidence_bare: list[float] = []
+        for chunk in evidence:
+            chunk_text = unicodedata.normalize("NFC", chunk.text or "")
+            tokens = extract_unit_tokens(chunk_text)
+            evidence_tokens.extend(tokens)
+            evidence_bare.extend(bare_numbers(chunk_text, tokens))
+        asked = extract_unit_tokens(unicodedata.normalize("NFC", question or "")) if question else ()
+        found: list[NumericContradiction] = []
+        seen = [(c.unit, c.answer_value) for c in already]
+        for token in answer_tokens:
+            if any(unit == token.unit and not token.is_range and close(value, token.low, _REL_TOL)
+                   for unit, value in checked):
+                continue                      # 항목 비교가 이미 맞다고 본 값(근거의 '이상…이하' 범위 등)
+            if any(asked_token.unit == token.unit and covers(asked_token, token, CONTRADICTION_TOL)
+                   and covers(token, asked_token, CONTRADICTION_TOL) for asked_token in asked):
+                continue                      # 질문이 말한 값을 되짚는 답
+            same_unit = [e for e in evidence_tokens if e.unit == token.unit]
+            if any(covers(e, token, CONTRADICTION_TOL) for e in same_unit):
+                continue                      # (i) 근거의 같은 단위 값·구간 안
+            if all(any(close(number, bare, CONTRADICTION_TOL) for bare in evidence_bare)
+                   for number in token.numbers):
+                continue                      # (ii) 표 머리에만 단위가 있는 값
+            key = (token.unit, token.low)
+            if any(unit == key[0] and close(value, key[1], CONTRADICTION_TOL) for unit, value in seen):
+                continue                      # 같은 (단위, 값)은 한 번만
+            seen.append(key)
+            values = sorted({v for e in same_unit for v in (e.low, e.high)})
+            found.append(NumericContradiction(term="", unit=token.unit, answer_value=token.low,
+                                              evidence_values=tuple(values)))
+        return found
 
 
 def _intervals(candidates) -> list[tuple[float, float]]:

@@ -9,6 +9,7 @@ import math
 
 from ondevice_rag.ragcore.domain.objects import GeneratedAnswer
 from ondevice_rag.ragcore.verification.key_fact_extractor import KeyFactExtractor
+from ondevice_rag.ragcore.verification.unit_value_tokens import covers, extract_unit_tokens
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,27 @@ class AnswerAgreementJudge:
             comparable = False
         return False, comparable
 
+    def _unit_value_conflict(self, left_text: str, right_text: str) -> bool:
+        """Rule 2-1: unnamed number+unit values (e.g. '30초', '500시간') that neither answer contains.
+
+        Tokens are grouped by unified unit. For a unit present in both answers, if each answer has a
+        value the other lacks (within tolerance), the answers disagree. When one side's values are
+        contained in the other's (extra detail only), the comparison continues with the later rules.
+        """
+        groups = {}
+        for side, text in enumerate((left_text, right_text)):
+            for token in extract_unit_tokens(text or ""):
+                groups.setdefault(token.unit, ([], []))[side].append(token)
+        tol = self.numeric_tolerance
+        for left_tokens, right_tokens in groups.values():
+            if not left_tokens or not right_tokens:
+                continue
+            left_extra = any(not any(covers(other, token, tol) for other in right_tokens) for token in left_tokens)
+            right_extra = any(not any(covers(other, token, tol) for other in left_tokens) for token in right_tokens)
+            if left_extra and right_extra:
+                return True
+        return False
+
     def agrees(self, left: GeneratedAnswer, right: GeneratedAnswer) -> bool:
         left_facts = self.extractor.extract(left.text)
         right_facts = self.extractor.extract(right.text)
@@ -131,6 +153,10 @@ class AnswerAgreementJudge:
         if numeric_conflict:
             return False
         has_comparable_fact = numeric_comparable
+
+        # Rule 2-1: number+unit values without a measurement name must not conflict either.
+        if self._unit_value_conflict(left.text, right.text):
+            return False
 
         # Rule 3: if both answers identify equipment, their official-name sets must match.
         left_equipment = set(left_facts.equipment_names)
