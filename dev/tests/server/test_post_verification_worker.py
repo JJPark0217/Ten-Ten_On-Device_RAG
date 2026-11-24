@@ -80,13 +80,13 @@ def _device(connect, level: int | None = 3, device_id: str = DID) -> None:
 
 
 def _record(connect, record_id: str, answer: str | None = STEPS, level: int = 3, received: str = "t1",
-            device_id: str = DID) -> None:
+            device_id: str = DID, question: str = "질문") -> None:
     c = connect()
     c.execute(
         """INSERT INTO offline_records(record_id, device_id, asked_at, question, processing_mode, answer_text,
                evidence_json, db_version, access_level_at_query, received_at, verify_status)
-           VALUES (?, ?, 't', '질문', 'NORMAL', ?, '[]', 1, ?, ?, 'QUEUED')""",
-        (record_id, device_id, answer, level, received),
+           VALUES (?, ?, 't', ?, 'NORMAL', ?, '[]', 1, ?, ?, 'QUEUED')""",
+        (record_id, device_id, question, answer, level, received),
     )
     c.commit()
     c.close()
@@ -468,3 +468,133 @@ def test_create_app_worker_is_busy_follows_pool_count(tmp_path, monkeypatch):
                            post_verification_judge=AnswerAgreementJudge())
     is_busy = captured["is_busy"]
     assert is_busy() is False and is_busy() is True     # 풀 사용 0 → 한가함, 1 → 바쁨
+
+
+# ---- 한 건이 늘 실패해도 뒤 건이 막히지 않는다(독이 든 건) ----
+class QuestionCore:
+    """질문 문구별로 결과를 정하는 가짜. 정해 두지 않은 질문은 정상 답변. 호출 질문을 남긴다."""
+
+    def __init__(self, **by_question):
+        self.by_question = by_question
+        self.calls: list[str] = []
+
+    def __call__(self, question: str, level: int) -> QueryResult:
+        self.calls.append(question)
+        item = self.by_question.get(question)
+        if isinstance(item, Exception):
+            raise item
+        return item if item is not None else _result()
+
+
+def _poison_queue(connect, count: int = 3) -> QuestionCore:
+    """r1(질문 'bad')은 늘 ERROR, 나머지 r2.. 는 정상."""
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    for i in range(2, count + 2):
+        _record(connect, f"r{i}", received=f"t{i}")
+    return QuestionCore(bad=_result(QueryStatus.FAILED, mode=FinalProcessingMode.ERROR))
+
+
+def test_poison_first_record_does_not_block_next(connect):
+    core = _poison_queue(connect)
+    w = _worker(connect, core)
+    assert w.verify_next() is True
+    assert _status(connect, "r2") == "DONE" and _status(connect, "r1") == "QUEUED" and _status(connect, "r3") == "QUEUED"
+    assert w._suspicion == {"r1": 1}
+    assert core.calls == ["bad", "질문"]          # 한 호출에서 두 건까지만 시도
+
+
+def test_poison_success_resets_backoff_and_returns_done(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    w = _worker(connect, _poison_queue(connect), failure_backoff_s=1, max_backoff_s=8)
+    w._wait_after(_Outcome.RETRY)
+    w._wait_after(_Outcome.RETRY)                  # 백오프 4초까지 올라간 상태
+    assert w._process_next() is _Outcome.DONE
+    assert w._wait_after(_Outcome.DONE) == 0 and w._backoff_s == 1
+
+
+def test_poison_failed_after_third_suspicion(connect, caplog):
+    w = _worker(connect, _poison_queue(connect, count=4))
+    for done in ("r2", "r3"):
+        assert w.verify_next() is True
+        assert _status(connect, done) == "DONE" and _status(connect, "r1") == "QUEUED"
+    assert w._suspicion == {"r1": 2}
+    assert w.verify_next() is True                 # 세 번째 의심
+    assert _status(connect, "r4") == "DONE" and _status(connect, "r1") == "FAILED"
+    assert w._suspicion == {} and "r1" in caplog.text and "FAILED" in caplog.text
+    assert _saved(connect, "r1") is None
+    assert w.verify_next() is True and _status(connect, "r5") == "DONE"   # FAILED는 다시 잡지 않는다
+    assert w.verify_next() is False
+
+
+def test_poison_limit_is_configurable(connect):
+    w = _worker(connect, _poison_queue(connect), poison_limit=1)
+    w.verify_next()
+    assert _status(connect, "r1") == "FAILED" and w._suspicion == {}
+    with pytest.raises(ValueError):
+        _worker(connect, QuestionCore(), poison_limit=0)
+    with pytest.raises(ValueError):
+        _worker(connect, QuestionCore(), poison_limit=True)
+
+
+def test_single_failing_record_backs_off_without_suspicion(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="bad")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED))
+    w = _worker(connect, core)
+    assert w._process_next() is _Outcome.RETRY
+    assert _status(connect, "r1") == "QUEUED" and w._suspicion == {}
+    assert core.calls == ["bad"]                   # 다음 건이 없으므로 더 시도하지 않는다
+
+
+def test_two_failing_records_are_infrastructure_failure(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", question="bad2", received="t2")
+    _record(connect, "r3", received="t3")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED), bad2=_result(mode=FinalProcessingMode.ERROR))
+    w = _worker(connect, core)
+    assert w._process_next() is _Outcome.RETRY
+    assert [_status(connect, r) for r in ("r1", "r2", "r3")] == ["QUEUED", "QUEUED", "QUEUED"]
+    assert w._suspicion == {} and core.calls == ["bad", "bad2"]   # 세 번째 건까지 시도하지 않는다
+
+
+def test_success_clears_suspicion(connect):
+    _device(connect)
+    _record(connect, "r1", question="flaky", received="t1")
+    _record(connect, "r2", received="t2")
+    core = QuestionCore(flaky=_result(QueryStatus.FAILED))
+    w = _worker(connect, core)
+    w.verify_next()
+    assert w._suspicion == {"r1": 1}
+    core.by_question.clear()                       # 이제 r1도 정상
+    assert w.verify_next() is True
+    assert _status(connect, "r1") == "DONE" and w._suspicion == {}
+
+
+def test_unexpected_exception_on_second_record_keeps_first_queued(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", question="boom", received="t2")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED), boom=ValueError("빈 질문"))
+    w = _worker(connect, core)
+    assert w._process_next() is _Outcome.FAILED
+    assert _status(connect, "r1") == "QUEUED" and _status(connect, "r2") == "FAILED" and w._suspicion == {}
+
+
+def test_thread_clears_queue_behind_poison_without_backoff(connect):
+    core = _poison_queue(connect, count=4)
+    w = _worker(connect, core, failure_backoff_s=30, max_backoff_s=60, idle_wait_s=30)
+    w.start()
+    try:
+        assert _wait_until(lambda: all(_status(connect, f"r{i}") == "DONE" for i in range(2, 6)) and
+                           _status(connect, "r1") == "FAILED")
+    finally:
+        w.stop()

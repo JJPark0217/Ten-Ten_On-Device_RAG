@@ -277,3 +277,14 @@ def test_list_for_summary_filters_and_order(db):
     assert [j.record.record_id for j in pv.list_for_summary(None, None, h1)] == ["a3", "a1"]
     assert [j.record.record_id for j in pv.list_for_summary(DEV_B, h1, None)] == ["b1"]
     assert pv.list_for_summary(DEV_B, None, h1) == []
+
+
+def test_claim_next_exclude_ids_skips_them(db):
+    repo = OfflineRecordRepository(db)
+    repo.insert_ignore(DEV_A, [rec("r1"), rec("r2"), rec("r3")], T0)
+    assert repo.claim_next(exclude_ids={"r1"}).record_id == "r2"
+    assert repo.claim_next(exclude_ids={"r1", "r3"}) is None       # 남은 후보가 모두 제외됨
+    assert repo.get("r1").verify_status == "QUEUED" and repo.get("r3").verify_status == "QUEUED"
+    assert repo.claim_next(exclude_ids=set()).record_id == "r1"    # 빈 집합은 제외 없음
+    assert repo.claim_next(exclude_ids=None).record_id == "r3"
+    assert repo.claim_next(exclude_ids={"r1"}) is None

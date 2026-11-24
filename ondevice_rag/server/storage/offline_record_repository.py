@@ -142,15 +142,19 @@ class OfflineRecordRepository:
         ).fetchone()
         return record_from_row(row) if row is not None else None
 
-    def claim_next(self) -> StoredOfflineRecord | None:
+    def claim_next(self, exclude_ids: Collection[str] | None = None) -> StoredOfflineRecord | None:
         """가장 오래된(received_at, 같으면 rowid 순) QUEUED 행 하나를 RUNNING으로 바꿔 돌려준다. 없으면 None.
 
         조건부 UPDATE(verify_status='QUEUED'일 때만)로 바꾸고, 바뀐 행이 없으면 다음 후보를 본다.
+        exclude_ids의 record_id는 후보에서 뺀다(앞 건이 서버 처리에 실패했을 때 그 건을 건너뛰고 다음 건을 잡으려고).
+        None이거나 비어 있으면 모든 QUEUED가 후보다.
         """
+        excluded = tuple(exclude_ids) if exclude_ids else ()
+        skip = f" AND record_id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
         while True:
             row = self._connection.execute(
-                "SELECT record_id FROM offline_records WHERE verify_status = 'QUEUED' "
-                "ORDER BY received_at, rowid LIMIT 1"
+                "SELECT record_id FROM offline_records WHERE verify_status = 'QUEUED'" + skip +
+                " ORDER BY received_at, rowid LIMIT 1", excluded
             ).fetchone()
             if row is None:
                 return None

@@ -16,10 +16,17 @@
 서버 시작 때 RUNNING 건을 QUEUED로 되돌리는 일은 create_app의 lifespan이 워커 시작 전에 한다(R-03).
 
 실패 처리(2026-11-24 결정):
-- 서버 결과가 FAILED이거나 처리 모드가 ERROR(Ollama 꺼짐 등 기반 문제): 그 건을 QUEUED로 되돌리고 지수 백오프
-  (failure_backoff_s에서 시작해 두 배씩, 최대 max_backoff_s)로 쉰다. warning 로그는 연속 실패의 처음 한 번만 남긴다.
-  성공하면 백오프를 처음 값으로 되돌린다. 시도 상한은 두지 않는다(상한을 두면 서버가 멈춘 동안 정상 이력이 줄줄이
-  FAILED가 되어 잃는다). 늘 ERROR가 나는 이력 하나가 대기열 맨 앞을 막을 수 있는 것은 알려진 한계다.
+- 서버 결과가 FAILED이거나 처리 모드가 ERROR: 그 건을 QUEUED로 되돌리고, 같은 호출 안에서 그 건을 뺀 다음 QUEUED 건을
+  한 번 더 시도한다(한 호출이 최대 두 건).
+  - 다음 건이 성공(DONE)하면 서버 기반 문제가 아니라 앞 건의 문제로 보고 앞 건의 의심 횟수(메모리, record_id별)를 1
+    올리고 백오프는 초기화한다. 의심이 poison_limit(기본 POISON_LIMIT=3)에 닿으면 그 건을 FAILED로 두고 경고를 남기며
+    의심 기록을 지운다. 늘 ERROR가 나는 이력 하나가 뒤의 모든 단말기 이력을 막지 않게 하려는 것이다.
+  - 다음 건도 FAILED/ERROR이거나 다음 건이 없으면 서버 쪽 기반 장애로 보고 지수 백오프(failure_backoff_s에서 시작해
+    두 배씩, 최대 max_backoff_s)로 쉰다. 의심 횟수는 올리지 않는다. warning 로그는 연속 실패의 처음 한 번만 남긴다.
+  - 성공(DONE)한 건의 의심 기록은 지운다. 서버를 다시 시작하면 메모리가 비므로 처음부터 센다.
+  - 다음 건이 예상 못 한 예외로 FAILED가 된 경우는 서버 상태를 알 수 없으므로 앞 건은 의심 없이 QUEUED로 두고
+    백오프 없이 바로 다음 건을 본다(그 건은 이미 끝났으니 대기열이 줄어든다).
+  기반 장애에는 시도 상한을 두지 않는다(상한을 두면 서버가 멈춘 동안 정상 이력이 줄줄이 FAILED가 되어 잃는다).
 - 예상하지 못한 예외(빈 질문 같은 데이터 이상, 버그): FAILED로 두고 판정 행은 만들지 않으며 로그를 남긴다.
   FAILED는 다시 시도하지 않고 단말기에 전달하지 않는다. 관리 화면은 '검증 실패'로 따로 센다(일치율에서 뺀다).
 - 질의 처리 풀이 바쁘면 busy_wait_s마다 다시 본다. 기다리는 동안에도 stop을 확인한다.
@@ -33,7 +40,7 @@ import enum
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from typing import Any
 
@@ -46,6 +53,7 @@ from ondevice_rag.server.storage.post_verification_repository import PostVerific
 logger = logging.getLogger(__name__)
 
 AnswerWithLevel = Callable[[str, int], QueryResult]   # ServerQueryService.answer_with_level(question, access_level)
+POISON_LIMIT = 3     # 앞 건이 이만큼 의심받으면(다음 건은 성공하는데 그 건만 서버 처리 실패) FAILED로 둔다
 
 
 def _as_answer(text: str, model_id: str) -> GeneratedAnswer:
@@ -111,6 +119,7 @@ class PostVerificationWorker:
         busy_wait_s: float = 1.0,
         failure_backoff_s: float = 30.0,
         max_backoff_s: float = 300.0,
+        poison_limit: int = POISON_LIMIT,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         """db_connect는 호출마다 새 연결을 돌려준다(워커 스레드 전용). is_busy는 QueryJobBoard.pool_count() > 0(결과 보관 중인 작업은 세지 않는다)."""
@@ -118,6 +127,8 @@ class PostVerificationWorker:
                             ("failure_backoff_s", failure_backoff_s), ("max_backoff_s", max_backoff_s)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
                 raise ValueError(f"{name}은 0 이상의 수여야 합니다: {value!r}")
+        if isinstance(poison_limit, bool) or not isinstance(poison_limit, int) or poison_limit < 1:
+            raise ValueError(f"poison_limit은 1 이상 정수여야 합니다: {poison_limit!r}")
         if max_backoff_s < failure_backoff_s:
             raise ValueError("max_backoff_s는 failure_backoff_s보다 작을 수 없습니다")
         self._db_connect = db_connect
@@ -128,6 +139,8 @@ class PostVerificationWorker:
         self._busy_wait_s = float(busy_wait_s)
         self._failure_backoff_s = float(failure_backoff_s)
         self._max_backoff_s = float(max_backoff_s)
+        self._poison_limit = poison_limit
+        self._suspicion: dict[str, int] = {}          # record_id → 의심 횟수(메모리만. 서버를 다시 시작하면 비어 처음부터 센다)
         self._now = now if now is not None else (lambda: datetime.now(timezone.utc))
         self._backoff_s = self._failure_backoff_s     # 다음 서버 실패 때 쉴 시간
         self._failing = False                         # 연속 실패 중인지(warning을 처음 한 번만 남기려고)
@@ -143,14 +156,15 @@ class PostVerificationWorker:
         return decide_verdict(record.answer_text, server_result, self._judge)
 
     def verify_next(self) -> bool:
-        """P-04. QUEUED 한 건을 처리했으면 True, 처리할 건이 없으면 False.
+        """P-04. QUEUED 건을 처리했으면 True, 처리할 건이 없으면 False. 한 호출이 최대 두 건을 시도한다.
 
+        앞 건이 서버 처리 실패(FAILED·ERROR)면 그 건을 뺀 다음 건을 한 번 더 시도한다(모듈 머리말의 실패 처리).
         한 건의 흐름: claim_next(RUNNING, commit) → 단말기의 현재 access_level 읽기 → 등급 = min(등급들) →
         answer_with_level → judge → post_verifications 저장과 DONE을 한 트랜잭션으로 commit.
         실패 처리는 모듈 머리말을 따른다.
 
         서버 처리 실패(FAILED·ERROR)로 그 건을 QUEUED로 되돌린 경우와 예상 못 한 예외로 FAILED로 둔 경우도
-        한 건을 잡아 처리한 것이므로 True다. 백오프 대기는 여기서 하지 않고 스레드 루프가 한다.
+        건을 잡아 처리한 것이므로 True다. 백오프 대기는 여기서 하지 않고 스레드 루프가 한다.
         """
         return self._process_next() is not _Outcome.EMPTY
 
@@ -158,18 +172,56 @@ class PostVerificationWorker:
         connection = self._db_connect()
         try:
             records = OfflineRecordRepository(connection)
-            record = records.claim_next()
-            connection.commit()
-            if record is None:
-                return _Outcome.EMPTY
-            try:
-                return self._process(connection, records, record)
-            except Exception:
-                logger.exception("사후 검증 중 예상하지 못한 오류로 FAILED 처리합니다: record_id=%s", record.record_id)
-                self._mark_failed(connection, records, record.record_id)
-                return _Outcome.FAILED
+            outcome, first = self._attempt(connection, records, None)
+            if outcome is not _Outcome.RETRY:
+                return outcome
+            # 앞 건이 서버 처리에 실패했다. 그 건을 뺀 다음 건이 되는지 보아 앞 건의 문제인지 서버 문제인지 가른다
+            outcome, _second = self._attempt(connection, records, {first})
+            if outcome is _Outcome.DONE:
+                self._suspect(connection, records, first)
+                return _Outcome.DONE
+            if outcome is _Outcome.FAILED:
+                return _Outcome.FAILED          # 다음 건이 예외로 끝났다. 서버 상태는 모르므로 의심 없이 둔다
+            return _Outcome.RETRY               # 다음 건이 없거나 그 건도 서버 처리 실패 → 기반 장애
         finally:
             connection.close()
+
+    def _attempt(
+        self, connection: sqlite3.Connection, records: OfflineRecordRepository, exclude: Collection[str] | None
+    ) -> tuple[_Outcome, str | None]:
+        """exclude를 뺀 가장 오래된 QUEUED 한 건을 잡아 처리한다. 결과와 그 건의 record_id(없으면 None)."""
+        record = records.claim_next(exclude)
+        connection.commit()
+        if record is None:
+            return _Outcome.EMPTY, None
+        try:
+            outcome = self._process(connection, records, record)
+        except Exception:
+            logger.exception("사후 검증 중 예상하지 못한 오류로 FAILED 처리합니다: record_id=%s", record.record_id)
+            self._mark_failed(connection, records, record.record_id)
+            self._suspicion.pop(record.record_id, None)
+            return _Outcome.FAILED, record.record_id
+        if outcome is _Outcome.DONE:
+            self._suspicion.pop(record.record_id, None)
+        return outcome, record.record_id
+
+    def _suspect(self, connection: sqlite3.Connection, records: OfflineRecordRepository, record_id: str) -> None:
+        """다음 건은 성공했는데 이 건만 서버 처리에 실패했다. 의심 횟수를 올리고 한도에 닿으면 FAILED로 둔다."""
+        count = self._suspicion.get(record_id, 0) + 1
+        if count < self._poison_limit:
+            self._suspicion[record_id] = count
+            return
+        self._suspicion.pop(record_id, None)
+        try:
+            changed = records.set_status(record_id, "FAILED", expected="QUEUED")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            logger.exception("의심이 쌓인 건을 FAILED로 바꾸지 못했습니다: record_id=%s", record_id)
+            return
+        if changed:
+            logger.warning("다른 건은 성공하는데 이 건만 서버 처리에 %d번 실패해 FAILED로 둡니다: record_id=%s",
+                           self._poison_limit, record_id)
 
     def _process(
         self, connection: sqlite3.Connection, records: OfflineRecordRepository, record: StoredOfflineRecord
