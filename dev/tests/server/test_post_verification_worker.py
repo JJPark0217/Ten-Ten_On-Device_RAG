@@ -1,0 +1,387 @@
+"""PostVerificationWorker 시험 (P-04·P-05·P-11).
+
+실제 SQLite 파일(server/storage/schema.sql)과 실제 AnswerAgreementJudge(embedder 없음)를 쓰고,
+서버 공통 코어(answer_with_level)만 가짜로 바꾼다.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime, timezone
+
+import pytest
+
+from ondevice_rag.ragcore.database import connect_database
+from ondevice_rag.ragcore.domain.enums import (
+    AnswerCheckMethod,
+    FinalProcessingMode,
+    OperatingMode,
+    ProcessedBy,
+    QueryStatus,
+    Verdict,
+)
+from ondevice_rag.ragcore.domain.objects import AnswerCheck, QueryResult, SourceRef
+from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+from ondevice_rag.server.storage.database_initializer import initialize_database
+from ondevice_rag.server.storage.offline_record_repository import OfflineRecordRepository
+from ondevice_rag.server.storage.post_verification_repository import PostVerificationRepository
+from ondevice_rag.server.verification.post_verification_worker import PostVerificationWorker, decide_verdict
+
+DID = "dev-1"
+STEPS = "1. 밸브를 차단한다.\n2. 압력을 확인한다."
+REVERSED = "1. 압력을 확인한다.\n2. 밸브를 차단한다."
+SRC = SourceRef(no=1, doc_name="매뉴얼", version="1", page=3, section="2.1", chunk_id="c1")
+NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+
+
+def _result(status=QueryStatus.ANSWERED, answer: str | None = STEPS, mode=FinalProcessingMode.NORMAL,
+            check: AnswerCheck | None = None) -> QueryResult:
+    return QueryResult(
+        query_id="q", status=status, processing_mode=mode, processed_by=ProcessedBy.SERVER,
+        operating_mode=OperatingMode.INTERNAL, db_version=1,
+        answer=answer if status == QueryStatus.ANSWERED else None,
+        sources=(SRC,) if status == QueryStatus.ANSWERED else (), answer_check=check,
+    )
+
+
+class FakeCore:
+    """answer_with_level 가짜. 호출 인자를 남기고 정해 둔 결과(또는 예외)를 차례로 돌려준다."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls: list[tuple[str, int]] = []
+
+    def __call__(self, question: str, level: int) -> QueryResult:
+        self.calls.append((question, level))
+        item = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    path = tmp_path / "server.db"
+    initialize_database(path)
+    return path
+
+
+@pytest.fixture
+def connect(db_path):
+    return lambda: connect_database(db_path)
+
+
+def _device(connect, level: int | None = 3, device_id: str = DID) -> None:
+    c = connect()
+    c.execute("INSERT INTO devices(device_id, status, access_level, reg_secret_hash, registered_at) "
+              "VALUES (?, 'ACTIVE', ?, 'h', 't')", (device_id, level))
+    c.commit()
+    c.close()
+
+
+def _record(connect, record_id: str, answer: str | None = STEPS, level: int = 3, received: str = "t1",
+            device_id: str = DID) -> None:
+    c = connect()
+    c.execute(
+        """INSERT INTO offline_records(record_id, device_id, asked_at, question, processing_mode, answer_text,
+               evidence_json, db_version, access_level_at_query, received_at, verify_status)
+           VALUES (?, ?, 't', '질문', 'NORMAL', ?, '[]', 1, ?, ?, 'QUEUED')""",
+        (record_id, device_id, answer, level, received),
+    )
+    c.commit()
+    c.close()
+
+
+def _status(connect, record_id: str) -> str:
+    c = connect()
+    try:
+        return OfflineRecordRepository(c).get(record_id).verify_status
+    finally:
+        c.close()
+
+
+def _saved(connect, record_id: str):
+    c = connect()
+    try:
+        return PostVerificationRepository(c).get(record_id)
+    finally:
+        c.close()
+
+
+def _worker(connect, core, **kw) -> PostVerificationWorker:
+    kw.setdefault("now", lambda: NOW)
+    return PostVerificationWorker(connect, core, AnswerAgreementJudge(), **kw)
+
+
+# ---- decide_verdict(P-05) ----
+@pytest.mark.parametrize(
+    ("offline", "server", "expected"),
+    [
+        (STEPS, _result(answer=STEPS), Verdict.MATCH),
+        (STEPS, _result(answer=REVERSED), Verdict.MISMATCH),
+        (None, _result(), Verdict.NEW_ANSWER),
+        (None, _result(QueryStatus.ABSTAINED), Verdict.BOTH_ABSTAINED),
+        (STEPS, _result(QueryStatus.ABSTAINED), Verdict.SERVER_UNCONFIRMED),
+    ],
+)
+def test_decide_verdict_five_kinds(offline, server, expected):
+    assert decide_verdict(offline, server, AnswerAgreementJudge()) is expected
+
+
+def test_decide_verdict_rejects_failed():
+    with pytest.raises(ValueError):
+        decide_verdict(STEPS, _result(QueryStatus.FAILED), AnswerAgreementJudge())
+
+
+def test_decide_verdict_calls_judge_only_when_both_answered():
+    class Spy:
+        calls = 0
+
+        def agrees(self, left, right):
+            Spy.calls += 1
+            assert (left.text, left.model_id, right.text, right.model_id) == ("a", "offline", "b", "server")
+            return True
+
+    assert decide_verdict(None, _result(), Spy()) is Verdict.NEW_ANSWER
+    assert decide_verdict("a", _result(QueryStatus.ABSTAINED), Spy()) is Verdict.SERVER_UNCONFIRMED
+    assert Spy.calls == 0
+    assert decide_verdict("a", _result(answer="b"), Spy()) is Verdict.MATCH
+    assert Spy.calls == 1
+
+
+# ---- verify_next(P-04) ----
+def test_empty_queue_returns_false(connect):
+    core = FakeCore(_result())
+    assert _worker(connect, core).verify_next() is False
+    assert core.calls == []
+
+
+def test_match_saved_with_done_and_min_level(connect):
+    _device(connect, level=1)
+    _record(connect, "r1", level=3)
+    check = AnswerCheck(method=AnswerCheckMethod.ENSEMBLE, passed=True, agreeing=2, total=3, timed_out=1)
+    core = FakeCore(_result(check=check))
+    assert _worker(connect, core).verify_next() is True
+    assert core.calls == [("질문", 1)]                   # min(질문 때 3, 현재 1)
+    assert _status(connect, "r1") == "DONE"
+    row = _saved(connect, "r1")
+    assert row.verdict is Verdict.MATCH
+    assert row.server_answer == STEPS and row.server_sources == (SRC,)
+    assert row.server_processing_mode == "NORMAL"
+    assert row.ensemble == {"method": "ENSEMBLE", "passed": True, "agreeing": 2, "total": 3, "timed_out": 1}
+    assert row.verified_at == NOW.isoformat()
+
+
+def test_level_uses_query_level_when_lower(connect):
+    _device(connect, level=3)
+    _record(connect, "r1", level=2)
+    core = FakeCore(_result())
+    _worker(connect, core).verify_next()
+    assert core.calls == [("질문", 2)]
+
+
+def test_null_current_level_falls_back_to_query_level(connect, caplog):
+    _device(connect, level=None)
+    _record(connect, "r1", level=2)
+    core = FakeCore(_result())
+    _worker(connect, core).verify_next()
+    assert core.calls == [("질문", 2)]
+    assert "질문 때 등급" in caplog.text
+
+
+def test_abstained_server_saves_without_answer(connect):
+    _device(connect)
+    _record(connect, "r1")
+    _worker(connect, FakeCore(_result(QueryStatus.ABSTAINED, mode=FinalProcessingMode.ABSTAIN))).verify_next()
+    row = _saved(connect, "r1")
+    assert row.verdict is Verdict.SERVER_UNCONFIRMED
+    assert row.server_answer is None and row.server_sources == () and row.ensemble is None
+    assert row.server_processing_mode == "ABSTAIN"
+
+
+def test_oldest_first(connect):
+    _device(connect)
+    _record(connect, "late", received="t2")
+    _record(connect, "early", received="t1")
+    w = _worker(connect, FakeCore(_result()))
+    w.verify_next()
+    assert _status(connect, "early") == "DONE" and _status(connect, "late") == "QUEUED"
+
+
+@pytest.mark.parametrize(
+    "server",
+    [_result(QueryStatus.FAILED), _result(QueryStatus.ABSTAINED, mode=FinalProcessingMode.ERROR),
+     _result(mode=FinalProcessingMode.ERROR)],
+)
+def test_server_failure_requeues(connect, server):
+    _device(connect)
+    _record(connect, "r1")
+    assert _worker(connect, FakeCore(server)).verify_next() is True
+    assert _status(connect, "r1") == "QUEUED"
+    assert _saved(connect, "r1") is None
+
+
+def test_unexpected_exception_marks_failed(connect, caplog):
+    _device(connect)
+    _record(connect, "r1")
+    _record(connect, "r2", received="t2")
+    w = _worker(connect, FakeCore(ValueError("빈 질문"), _result()))
+    assert w.verify_next() is True
+    assert _status(connect, "r1") == "FAILED" and _saved(connect, "r1") is None
+    assert "FAILED" in caplog.text
+    assert w.verify_next() is True                       # FAILED는 다시 잡지 않고 다음 건으로
+    assert _status(connect, "r2") == "DONE"
+    assert w.verify_next() is False
+
+
+def test_save_error_rolls_back_and_marks_failed(connect):
+    _device(connect)
+    _record(connect, "r1")
+    c = connect()
+    c.execute("INSERT INTO post_verifications(record_id, verdict, verified_at) VALUES ('r1', 'MATCH', 't')")
+    c.commit()
+    c.close()
+    _worker(connect, FakeCore(_result())).verify_next()
+    assert _status(connect, "r1") == "FAILED"
+
+
+def test_connection_closed_each_time(db_path):
+    opened = []
+
+    def connect():
+        c = connect_database(db_path)
+        opened.append(c)
+        return c
+
+    _device(connect)
+    _record(connect, "r1")
+    w = _worker(connect, FakeCore(_result()))
+    w.verify_next()
+    w.verify_next()
+    for c in opened:
+        with pytest.raises(Exception):
+            c.execute("SELECT 1")
+
+
+# ---- 백오프 ----
+def test_backoff_doubles_caps_and_resets(connect, caplog):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    w = _worker(connect, FakeCore(_result()), failure_backoff_s=1, max_backoff_s=5, idle_wait_s=7)
+    assert [w._wait_after(_Outcome.RETRY) for _ in range(5)] == [1, 2, 4, 5, 5]
+    assert caplog.text.count("서버 처리 실패") == 1        # 연속 실패의 처음 한 번만
+    assert w._wait_after(_Outcome.FAILED) == 0           # 예외 건은 백오프를 건드리지 않는다
+    assert w._wait_after(_Outcome.RETRY) == 5
+    assert w._wait_after(_Outcome.DONE) == 0
+    assert w._wait_after(_Outcome.RETRY) == 1            # 성공 뒤 초기화
+    assert caplog.text.count("서버 처리 실패") == 2
+    assert w._wait_after(_Outcome.EMPTY) == 7
+
+
+def test_invalid_waits_rejected(connect):
+    with pytest.raises(ValueError):
+        _worker(connect, FakeCore(_result()), idle_wait_s=-1)
+    with pytest.raises(ValueError):
+        _worker(connect, FakeCore(_result()), failure_backoff_s=10, max_backoff_s=5)
+
+
+# ---- 스레드(P-11) ----
+def _wait_until(cond, timeout=5.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+def test_thread_processes_queue_and_notify_wakes(connect):
+    _device(connect)
+    _record(connect, "r1")
+    w = _worker(connect, FakeCore(_result()), idle_wait_s=30)
+    w.start()
+    w.start()                                            # 두 번 불러도 하나
+    try:
+        assert _wait_until(lambda: _status(connect, "r1") == "DONE")
+        time.sleep(0.05)                                 # 빈 대기열이라 idle_wait_s(30초) 대기에 들어간다
+        _record(connect, "r2", received="t2")
+        w.notify()
+        assert _wait_until(lambda: _status(connect, "r2") == "DONE", timeout=3)
+    finally:
+        started = time.monotonic()
+        w.stop()
+    assert time.monotonic() - started < 2               # 긴 대기 중에도 stop으로 바로 멈춘다
+    assert not w.is_alive()
+
+
+def test_busy_waits_then_processes(connect):
+    _device(connect)
+    _record(connect, "r1")
+    busy = threading.Event()
+    busy.set()
+    checks = []
+
+    def is_busy():
+        checks.append(1)
+        return busy.is_set()
+
+    core = FakeCore(_result())
+    w = _worker(connect, core, is_busy=is_busy, busy_wait_s=0.02)
+    w.start()
+    try:
+        assert _wait_until(lambda: len(checks) >= 3)
+        assert core.calls == [] and _status(connect, "r1") == "QUEUED"
+        busy.clear()
+        assert _wait_until(lambda: _status(connect, "r1") == "DONE")
+    finally:
+        w.stop()
+
+
+def test_stop_while_busy(connect):
+    w = _worker(connect, FakeCore(_result()), is_busy=lambda: True, busy_wait_s=30)
+    w.start()
+    time.sleep(0.05)
+    started = time.monotonic()
+    w.stop()
+    assert time.monotonic() - started < 2 and not w.is_alive()
+
+
+def test_thread_backs_off_on_server_failure_and_recovers(connect):
+    _device(connect)
+    _record(connect, "r1")
+    core = FakeCore(_result(QueryStatus.FAILED), _result(QueryStatus.FAILED), _result())
+    w = _worker(connect, core, failure_backoff_s=0.05, max_backoff_s=0.2)
+    w.start()
+    try:
+        assert _wait_until(lambda: _status(connect, "r1") == "DONE")
+    finally:
+        w.stop()
+    assert len(core.calls) == 3
+    assert w._backoff_s == 0.05                          # 성공 뒤 초기화
+
+
+def test_stop_during_backoff(connect):
+    _device(connect)
+    _record(connect, "r1")
+    core = FakeCore(_result(QueryStatus.FAILED))
+    w = _worker(connect, core, failure_backoff_s=30, max_backoff_s=60)
+    w.start()
+    assert _wait_until(lambda: len(core.calls) == 1)
+    time.sleep(0.05)
+    started = time.monotonic()
+    w.stop()
+    assert time.monotonic() - started < 2 and not w.is_alive()
+    assert len(core.calls) == 1 and _status(connect, "r1") == "QUEUED"
+
+
+def test_restart_after_stop(connect):
+    _device(connect)
+    w = _worker(connect, FakeCore(_result()), idle_wait_s=30)
+    w.start()
+    w.stop()
+    _record(connect, "r1")
+    w.start()
+    try:
+        assert _wait_until(lambda: _status(connect, "r1") == "DONE")
+    finally:
+        w.stop()

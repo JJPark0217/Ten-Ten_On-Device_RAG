@@ -29,16 +29,31 @@ post_verifications는 일반 INSERT로만 쓴다(INSERT OR REPLACE·VACUUM 금�
 """
 from __future__ import annotations
 
+import enum
+import logging
 import sqlite3
+import threading
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Any
 
-from ondevice_rag.ragcore.domain.enums import Verdict
-from ondevice_rag.ragcore.domain.objects import QueryResult
+from ondevice_rag.ragcore.domain.enums import FinalProcessingMode, ProcessingMode, QueryStatus, Verdict
+from ondevice_rag.ragcore.domain.objects import AnswerCheck, GeneratedAnswer, QueryResult
 from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
-from ondevice_rag.server.storage.offline_record_repository import StoredOfflineRecord
+from ondevice_rag.server.storage.offline_record_repository import OfflineRecordRepository, StoredOfflineRecord
+from ondevice_rag.server.storage.post_verification_repository import PostVerificationRepository
+
+logger = logging.getLogger(__name__)
 
 AnswerWithLevel = Callable[[str, int], QueryResult]   # ServerQueryService.answer_with_level(question, access_level)
+
+
+def _as_answer(text: str, model_id: str) -> GeneratedAnswer:
+    """판정기 비교용 GeneratedAnswer. text 말고는 판정에 쓰이지 않아 고정 값을 넣는다."""
+    return GeneratedAnswer(
+        text=text, sources=(), mode=ProcessingMode.NORMAL, k=0, model_id=model_id, prompt="",
+        token_logprobs=None, seed=None,
+    )
 
 
 def decide_verdict(
@@ -48,7 +63,40 @@ def decide_verdict(
 
     두 답변이 모두 있을 때만 judge.agrees를 부른다. 비교용 GeneratedAnswer는 text만 의미가 있다.
     """
-    raise NotImplementedError
+    status = server_result.status
+    if status not in (QueryStatus.ANSWERED, QueryStatus.ABSTAINED):
+        raise ValueError(f"판정할 수 없는 서버 결과 상태입니다: {status!r}")
+    server_answered = status == QueryStatus.ANSWERED
+    if offline_answer is None:
+        return Verdict.NEW_ANSWER if server_answered else Verdict.BOTH_ABSTAINED
+    if not server_answered:
+        return Verdict.SERVER_UNCONFIRMED
+    server_text = server_result.answer if server_result.answer is not None else ""
+    if judge.agrees(_as_answer(offline_answer, "offline"), _as_answer(server_text, "server")):
+        return Verdict.MATCH
+    return Verdict.MISMATCH
+
+
+def _ensemble_summary(check: AnswerCheck | None) -> dict[str, Any] | None:
+    """post_verifications.ensemble_json에 넣을 서버 답변 검사 요약."""
+    if check is None:
+        return None
+    return {
+        "method": str(getattr(check.method, "value", check.method)),
+        "passed": bool(check.passed),
+        "agreeing": int(check.agreeing),
+        "total": int(check.total),
+        "timed_out": int(check.timed_out),
+    }
+
+
+class _Outcome(enum.Enum):
+    """한 번 처리한 결과. 스레드 루프가 다음에 얼마나 쉴지 정하는 데 쓴다."""
+
+    EMPTY = "EMPTY"            # 처리할 건 없음
+    DONE = "DONE"              # 판정 저장
+    RETRY = "RETRY"            # 서버 처리 실패로 QUEUED로 되돌림(백오프)
+    FAILED = "FAILED"          # 예상 못 한 예외로 FAILED 처리
 
 
 class PostVerificationWorker:
@@ -66,11 +114,33 @@ class PostVerificationWorker:
         now: Callable[[], datetime] | None = None,
     ) -> None:
         """db_connect는 호출마다 새 연결을 돌려준다(워커 스레드 전용). is_busy는 QueryJobBoard.active_count() > 0."""
-        raise NotImplementedError
+        for name, value in (("idle_wait_s", idle_wait_s), ("busy_wait_s", busy_wait_s),
+                            ("failure_backoff_s", failure_backoff_s), ("max_backoff_s", max_backoff_s)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"{name}은 0 이상의 수여야 합니다: {value!r}")
+        if max_backoff_s < failure_backoff_s:
+            raise ValueError("max_backoff_s는 failure_backoff_s보다 작을 수 없습니다")
+        self._db_connect = db_connect
+        self._answer_with_level = answer_with_level
+        self._judge = judge
+        self._is_busy = is_busy
+        self._idle_wait_s = float(idle_wait_s)
+        self._busy_wait_s = float(busy_wait_s)
+        self._failure_backoff_s = float(failure_backoff_s)
+        self._max_backoff_s = float(max_backoff_s)
+        self._now = now if now is not None else (lambda: datetime.now(timezone.utc))
+        self._backoff_s = self._failure_backoff_s     # 다음 서버 실패 때 쉴 시간
+        self._failing = False                         # 연속 실패 중인지(warning을 처음 한 번만 남기려고)
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------ 판정·처리
 
     def judge(self, record: StoredOfflineRecord, server_result: QueryResult) -> Verdict:
         """P-05. decide_verdict(record.answer_text, server_result, 판정기)."""
-        raise NotImplementedError
+        return decide_verdict(record.answer_text, server_result, self._judge)
 
     def verify_next(self) -> bool:
         """P-04. QUEUED 한 건을 처리했으면 True, 처리할 건이 없으면 False.
@@ -78,17 +148,160 @@ class PostVerificationWorker:
         한 건의 흐름: claim_next(RUNNING, commit) → 단말기의 현재 access_level 읽기 → 등급 = min(등급들) →
         answer_with_level → judge → post_verifications 저장과 DONE을 한 트랜잭션으로 commit.
         실패 처리는 모듈 머리말을 따른다.
+
+        서버 처리 실패(FAILED·ERROR)로 그 건을 QUEUED로 되돌린 경우와 예상 못 한 예외로 FAILED로 둔 경우도
+        한 건을 잡아 처리한 것이므로 True다. 백오프 대기는 여기서 하지 않고 스레드 루프가 한다.
         """
-        raise NotImplementedError
+        return self._process_next() is not _Outcome.EMPTY
+
+    def _process_next(self) -> _Outcome:
+        connection = self._db_connect()
+        try:
+            records = OfflineRecordRepository(connection)
+            record = records.claim_next()
+            connection.commit()
+            if record is None:
+                return _Outcome.EMPTY
+            try:
+                return self._process(connection, records, record)
+            except Exception:
+                logger.exception("사후 검증 중 예상하지 못한 오류로 FAILED 처리합니다: record_id=%s", record.record_id)
+                self._mark_failed(connection, records, record.record_id)
+                return _Outcome.FAILED
+        finally:
+            connection.close()
+
+    def _process(
+        self, connection: sqlite3.Connection, records: OfflineRecordRepository, record: StoredOfflineRecord
+    ) -> _Outcome:
+        level = min(record.access_level_at_query, self._current_level(connection, record))
+        result = self._answer_with_level(record.question, level)
+        if result.status == QueryStatus.FAILED or result.processing_mode == FinalProcessingMode.ERROR:
+            records.set_status(record.record_id, "QUEUED", expected="RUNNING")
+            connection.commit()
+            return _Outcome.RETRY
+        verdict = self.judge(record, result)
+        answered = result.status == QueryStatus.ANSWERED
+        PostVerificationRepository(connection).save(
+            record.record_id,
+            verdict,
+            server_answer=result.answer if answered else None,
+            server_sources=result.sources if answered else (),
+            server_processing_mode=str(getattr(result.processing_mode, "value", result.processing_mode)),
+            ensemble=_ensemble_summary(result.answer_check),
+            verified_at=self._now(),
+        )
+        if not records.set_status(record.record_id, "DONE", expected="RUNNING"):
+            raise RuntimeError(f"RUNNING이 아니어서 DONE으로 바꾸지 못했습니다: {record.record_id}")
+        connection.commit()
+        return _Outcome.DONE
+
+    @staticmethod
+    def _current_level(connection: sqlite3.Connection, record: StoredOfflineRecord) -> int:
+        """devices의 현재 access_level. 행이 없거나 NULL이면 질문 때 등급을 쓴다."""
+        row = connection.execute(
+            "SELECT access_level FROM devices WHERE device_id = ?", (record.device_id,)
+        ).fetchone()
+        if row is None or row[0] is None:
+            logger.warning(
+                "단말기의 현재 접근 등급이 없어 질문 때 등급(%s)을 씁니다: device_id=%s, record_id=%s",
+                record.access_level_at_query, record.device_id, record.record_id,
+            )
+            return record.access_level_at_query
+        return int(row[0])
+
+    @staticmethod
+    def _mark_failed(connection: sqlite3.Connection, records: OfflineRecordRepository, record_id: str) -> None:
+        try:
+            connection.rollback()
+            records.set_status(record_id, "FAILED", expected="RUNNING")
+            connection.commit()
+        except Exception:
+            logger.exception("FAILED로 바꾸지 못했습니다(RUNNING으로 남아 다음 시작 때 되돌립니다): record_id=%s",
+                             record_id)
+
+    # ------------------------------------------------------------ 백오프
+
+    def _wait_after(self, outcome: _Outcome) -> float:
+        """처리 결과에 따라 다음 건까지 쉴 시간(초)을 정하고 백오프 상태를 고친다.
+
+        EMPTY는 idle_wait_s(notify로 깬다). RETRY는 지금 백오프 값을 쓰고 두 배로 늘린다(max_backoff_s까지).
+        DONE은 백오프를 처음 값으로 되돌리고 바로 다음 건을 본다. FAILED는 백오프를 건드리지 않고 바로 다음 건을 본다.
+        """
+        if outcome is _Outcome.EMPTY:
+            return self._idle_wait_s
+        if outcome is _Outcome.RETRY:
+            wait = self._backoff_s
+            if not self._failing:
+                logger.warning("서버 처리 실패로 사후 검증을 미룹니다. %.1f초 뒤 다시 시도합니다(연속 실패 동안 이 경고는 한 번만)",
+                               wait)
+            self._failing = True
+            self._backoff_s = min(self._backoff_s * 2, self._max_backoff_s)
+            return wait
+        if outcome is _Outcome.DONE:
+            if self._failing:
+                logger.info("사후 검증이 다시 성공했습니다. 백오프를 초기화합니다")
+            self._failing = False
+            self._backoff_s = self._failure_backoff_s
+        return 0.0
+
+    # ------------------------------------------------------------ 스레드
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if self._is_busy is not None:
+                try:
+                    busy = bool(self._is_busy())
+                except Exception:
+                    logger.exception("질의 처리 풀 상태를 읽지 못했습니다. 바쁜 것으로 봅니다")
+                    busy = True
+                if busy:
+                    self._stop.wait(self._busy_wait_s)
+                    continue
+            self._wake.clear()          # 처리하는 동안 온 notify는 남겨 두어 다음 대기를 바로 끝낸다
+            try:
+                outcome = self._process_next()
+            except Exception:
+                # 연결 실패 등 건을 잡기 전 오류. 서버 실패와 같이 백오프한다.
+                logger.exception("사후 검증 대기열을 읽지 못했습니다")
+                outcome = _Outcome.RETRY
+            wait = self._wait_after(outcome)
+            if self._stop.is_set() or wait <= 0:
+                continue
+            if outcome is _Outcome.EMPTY:
+                self._wake.wait(wait)
+            else:
+                self._stop.wait(wait)    # 백오프는 notify로 줄이지 않고 stop만 확인한다
 
     def notify(self) -> None:
         """새 이력이 들어왔음을 알린다(접수기의 on_queued). 쉬고 있으면 바로 깨운다."""
-        raise NotImplementedError
+        self._wake.set()
 
     def start(self) -> None:
         """워커 스레드를 띄운다(두 번 불러도 하나)."""
-        raise NotImplementedError
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="post-verification-worker", daemon=True)
+            self._thread.start()
 
     def stop(self, timeout: float | None = 5.0) -> None:
         """멈추라고 알리고 기다린다. 처리 중인 건은 끝까지 하거나, 끝나지 않으면 RUNNING으로 남아 다음 시작 때 되돌린다."""
-        raise NotImplementedError
+        with self._lock:
+            thread = self._thread
+            self._stop.set()
+            self._wake.set()
+        if thread is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                logger.warning("사후 검증 워커가 %s초 안에 멈추지 않았습니다", timeout)
+            else:
+                with self._lock:
+                    if self._thread is thread:
+                        self._thread = None
+
+    def is_alive(self) -> bool:
+        """스레드가 돌고 있으면 True(상태 확인·시험용)."""
+        thread = self._thread
+        return thread is not None and thread.is_alive()
