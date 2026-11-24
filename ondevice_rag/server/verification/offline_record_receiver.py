@@ -8,13 +8,18 @@ record_id 기준 INSERT OR IGNORE로 저장해 QUEUED로 두고, 새로 받은 �
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
-from ondevice_rag.ragcore.domain.api_schemas import OfflineRecord
+from ondevice_rag.ragcore.domain.api_schemas import OFFLINE_UPLOAD_MAX, OfflineRecord
+from ondevice_rag.ragcore.domain.enums import FinalProcessingMode
 from ondevice_rag.server.devices.device_token_verifier import DeviceIdentity
+from ondevice_rag.server.storage.offline_record_repository import OfflineRecordRepository
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -47,4 +52,44 @@ class OfflineRecordReceiver:
         - 질문이 비었다
         하나라도 걸리면 아무것도 저장하지 않는다. 빈 묶음은 저장 없이 빈 영수증이다.
         """
-        raise NotImplementedError
+        records = list(records)
+        if len(records) > OFFLINE_UPLOAD_MAX:
+            raise ValueError(f"한 번에 {OFFLINE_UPLOAD_MAX}건까지 올릴 수 있습니다: {len(records)}건")
+        for index, record in enumerate(records):
+            _check_record(index, record)
+        if not records:
+            return ReceiveReceipt(accepted=(), duplicates=())
+        received_at = self._now() if self._now is not None else datetime.now(timezone.utc)
+        try:
+            accepted, duplicates = OfflineRecordRepository(self._connection).insert_ignore(
+                device.device_id, records, received_at
+            )
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        if accepted:
+            logger.info("오프라인 이력 접수 device_id=%s 새 건=%d 중복=%d", device.device_id, len(accepted),
+                        len(duplicates))
+            if self._on_queued is not None:
+                try:
+                    self._on_queued()
+                except Exception:      # 알림 실패는 접수 결과를 바꾸지 않는다(워커가 다음 깨움·주기에 집는다)
+                    logger.exception("사후 검증 워커 알림에 실패했습니다: device_id=%s", device.device_id)
+        return ReceiveReceipt(accepted=tuple(accepted), duplicates=tuple(duplicates))
+
+
+def _check_record(index: int, record: OfflineRecord) -> None:
+    """한 건의 내용 규칙을 본다. 어긋나면 몇 번째 건인지 담은 ValueError."""
+    where = f"records[{index}]"
+    if str(getattr(record.processing_mode, "value", record.processing_mode)) == FinalProcessingMode.ERROR.value:
+        raise ValueError(f"{where}: 처리 실패(ERROR) 이력은 올리지 않습니다.")
+    level = record.access_level_at_query
+    if isinstance(level, bool) or not isinstance(level, int) or not 1 <= level <= 3:
+        raise ValueError(f"{where}: access_level_at_query는 1~3이어야 합니다: {level!r}")
+    if record.answer_text is not None and record.abstain_reason is not None:
+        raise ValueError(f"{where}: 답변 이력에는 abstain_reason을 넣지 않습니다.")
+    if record.answer_text is None and record.abstain_reason is None:
+        raise ValueError(f"{where}: 보류 이력에는 abstain_reason이 필요합니다.")
+    if not isinstance(record.question, str) or not record.question.strip():
+        raise ValueError(f"{where}: 질문이 비었습니다.")
