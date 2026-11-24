@@ -348,3 +348,29 @@ def test_upload_other_operational_error_is_500(env):
     env.fail_on_connect = sqlite3.OperationalError("disk I/O error")
     res = env.post([wire("r1")], token)
     assert res.status_code == 500
+
+
+# ---- 변이 시험 보강 ----
+def test_upload_closes_connection_on_success_and_on_422(env, monkeypatch):
+    token = env.active()
+    closed = []
+
+    class Tracked:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def close(self):
+            closed.append(1)
+            self._inner.close()
+
+    def connect(database_path, *, timeout, check_same_thread):
+        return Tracked(connect_database(database_path, timeout=timeout, check_same_thread=check_same_thread))
+
+    monkeypatch.setattr(device_routes, "connect_database", connect)
+    assert env.post([wire()], token).status_code == 200
+    assert closed == [1]
+    assert env.post([wire(processing_mode="ERROR")], token).status_code == 422
+    assert closed == [1, 1]
