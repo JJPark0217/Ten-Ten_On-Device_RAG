@@ -167,3 +167,28 @@ def test_결과는_0에서_1_사이():
     answer = make_answer("가 [1]. 나 [1]. 다 [1].")
     assert 0.0 <= GroundingChecker().grounding_ratio(answer, []) <= 1.0
     assert GroundingChecker().grounding_ratio(answer, []) == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------- 인용 번호만 있는 줄
+
+def test_인용_번호만_있는_줄은_앞_문장에_붙는다():
+    assert GroundingChecker.split_sentences("펌프를 정지합니다.\n[1]") == ["펌프를 정지합니다. [1]"]
+
+
+def test_여러_인용_번호만_있는_줄은_마지막_문장에만_붙는다():
+    assert GroundingChecker.split_sentences("1. 펌프를 정지합니다\n2. 밸브를 닫습니다\n[1][2]") == [
+        "펌프를 정지합니다", "밸브를 닫습니다 [1][2]"]
+
+
+def test_인용만_있는_줄로_시작하면_붙일_문장이_없어_버린다():
+    assert GroundingChecker.split_sentences("[1]\n펌프를 정지합니다.") == ["펌프를 정지합니다."]
+
+
+def test_인용으로_시작해_문장_부호_뒤_인용이_와도_오류가_나지_않는다():
+    # 앞 문장이 없는데 두 번째 조각의 머리 인용을 붙이려다 IndexError가 나던 경우
+    assert GroundingChecker.split_sentences("[1]. [2] 펌프를 정지합니다.") == ["[2] 펌프를 정지합니다."]
+
+
+def test_따로_쓴_인용_번호도_번호가_붙은_문장으로_센다():
+    answer = make_answer("펌프를 정지합니다.\n[1]")
+    assert GroundingChecker().grounding_ratio(answer, [make_chunk("근거")]) == 1.0

@@ -61,9 +61,13 @@ class OfflineAnswerRechecker:
         if self.progress is not None:
             self.progress.notify(RECHECK_NOTICE)
         candidates = [answer]
+        tried: list[int] = []
         for seed in self.config.seeds:
             if cancel_requested is not None and cancel_requested():
                 raise GenerationCancelled("Query cancelled")
+            # 시도한 시드는 실패·취소여도 처리 로그(answer_check.seeds)에 남는다(NFR-10)
+            tried.append(seed)
+            ctx.recheck_seeds = tuple(tried)
             try:
                 candidates.append(self.regenerator.regenerate(
                     answer, seed, self.engine, temperature=self.config.temperature,
@@ -72,13 +76,15 @@ class OfflineAnswerRechecker:
                 raise
             except Exception:   # 재생성 하나가 실패해도 나머지로 과반을 본다. 계획한 전체 수의 과반이 안 되면 보류
                 logger.warning("재생성(seed=%s)에 실패했습니다", seed, exc_info=True)
+        # total은 계획한 답변 수(첫 답변 + 시드 수)이고, 실패한 재생성은 timed_out(오류로 답하지 못한 수, 4.3절)으로
+        # 센다. 그래서 total = 1 + regenerations + timed_out이다. 과반은 계획한 전체 수 기준이다
         planned = len(self.config.seeds) + 1
         majority = self._judge.find_majority(candidates)
         passed = bool(majority.passed) and majority.size > planned // 2
         chosen: GeneratedAnswer = majority.representative
         return AnswerCheck(
             method=AnswerCheckMethod.RECHECK, passed=passed, agreeing=majority.size, total=planned,
-            answer_confidence=confidence, regenerations=len(candidates) - 1,
+            timed_out=planned - len(candidates), answer_confidence=confidence, regenerations=len(candidates) - 1,
             chosen_answer=chosen.text, chosen_model_id=chosen.model_id,
             chosen_token_logprobs=chosen.token_logprobs, chosen_seed=chosen.seed,
             fail_reason=None if passed else AbstainReason.OFFLINE_UNCERTAIN)

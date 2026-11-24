@@ -318,6 +318,8 @@ class QueryContext:
     evidence: tuple[RetrievedChunk, ...] = ()        # 프롬프트에 실제로 넣은 k개
     answer: GeneratedAnswer | None = None
     answer_check: AnswerCheck | None = None
+    # 오프라인 재확인(6.4절)이 시도한 재생성 시드. 처리 로그 answer_check.seeds로 남는다(NFR-10). 재생성이 없으면 None
+    recheck_seeds: tuple[int, ...] | None = None
     abstain: AbstainNotice | None = None
     timing_ms: dict[str, float] = field(default_factory=dict)
     peak_rss_mb: float | None = None

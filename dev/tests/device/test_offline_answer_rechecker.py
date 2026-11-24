@@ -200,3 +200,76 @@ def test_with_rules_uses_rebuild_when_given():
     rechecker = OfflineAnswerRechecker(scorer, regen, object(), RecheckConfig(), lambda b: judge, rebuild=rebuild)
     assert rechecker.with_rules({"v": 3}) == "새 검사기" and built == [{"v": 3}]
     assert rechecker.with_rules(None) == "새 검사기" and built == [{"v": 3}, None]
+
+
+# ---------------------------------------------------------------- 시드 기록(NFR-10)·실패 수(timed_out)
+
+def test_regeneration_seeds_are_recorded_on_ctx_for_the_log():
+    ctx = Ctx()
+    rechecker, *_ = _make()
+    rechecker.check(ctx, _answer())
+    assert ctx.recheck_seeds == (11, 23)
+
+
+def test_confident_answer_records_no_seeds():
+    ctx = Ctx()
+    rechecker, *_ = _make(score=0.9)
+    rechecker.check(ctx, _answer())
+    assert getattr(ctx, "recheck_seeds", None) is None
+
+
+def test_failed_regeneration_seed_is_still_recorded_and_counted_as_timed_out():
+    ctx = Ctx()
+    rechecker, *_ = _make(texts={11: RuntimeError("실패"), 23: "원래 답"})
+    check = rechecker.check(ctx, _answer())
+    assert ctx.recheck_seeds == (11, 23)
+    assert (check.total, check.regenerations, check.timed_out) == (3, 1, 1)
+    assert check.total == 1 + check.regenerations + check.timed_out
+
+
+def test_all_regenerations_failing_counts_every_failure_as_timed_out():
+    rechecker, *_ = _make(texts={11: RuntimeError("a"), 23: ValueError("b")})
+    check = rechecker.check(Ctx(), _answer())
+    assert (check.total, check.regenerations, check.timed_out) == (3, 0, 2)
+
+
+def test_successful_regenerations_have_no_timed_out():
+    rechecker, *_ = _make()
+    assert rechecker.check(Ctx(), _answer()).timed_out == 0
+
+
+def test_cancelled_recheck_keeps_seeds_tried_so_far():
+    ctx = Ctx()
+    rechecker, *_ = _make(texts={11: "원래 답", 23: GenerationCancelled("취소")})
+    with pytest.raises(GenerationCancelled):
+        rechecker.check(ctx, _answer())
+    assert ctx.recheck_seeds == (11, 23)
+
+
+def test_query_log_records_regeneration_seeds():
+    """처리 로그 answer_check.seeds(4.10절 예시 [11, 23])가 실제로 채워진다."""
+    from datetime import datetime, timezone
+
+    from ondevice_rag.ragcore.domain.objects import QueryContext
+    from ondevice_rag.ragcore.pipeline.query_log_writer import QueryLogWriter
+
+    ctx = QueryContext(query_id="q", question="질문", asked_at=datetime(2026, 11, 24, tzinfo=timezone.utc),
+                       access_level=1, db_version=1)
+    rechecker, *_ = _make()
+    ctx.answer_check = rechecker.check(ctx, _answer())
+    record = QueryLogWriter().build_record(ctx)
+    assert record["answer_check"]["seeds"] == [11, 23]
+    assert record["answer_check"]["timed_out"] == 0 and record["answer_check"]["regenerations"] == 2
+
+
+def test_query_log_has_no_seeds_without_regeneration():
+    from datetime import datetime, timezone
+
+    from ondevice_rag.ragcore.domain.objects import QueryContext
+    from ondevice_rag.ragcore.pipeline.query_log_writer import QueryLogWriter
+
+    ctx = QueryContext(query_id="q", question="질문", asked_at=datetime(2026, 11, 24, tzinfo=timezone.utc),
+                       access_level=1, db_version=1)
+    rechecker, *_ = _make(score=0.9)
+    ctx.answer_check = rechecker.check(ctx, _answer())
+    assert QueryLogWriter().build_record(ctx)["answer_check"]["seeds"] is None

@@ -56,12 +56,15 @@ class GroundingChecker:
                 if not first:
                     # 문장 부호 뒤에 붙어 나온 인용("입니다. [1] 다음 문장")은 앞 문장의 것이다.
                     lead = _LEADING_CITATIONS.match(piece)
-                    if lead:
+                    if lead and sentences:   # 앞 문장이 없으면(인용만으로 시작한 답) 붙일 곳이 없다
                         sentences[-1] += " " + lead.group(0).strip()
                         piece = piece[lead.end():].strip()
-                first = False
                 if re.search(r"[0-9A-Za-z가-힣]", _CITATION.sub("", piece)):
                     sentences.append(piece)
+                elif first and sentences and _CITATION.search(piece):
+                    # 인용 번호만 있는 줄("…정지합니다.\n[1]")은 바로 앞 문장의 것이다
+                    sentences[-1] += " " + piece
+                first = False
         return sentences
 
     def grounding_ratio(self, answer: GeneratedAnswer, evidence: Sequence[RetrievedChunk]) -> float:
