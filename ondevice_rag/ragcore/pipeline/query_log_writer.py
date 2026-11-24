@@ -6,6 +6,7 @@ from pathlib import Path
 from dataclasses import is_dataclass, fields
 import json
 import logging
+import math
 
 logger = logging.getLogger(__name__)
 _STAGES = ("analyze", "embed", "risk", "retrieve_1", "confidence", "decide", "expand_retrieve_2",
@@ -24,7 +25,9 @@ def _jsonable(value):
     if isinstance(value, dict):
         return {str(key): _jsonable(item) for key, item in value.items()}
     if hasattr(value, "item"):
-        return value.item()
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None      # NaN·무한대는 JSON으로 쓸 수 없어(allow_nan=False) 그 질문의 로그 줄 전체가 빠진다. 값 하나만 비운다
     return value
 
 
@@ -41,8 +44,12 @@ class QueryLogWriter:
             confidence["second_score"] = getattr(ctx, "second_score", None)
         risk = _jsonable(ctx.risk)
         check = _jsonable(ctx.answer_check)
+        seeds = list(getattr(ctx, "recheck_seeds", None) or ()) or None
         if check is not None:
-            check["seeds"] = list(getattr(ctx, "recheck_seeds", ())) if getattr(ctx, "recheck_seeds", None) else None
+            check["seeds"] = seeds
+        elif seeds is not None:
+            # 재생성 중 취소·실패해 answer_check가 만들어지지 않았어도 시도한 시드는 남긴다(4.10절)
+            check = {"seeds": seeds}
         def hits(result):
             if result is None:
                 return None

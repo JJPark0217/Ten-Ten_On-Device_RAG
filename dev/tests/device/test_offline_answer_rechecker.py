@@ -277,6 +277,51 @@ def test_query_log_has_no_seeds_without_regeneration():
     assert QueryLogWriter().build_record(ctx)["answer_check"]["seeds"] is None
 
 
+def _log_ctx():
+    from datetime import datetime, timezone
+
+    from ondevice_rag.ragcore.domain.objects import QueryContext
+
+    return QueryContext(query_id="q", question="질문", asked_at=datetime(2026, 11, 24, tzinfo=timezone.utc),
+                        access_level=1, db_version=1)
+
+
+def test_query_log_keeps_seeds_when_recheck_is_cancelled():
+    """재생성 중 취소돼 answer_check가 만들어지지 않아도 시도한 시드는 로그에 남는다(4.10절)."""
+    from ondevice_rag.ragcore.pipeline.query_log_writer import QueryLogWriter
+
+    ctx = _log_ctx()
+    rechecker, *_ = _make(texts={11: "원래 답", 23: GenerationCancelled("취소")})
+    with pytest.raises(GenerationCancelled):
+        rechecker.check(ctx, _answer())
+    assert ctx.answer_check is None
+    assert QueryLogWriter().build_record(ctx)["answer_check"] == {"seeds": [11, 23]}
+
+
+def test_query_log_has_no_answer_check_when_nothing_was_tried():
+    from ondevice_rag.ragcore.pipeline.query_log_writer import QueryLogWriter
+
+    assert QueryLogWriter().build_record(_log_ctx())["answer_check"] is None
+
+
+def test_query_log_survives_non_finite_logprobs(tmp_path):
+    """로그확률에 NaN·무한대가 섞여도 그 질문의 로그 줄이 통째로 빠지지 않는다(값만 null)."""
+    import json
+
+    from ondevice_rag.ragcore.domain.enums import AnswerCheckMethod
+    from ondevice_rag.ragcore.domain.objects import AnswerCheck
+    from ondevice_rag.ragcore.pipeline.query_log_writer import QueryLogWriter
+
+    ctx = _log_ctx()
+    ctx.answer_check = AnswerCheck(method=AnswerCheckMethod.RECHECK, passed=True,
+                                   chosen_token_logprobs=(-0.1, float("nan"), float("-inf")))
+    writer = QueryLogWriter(tmp_path)
+    writer.write(ctx)
+    lines = (tmp_path / "logs" / "query-20261124.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["answer_check"]["chosen_token_logprobs"] == [-0.1, None, None]
+
+
 # ---------------------------------------------------------------- 재확인 안내가 전환 안내를 덮어쓰지 않는다
 
 def test_recheck_notice_does_not_replace_an_existing_notice():
