@@ -160,6 +160,10 @@
     check(!bell.disabled, "0건이어도 지난 결과를 보러 갈 수 있다");
     await ctx.screen.refreshStatus();
     check(!visible(badge) && !bell.disabled, "건수를 읽지 못하면(null) 배지는 숨기고 버튼은 그대로 둔다");
+    ctx.screen._renderBadge(99);
+    eq(badge.textContent, "99", "99건은 그대로");
+    ctx.screen._renderBadge(100);
+    eq(badge.textContent, "99+", "100건부터 99+");
   });
 
   await scenario("verify-panel", async (ctx) => {

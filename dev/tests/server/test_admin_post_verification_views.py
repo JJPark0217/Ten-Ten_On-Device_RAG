@@ -100,6 +100,7 @@ def test_post_verifications_page_renders_controls(admin):
         assert key in page.text, key
     for verdict in ("MATCH", "MISMATCH", "NEW_ANSWER", "BOTH_ABSTAINED", "SERVER_UNCONFIRMED"):
         assert verdict in page.text
+    assert "시작 날짜가 끝 날짜보다 늦습니다" in page.text and "from&&to&&from>to" in page.text   # 날짜 역전 안내
     assert "esc(x.question)" in page.text           # 받은 글은 이스케이프해서 넣는다(다른 관리 화면과 같은 방식)
 
 
