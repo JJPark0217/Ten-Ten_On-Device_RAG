@@ -213,6 +213,18 @@ def test_unread_prefers_verifications_over_unread_count():
     assert make()._unread() is None
 
 
+def test_list_asks_inbox_for_at_most_200():
+    inbox = FakeInbox([entry("r1")])
+    make(verifications=inbox).get_verifications()
+    assert u.MAX_VERIFICATION_ITEMS == 200 and inbox.limits == [200]
+
+
+@pytest.mark.parametrize("bad", [True, -1, "3", 2.0])
+def test_unread_rejects_non_count_values(bad):
+    assert make(unread_count=lambda: bad)._unread() is None
+    assert make(unread_count=lambda: 0)._unread() == 0
+
+
 # ---------------------------------------------------------------- 라우터 연결과 화면
 
 @pytest.fixture
@@ -278,6 +290,8 @@ def test_screen_script_uses_text_content_only():
     # 종 버튼은 페이지를 옮기지 않고 대화 화면 안의 패널을 연다(대화 기록이 남게, 6.7절)
     chat = (STATIC_DIR / "chat.js").read_text(encoding="utf-8")
     assert "OndeviceVerifications" in chat and "location.assign" not in chat
+    # 대화 화면 스크립트도 같은 규칙이다(답변 말풍선의 검증 문구 등)
+    assert not re.search(r"\.innerHTML\s*=|insertAdjacentHTML|outerHTML\s*=", chat)
 
 
 def test_main_page_panel_shares_list_fragment():

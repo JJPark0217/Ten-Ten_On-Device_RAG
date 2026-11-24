@@ -77,9 +77,11 @@ TEST_JS = r"""
     check(!visible(slotOf(c3, "ack")), "일치는 확인 버튼 없음");
     check(!visible(slotOf(c3, "risk")), "고위험 아님");
 
+    check(c1.classList.contains("unread"), "확인 전 카드는 unread");
     ack.click();
     await new Promise((r) => setTimeout(r, 20));
     eq(acks, ["r1"], "확인 요청");
+    check(!c1.classList.contains("unread"), "확인 뒤 카드의 unread 표시를 뗀다");
     check(!visible(ack), "확인 뒤 버튼 숨김");
     eq(slotOf(c1, "ack-msg").textContent, "확인함", "확인함 표시");
     eq($("#verify-unread").textContent, "확인할 결과 1건", "건수 갱신");
@@ -93,6 +95,10 @@ TEST_JS = r"""
     await screen.load();
     eq($("#verify-status").textContent, "아직 받은 사후 검증 결과가 없습니다.", "빈 목록");
     check(!visible($("#verify-unread")), "0건이면 건수 숨김");
+    screen.render({ items: [], unread: 99 });
+    eq($("#verify-unread").textContent, "확인할 결과 99건", "99건은 그대로");
+    screen.render({ items: [], unread: 100 });
+    eq($("#verify-unread").textContent, "확인할 결과 99+건", "100건부터 99+");
 
     screen.api = { list: async () => reply(503, { code: "VERIFICATIONS_UNAVAILABLE", message: "지금은 사후 검증 결과를 볼 수 없습니다." }) };
     await screen.load();
