@@ -21,6 +21,8 @@ from ondevice_rag.server.storage.offline_record_repository import OfflineRecordR
 
 logger = logging.getLogger(__name__)
 
+_LOG_IDS_MAX = 5      # 경고 로그에 싣는 record_id 수(질문·답변 본문은 싣지 않는다)
+
 
 @dataclass(frozen=True)
 class ReceiveReceipt:
@@ -61,13 +63,20 @@ class OfflineRecordReceiver:
             return ReceiveReceipt(accepted=(), duplicates=())
         received_at = self._now() if self._now is not None else datetime.now(timezone.utc)
         try:
-            accepted, duplicates = OfflineRecordRepository(self._connection).insert_ignore(
-                device.device_id, records, received_at
-            )
+            repository = OfflineRecordRepository(self._connection)
+            accepted, duplicates = repository.insert_ignore(device.device_id, records, received_at)
+            foreign = _foreign_duplicates(repository, device.device_id, duplicates)
             self._connection.commit()
         except BaseException:
             self._connection.rollback()
             raise
+        for owner, ids in foreign.items():
+            # 동작은 그대로(duplicates)지만 이 단말기의 이력은 먼저 올린 단말기에만 검증된다. 운영자가 알 수 있게 남긴다.
+            logger.warning(
+                "다른 단말기가 이미 올린 record_id입니다(이 단말기의 검증은 이뤄지지 않습니다): "
+                "요청 device_id=%s 먼저 올린 device_id=%s 건수=%d 앞쪽 id=%s",
+                device.device_id, owner, len(ids), list(ids[:_LOG_IDS_MAX]),
+            )
         if accepted:
             logger.info("오프라인 이력 접수 device_id=%s 새 건=%d 중복=%d", device.device_id, len(accepted),
                         len(duplicates))
@@ -77,6 +86,22 @@ class OfflineRecordReceiver:
                 except Exception:      # 알림 실패는 접수 결과를 바꾸지 않는다(워커가 다음 깨움·주기에 집는다)
                     logger.exception("사후 검증 워커 알림에 실패했습니다: device_id=%s", device.device_id)
         return ReceiveReceipt(accepted=tuple(accepted), duplicates=tuple(duplicates))
+
+
+def _foreign_duplicates(
+    repository: OfflineRecordRepository, device_id: str, duplicates: Sequence[str]
+) -> dict[str, list[str]]:
+    """중복 중 다른 단말기가 저장한 건을 먼저 올린 단말기별로 묶는다(같은 단말기 중복은 제외)."""
+    if not duplicates:
+        return {}
+    foreign: dict[str, list[str]] = {}
+    for record_id, owner in repository.owners_of(duplicates).items():
+        if owner != device_id:
+            foreign.setdefault(owner, []).append(record_id)
+    order = {rid: n for n, rid in enumerate(duplicates)}
+    for ids in foreign.values():
+        ids.sort(key=order.__getitem__)
+    return foreign
 
 
 def _check_record(index: int, record: OfflineRecord) -> None:

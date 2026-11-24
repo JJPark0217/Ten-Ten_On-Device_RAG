@@ -136,6 +136,19 @@ class OfflineRecordRepository:
             (accepted if cursor.rowcount == 1 else duplicates).append(r.record_id)
         return accepted, duplicates
 
+    def owners_of(self, record_ids: Collection[str]) -> dict[str, str]:
+        """record_id별 저장된 행의 device_id. 없는 id는 빠진다(한 번에 50건 안팎만 넘긴다)."""
+        ids = list(dict.fromkeys(record_ids))
+        owners: dict[str, str] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            for record_id, device_id in self._connection.execute(
+                f"SELECT record_id, device_id FROM offline_records WHERE record_id IN ({marks})", chunk
+            ):
+                owners[record_id] = device_id
+        return owners
+
     def get(self, record_id: str) -> StoredOfflineRecord | None:
         row = self._connection.execute(
             f"SELECT {_COLUMNS} FROM offline_records WHERE record_id = ?", (record_id,)
