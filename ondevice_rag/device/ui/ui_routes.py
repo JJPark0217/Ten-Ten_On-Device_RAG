@@ -11,7 +11,8 @@
     POST /ui/sync                   '지금 동기화' (I-29)
     GET  /ui/verifications          사후 검증 판정 목록과 알림 건수 (P-10·P-17)
     POST /ui/verifications/{record_id}/ack  판정 '확인' 처리 (P-10·P-17)
-    GET  /verifications             사후 검증 결과 화면(SCR-D05, templates/verifications.html·static/verifications.js, P-19)
+    GET  /verifications             사후 검증 결과 독립 화면(SCR-D05, templates/verifications.html·static/verifications.js, P-19).
+                                    대화 화면의 종 버튼은 이 화면으로 옮기지 않고 같은 목록을 패널(main.html #verify-panel)로 연다
 
     8.4절의 단말기 화면 API 8개(위의 /ui/… 8개)가 모두 여기에 있다.
 

@@ -6,9 +6,10 @@
  * - 질문: POST /ui/query로 보내고 GET /ui/query/{job_id}를 1초마다 읽어 답변 로딩 말풍선(SCR-D02)을 바꾸다가,
  *   끝나면 답변(SCR-D03)·보류 안내(SCR-D04) 말풍선으로 바꾼다. 처리하는 동안은 입력창을 막는다(질의 워커 1개).
  * - 버튼: 지금 동기화(POST /ui/sync), 오프라인 모드 고정(POST /ui/offline-lock), 새 대화(확인 창 뒤 화면 기록만 지움).
- *   사후 검증 알림(종): /ui/status의 unread_count가 숫자면 누를 수 있고 누르면 사후 검증 결과 화면(SCR-D05,
- *   /verifications)으로 간다. 1 이상이면 빨간 배지에 건수(99 넘으면 99+)를 보이고 0이면 배지를 숨긴다. null이면(수신함을
- *   조립하지 않음) 누를 수 없다.
+ *   사후 검증 알림(종): /ui/status의 unread_count가 숫자면 누를 수 있고, 누르면 이 화면 안의 사후 검증 패널
+ *   (#verify-panel, SCR-D05, verifications.js)을 연다. 페이지를 옮기지 않으므로 대화 기록과 처리 중 질문이 그대로 남는다
+ *   (6.7절: 대화 기록은 '새 대화'나 앱 재시작 때만 지운다). 1 이상이면 빨간 배지에 건수(99 넘으면 99+)를 보이고 0이면
+ *   숨긴다. 패널에서 확인하면 받은 건수로 배지를 바로 고친다. null이면(수신함을 조립하지 않음) 누를 수 없다.
  *
  * 화면 문구는 대부분 API가 만들어 보낸다(ui_routes.py). 받은 문자열은 모두 textContent로 넣는다(HTML로 해석하지 않음).
  * 시험(dev/tests/device/js/chat_screen_tests.js)은 가짜 api를 넣어 new OndeviceChat.ChatScreen(root, { api })로 만든다.
@@ -24,7 +25,6 @@
   // ragcore/database.py)보다 길게 둔다. 짧으면 서버는 바꿨는데 화면은 실패로 알리는 일이 생긴다
   const REQUEST_TIMEOUT_MS = 15000;
   const BOTTOM_SLACK_PX = 8;        // 대화 맨 아래에서 이만큼 안이면 맨 아래를 보는 중으로 친다(손가락 스크롤이 몇 px 덜 갈 수 있다)
-  const VERIFICATIONS_URL = "/verifications";   // 사후 검증 결과 화면(SCR-D05)
 
   const MODE_CLASS = { INTERNAL: "net", OFFLINE: "off", OFFLINE_LOCKED: "off" };
   const MODE_ICON = { INTERNAL: "ic-wifi", OFFLINE: "ic-wifioff", OFFLINE_LOCKED: "ic-lock" };
@@ -109,14 +109,12 @@
     /**
      * root     #chat-app 요소
      * options  api(기본 httpApi(root.dataset.apiBase)), statusPollMs, jobPollMs, now(밀리초 단조 시계, 기본 performance.now),
-     *          navigate(종 버튼을 누르면 부를 화면 이동 함수, 기본 location.assign)
+     *          verificationsApi(사후 검증 패널의 api, 기본 OndeviceVerifications.httpApi(root.dataset.apiBase))
      */
     constructor(root, options) {
       const opts = options || {};
       this.root = root;
       this.api = opts.api || httpApi(root.dataset.apiBase);
-      this.navigate = opts.navigate || ((url) => global.location.assign(url));
-      this.verificationsUrl = root.dataset.verificationsUrl || VERIFICATIONS_URL;
       this.statusPollMs = opts.statusPollMs || STATUS_POLL_MS;
       this.jobPollMs = opts.jobPollMs || JOB_POLL_MS;
       this.now = opts.now || (() => performance.now());   // 단조 시계: Pi의 시계가 맞춰지며 뛰어도 경과 시간이 틀어지지 않는다
@@ -148,7 +146,16 @@
         dialog: byId("dialog"), dialogTitle: byId("dialog-title"), dialogText: byId("dialog-text"),
         dialogActs: byId("dialog-acts"),
         tplLoading: byId("tpl-loading"), tplAnswer: byId("tpl-answer"), tplAbstain: byId("tpl-abstain"),
+        verifyPanel: byId("verify-panel"), verifyClose: byId("verify-close"),
       };
+      // 사후 검증 패널. verifications.js가 없거나 패널 요소가 없으면 종 버튼은 아무것도 하지 않는다
+      const V = global.OndeviceVerifications;
+      this.verifications = V && this.el.verifyPanel
+        ? new V.VerificationScreen(this.el.verifyPanel, {
+          api: opts.verificationsApi || V.httpApi(root.dataset.apiBase),
+          onUnread: (n) => this._renderBadge(n),
+        })
+        : null;
     }
 
     start() {
@@ -160,7 +167,13 @@
         e.preventDefault();
         this.submit(this.el.input.value);
       });
-      on(this.el.bell, "click", () => this.navigate(this.verificationsUrl));
+      on(this.el.bell, "click", () => this.openVerifications());
+      if (this.el.verifyPanel) {
+        on(this.el.verifyClose, "click", () => this.closeVerifications());
+        on(this.el.verifyPanel, "click", (e) => {
+          if (e.target === this.el.verifyPanel) this.closeVerifications();
+        });
+      }
       on(this.el.sync, "click", () => this.requestSync());
       on(this.el.lock, "click", () => this.toggleLock());
       on(this.el.newChat, "click", () => this.confirmNewChat());
@@ -256,12 +269,7 @@
       const linkSlot = slot(el.linkBanner, "text");
       if (linkSlot.textContent !== linkText) linkSlot.textContent = linkText;     // 같은 문구를 다시 넣어 낭독기가 되풀이하지 않게
 
-      const badge = el.bell.querySelector(".badge");
-      const unread = typeof s.unread_count === "number" ? s.unread_count : 0;
-      // 건수를 읽은 적이 있으면(수신함이 있으면) 0이어도 지난 결과를 보러 갈 수 있다. 읽지 못한 때(null)는 앞 상태를 둔다
-      if (typeof s.unread_count === "number") this.el.bell.disabled = false;
-      badge.hidden = unread <= 0;
-      badge.textContent = unread > 99 ? "99+" : String(unread);
+      this._renderBadge(s.unread_count);
 
       this._renderLock();
       this._renderSync(s.sync || null);
@@ -640,6 +648,30 @@
       if (button) button.classList.add("sel");
       el.sheet.style.top = (el.head ? el.head.offsetHeight : 0) + "px";
       el.sheet.hidden = false;
+    }
+
+    // ------------------------------------------------------------ 사후 검증 패널 (SCR-D05)
+
+    /** 종 배지. unread가 숫자가 아니면(null, 읽지 못함) 배지는 숨기고 버튼은 앞 상태를 둔다. */
+    _renderBadge(unread) {
+      const badge = this.el.bell.querySelector(".badge");
+      const n = typeof unread === "number" ? unread : 0;
+      // 건수를 읽은 적이 있으면(수신함이 있으면) 0이어도 지난 결과를 보러 갈 수 있다
+      if (typeof unread === "number" && this.verifications) this.el.bell.disabled = false;
+      badge.hidden = n <= 0;
+      badge.textContent = n > 99 ? "99+" : String(n);
+    }
+
+    openVerifications() {
+      if (!this.verifications) return;
+      const panel = this.el.verifyPanel;
+      panel.style.top = (this.el.head ? this.el.head.offsetHeight : 0) + "px";   // 위쪽 상태 표시(종 배지)는 가리지 않는다
+      panel.hidden = false;
+      return this.verifications.load();
+    }
+
+    closeVerifications() {
+      if (this.el.verifyPanel) this.el.verifyPanel.hidden = true;
     }
 
     closeSheet() {

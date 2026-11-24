@@ -170,6 +170,8 @@ def build_fixtures() -> dict:
     for name, count in (("status_unread", 3), ("status_unread_many", 120), ("status_unread_zero", 0)):
         f[name] = UiEndpoints(worker=_Worker(), presenter=_Presenter(), connect=None, monitor=None,
                               unread_count=lambda count=count: count, now=lambda: NOW, tz=KST).status_payload(_view())
+    from .test_ui_verifications import FakeInbox, entry, make as make_verify
+    f["verify_list"] = make_verify(verifications=FakeInbox([entry("r1"), entry("r2")])).get_verifications().body
     f["status_query_busy"] = UiEndpoints(worker=busy_worker, presenter=_Presenter(), connect=None, monitor=None,
                                          now=lambda: NOW, tz=KST).status_payload(_view())
 
@@ -266,7 +268,7 @@ def test_chat_screen_cases_all_pass(js_results):
 def test_chat_screen_ran_every_scenario(js_results):
     # 시나리오가 통째로 빠지거나 중간에 멈추면 잡는다. 시나리오를 더하면 이 목록도 늘린다
     expected = {
-        "status", "bell-badge", "status-stale", "status-token-rejected", "status-pending", "status-suspended", "status-locked", "status-critical",
+        "status", "bell-badge", "verify-panel", "status-stale", "status-token-rejected", "status-pending", "status-suspended", "status-locked", "status-critical",
         "status-unknown", "sync-progress", "sync-events", "link-toasts", "settings-unreadable", "query-busy-status",
         "ask-answer", "empty-question", "source-sheet", "offline-answer", "xss", "abstain-conflict",
         "abstain-equipment", "abstain-no-result", "verification-text", "verification-partial", "verification-incomplete", "verification-none",

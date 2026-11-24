@@ -275,5 +275,17 @@ def test_screen_script_uses_text_content_only():
     # 받은 문자열을 HTML로 해석하지 않는다(XSS 방지, chat.js와 같은 규칙)
     js = (STATIC_DIR / "verifications.js").read_text(encoding="utf-8")
     assert not re.search(r"\.innerHTML\s*=|insertAdjacentHTML|outerHTML\s*=", js)
+    # 종 버튼은 페이지를 옮기지 않고 대화 화면 안의 패널을 연다(대화 기록이 남게, 6.7절)
     chat = (STATIC_DIR / "chat.js").read_text(encoding="utf-8")
-    assert "/verifications" in chat
+    assert "OndeviceVerifications" in chat and "location.assign" not in chat
+
+
+def test_main_page_panel_shares_list_fragment():
+    jinja2 = pytest.importorskip("jinja2")
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)), autoescape=True,
+                             undefined=jinja2.StrictUndefined)
+    html = env.get_template("main.html").render(url_for=lambda name, path: f"/static{path}", autostart=False)
+    assert html.count('id="verify-panel"') == 1 and html.count('id="tpl-verify-item"') == 1
+    # verifications.js가 chat.js보다 먼저 읽혀야 ChatScreen이 패널을 만든다
+    assert html.index("/static/verifications.js") < html.index("/static/chat.js")
+    assert 'id="verify-app"' not in html          # 독립 화면의 자동 시작이 대화 화면에서 돌지 않게

@@ -1,6 +1,9 @@
 /*
- * 사후 검증 결과 화면 스크립트 OndeviceVerifications (SCR-D05, 체크리스트 P-19). templates/verifications.html의
- * #verify-app에서 시작한다.
+ * 사후 검증 결과 스크립트 OndeviceVerifications (SCR-D05, 체크리스트 P-19). 목록 조각(templates/verifications_panel.html)을
+ * 담은 요소 하나를 맡는다. 두 곳에서 쓴다.
+ * - 대화 화면의 사후 검증 패널(main.html의 #verify-panel): chat.js가 만들고 종 버튼을 누를 때마다 load()를 부른다.
+ *   onUnread로 확인 뒤 건수를 받아 종 배지를 바로 고친다. 페이지를 옮기지 않아 대화 기록이 남는다.
+ * - 독립 화면(verifications.html의 #verify-app): data-autostart="1"이면 스스로 시작한다.
  *
  * - GET /ui/verifications로 판정 목록을 읽어 카드(<template id="tpl-verify-item">)를 채운다. 순서는 API가 정한 그대로다.
  * - 카드마다 판정·고위험 표시, 질문·질문 시각, 오프라인 답변과 서버 답변(각 출처)을 나란히 보인다. 오프라인이 보류했으면
@@ -64,11 +67,16 @@
   }
 
   class VerificationScreen {
-    /** root  #verify-app 요소, options  api(기본 httpApi(root.dataset.apiBase)) */
+    /**
+     * root     목록 조각을 담은 요소(#verify-app 또는 #verify-panel). 안에서 #verify-unread(없어도 됨)·#verify-status·
+     *          #verify-list·#tpl-verify-item을 찾는다
+     * options  api(기본 httpApi(root.dataset.apiBase)), onUnread(알림 건수가 바뀔 때 부를 함수. 숫자만 넘긴다)
+     */
     constructor(root, options) {
       const opts = options || {};
       this.root = root;
       this.api = opts.api || httpApi(root.dataset.apiBase);
+      this.onUnread = opts.onUnread || null;
       this.loading = false;
       const byId = (id) => root.querySelector("#" + id);
       this.el = {
@@ -112,8 +120,11 @@
 
     _renderUnread(unread) {
       const n = typeof unread === "number" ? unread : 0;
-      this.el.unread.hidden = n <= 0;
-      this.el.unread.textContent = n > 0 ? TEXT.unread(n) : "";
+      if (this.el.unread) {
+        this.el.unread.hidden = n <= 0;
+        this.el.unread.textContent = n > 0 ? TEXT.unread(n) : "";
+      }
+      if (typeof unread === "number" && this.onUnread) this.onUnread(unread);
     }
 
     _card(item) {
