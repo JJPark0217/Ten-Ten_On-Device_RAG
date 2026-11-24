@@ -152,7 +152,12 @@ class VerificationInboxRepository:
         ).fetchone()[0]
 
     def list_for_review(self, conn: sqlite3.Connection, limit: int | None = None) -> list[InboxEntry]:
-        """모듈 머리말의 순서로. 값이 깨진 행은 경고를 남기고 건너뛴다. limit은 None(전부) 또는 1 이상 정수."""
+        """모듈 머리말의 순서로. 값이 깨진 행은 경고를 남기고 건너뛴다. limit은 None(전부) 또는 1 이상 정수.
+
+        limit은 '확인하지 않은 알림 대상(notify=1, acknowledged=0)을 모두 넣은 뒤 남는 자리만 나머지 판정으로 채우는
+        상한'이다. 미확인 알림 대상은 그 수가 limit을 넘어도 전부 나온다(배지가 세는 건을 화면에서 확인할 수 있어야
+        하므로). 나머지(확인했거나 MATCH 등)는 정렬 순서상 앞에서부터 남은 자리만큼이다. 돌려주는 순서는 _ORDER 그대로다.
+        """
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
             raise ValueError(f"limit은 None 또는 1 이상 정수여야 합니다: {limit!r}")
         entries: list[InboxEntry] = []
@@ -164,10 +169,18 @@ class VerificationInboxRepository:
                 entries.append(_to_entry(tuple(row)))
             except (ValueError, TypeError, KeyError) as e:
                 logger.warning("verification_inbox 행을 읽지 못해 건너뜁니다: record_id=%r (%s)", row[0], e)
-                continue
-            if limit is not None and len(entries) >= limit:
-                break
-        return entries
+        if limit is None:
+            return entries
+        pending = sum(1 for e in entries if e.notify and not e.acknowledged)
+        room = max(0, limit - pending)         # 미확인 알림 대상을 넣고 남는 자리
+        result: list[InboxEntry] = []
+        for e in entries:
+            if e.notify and not e.acknowledged:
+                result.append(e)
+            elif room > 0:
+                result.append(e)
+                room -= 1
+        return result
 
     def acknowledge(self, conn: sqlite3.Connection, record_id: str) -> bool:
         """acknowledged=1로 바꾼다. 바뀌었으면 True(없거나 이미 확인했으면 False)."""

@@ -173,7 +173,7 @@ def test_화면용_목록_순서와_확인은_커밋된다(connect):
     inbox = PostVerificationInbox(connect, api)
     inbox.pull_results()
     assert [e.record_id for e in inbox.list_for_review()] == ["high", "new"]
-    assert [e.record_id for e in inbox.list_for_review(limit=1)] == ["high"]
+    assert [e.record_id for e in inbox.list_for_review(limit=1)] == ["high", "new"]   # 미확인 알림은 limit과 무관하게 모두
     assert inbox.acknowledge("high") is True and inbox.acknowledge("high") is False
     other = PostVerificationInbox(connect, None)            # 새 연결에서도 확인이 보인다
     assert other.unread_count() == 1

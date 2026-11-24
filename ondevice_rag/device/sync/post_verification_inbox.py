@@ -89,7 +89,7 @@ class PostVerificationInbox:
             return self._inbox.unread_count(conn)
 
     def list_for_review(self, limit: int | None = None) -> list[InboxEntry]:
-        """P-10. VerificationInboxRepository.list_for_review 순서."""
+        """P-10. VerificationInboxRepository.list_for_review 순서와 limit 규칙 그대로(limit을 그대로 넘긴다)."""
         with self._connect() as conn:
             return self._inbox.list_for_review(conn, limit)
 

@@ -303,3 +303,44 @@ def test_main_page_panel_shares_list_fragment():
     # verifications.js가 chat.js보다 먼저 읽혀야 ChatScreen이 패널을 만든다
     assert html.index("/static/verifications.js") < html.index("/static/chat.js")
     assert 'id="verify-app"' not in html          # 독립 화면의 자동 시작이 대화 화면에서 돌지 않게
+
+
+# ---------------------------------------------------------------- 오래된 미확인 알림이 목록에서 밀리지 않는다 (결함 S1)
+
+def test_old_unread_alert_stays_listed_and_can_be_acked(connect):
+    from ondevice_rag.device.storage.verification_inbox_repository import VerificationInboxRepository
+    from ondevice_rag.device.sync.post_verification_inbox import PostVerificationInbox
+
+    from .post_verification_helpers import history, put_history, verdict
+
+    count = u.MAX_VERIFICATION_ITEMS + 5
+    repo = VerificationInboxRepository()
+    with connect() as conn:
+        put_history(conn, history("old_alert", minutes=0),
+                    *(history(f"m{i:03d}", minutes=i + 1) for i in range(count)))
+        repo.save(conn, verdict("old_alert", Verdict.NEW_ANSWER))
+        for i in range(count):
+            repo.save(conn, verdict(f"m{i:03d}", Verdict.MATCH))
+    ep = make(verifications=PostVerificationInbox(connect, None))
+    r = ep.get_verifications()
+    ids = [item["record_id"] for item in r.body["items"]]
+    assert r.body["unread"] == 1 and "old_alert" in ids and len(ids) == u.MAX_VERIFICATION_ITEMS
+    assert ep.ack_verification("old_alert").body["unread"] == 0
+    r = ep.get_verifications()
+    assert r.body["unread"] == 0 and sum(1 for i in r.body["items"] if i["notify"] and not i["acknowledged"]) == 0
+
+
+def test_all_unread_alerts_listed_even_beyond_limit(connect):
+    from ondevice_rag.device.storage.verification_inbox_repository import VerificationInboxRepository
+    from ondevice_rag.device.sync.post_verification_inbox import PostVerificationInbox
+
+    from .post_verification_helpers import history, put_history, verdict
+
+    count = u.MAX_VERIFICATION_ITEMS + 3
+    repo = VerificationInboxRepository()
+    with connect() as conn:
+        put_history(conn, *(history(f"a{i:03d}", minutes=i) for i in range(count)))
+        for i in range(count):
+            repo.save(conn, verdict(f"a{i:03d}", Verdict.SERVER_UNCONFIRMED, answer=None))
+    r = make(verifications=PostVerificationInbox(connect, None)).get_verifications()
+    assert r.body["unread"] == count and len(r.body["items"]) == count

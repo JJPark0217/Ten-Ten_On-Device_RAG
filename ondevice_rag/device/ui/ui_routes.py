@@ -183,7 +183,7 @@ SERVER_ABSTAINED_TEXT = {
 SERVER_ANSWER_MISSING = "서버 답변이 없습니다."
 WITHHELD_TEXT = "권한 밖 근거라 서버 답변을 표시하지 않습니다"
 VERIFICATIONS_UNAVAILABLE = "지금은 사후 검증 결과를 볼 수 없습니다."
-MAX_VERIFICATION_ITEMS = 200     # 목록 한 번에 보내는 최대 건수(단말기 화면 한 장. 순서는 수신함이 정한다)
+MAX_VERIFICATION_ITEMS = 200     # 확인하지 않은 알림을 뺀 나머지 판정의 자리 상한(알림 대상은 이 값과 무관하게 전부 나온다)
 
 
 class JobState(str, Enum):
@@ -1049,8 +1049,9 @@ class UiEndpoints:
     def get_verifications(self) -> UiReply:
         """GET /ui/verifications. 200 {"items": [...], "unread": n | None}.
 
-        순서는 수신함(list_for_review)이 정한 그대로다(확인하지 않은 HIGH 위험 불일치가 맨 위). 최대
-        MAX_VERIFICATION_ITEMS건. 항목 하나를 문구로 바꾸지 못하면 경고를 남기고 그 항목만 뺀다.
+        순서는 수신함(list_for_review)이 정한 그대로다(확인하지 않은 HIGH 위험 불일치가 맨 위). 확인하지
+        않은 알림 대상(MISMATCH·NEW_ANSWER·SERVER_UNCONFIRMED)은 MAX_VERIFICATION_ITEMS와 무관하게 전부 나오고(배지를
+        내릴 수 있어야 한다), 그 수를 채우고 남는 자리(최대 MAX_VERIFICATION_ITEMS건 안)만 나머지 판정으로 채운다. 항목 하나를 문구로 바꾸지 못하면 경고를 남기고 그 항목만 뺀다.
         unread는 알림 배지와 같은 값이고, 읽지 못하면 None이다(목록은 그대로 보낸다)."""
         if self._verifications is None:
             return _error(503, "VERIFICATIONS_UNAVAILABLE", VERIFICATIONS_UNAVAILABLE)

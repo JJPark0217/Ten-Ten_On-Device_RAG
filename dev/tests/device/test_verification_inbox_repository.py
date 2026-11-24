@@ -104,7 +104,11 @@ def test_목록은_확인_안_한_HIGH_MISMATCH가_먼저_나머지는_질문_�
     repo.acknowledge(conn, "acked_high")
     ids = [e.record_id for e in repo.list_for_review(conn)]
     assert ids == ["new_high", "old_high", "latest", "acked_high", "high_match", "mid_mismatch", "early"]
-    assert [e.record_id for e in repo.list_for_review(conn, limit=3)] == ids[:3]
+    # limit=3이어도 미확인 알림 대상(new_high·old_high·latest·mid_mismatch)은 전부 나온다
+    assert [e.record_id for e in repo.list_for_review(conn, limit=3)] == [
+        "new_high", "old_high", "latest", "mid_mismatch"]
+    assert [e.record_id for e in repo.list_for_review(conn, limit=5)] == [      # 남는 자리 1칸은 확인한 HIGH가 가져간다
+        "new_high", "old_high", "latest", "acked_high", "mid_mismatch"]
 
 
 def test_목록_항목은_원래_이력과_함께_나온다(repo, conn):
@@ -163,3 +167,66 @@ def test_같은_질문_시각이면_record_id_순(repo, conn):
     for rid in ("r-c", "r-a", "r-b"):            # 저장 순서와 다른 순서가 나와야 한다
         assert repo.save(conn, verdict(rid))
     assert [e.record_id for e in repo.list_for_review(conn)] == ["r-a", "r-b", "r-c"]
+
+
+# ---------------------------------------------------------------- limit과 미확인 알림 (결함 S1)
+
+def _bulk(conn, repo, alerts, others):
+    """alerts: [(id, minutes, kind)] 미확인 알림 후보, others: [(id, minutes, kind)]."""
+    for rid, minutes, kind in [*alerts, *others]:
+        put_history(conn, history(rid, minutes=minutes))
+        repo.save(conn, verdict(rid, kind, answer=None if kind not in ANSWER_VERDICTS else "답"))
+
+
+def test_limit이_있어도_가장_오래된_미확인_알림이_나온다(repo, conn):
+    _bulk(conn, repo, [("old_alert", 0, V.NEW_ANSWER)], [(f"m{i:03d}", i + 1, V.MATCH) for i in range(205)])
+    assert repo.unread_count(conn) == 1
+    ids = [e.record_id for e in repo.list_for_review(conn, limit=200)]
+    assert "old_alert" in ids and len(ids) == 200
+    # 순서는 질문 시각 최신순 그대로 : 가장 오래된 알림은 맨 끝
+    assert ids[-1] == "old_alert" and ids[0] == "m204" and ids[1] == "m203"
+
+
+def test_미확인_알림이_limit보다_많으면_전부_나온다(repo, conn):
+    _bulk(conn, repo, [(f"a{i:02d}", i, V.SERVER_UNCONFIRMED) for i in range(7)], [("ok", 20, V.MATCH)])
+    ids = [e.record_id for e in repo.list_for_review(conn, limit=3)]
+    assert sorted(ids) == [f"a{i:02d}" for i in range(7)]       # 일반 판정(ok)은 자리가 없다
+
+
+def test_확인한_알림은_일반_판정과_같은_대우(repo, conn):
+    _bulk(conn, repo, [("a_new", 5, V.MISMATCH), ("a_old", 0, V.NEW_ANSWER)],
+          [("m1", 1, V.MATCH), ("m2", 2, V.MATCH), ("m3", 3, V.MATCH)])
+    assert repo.acknowledge(conn, "a_new")
+    # 미확인 알림 1건(a_old) + 남는 자리 2칸은 나머지 중 질문 시각 최신순(a_new 5, m3 3)
+    ids = [e.record_id for e in repo.list_for_review(conn, limit=3)]
+    assert ids == ["a_new", "m3", "a_old"]
+    assert [e.record_id for e in repo.list_for_review(conn, limit=1)] == ["a_old"]
+
+
+def test_limit이_있어도_순서는_ORDER_그대로(repo, conn):
+    put_history(conn, history("hi", minutes=0, risk=RiskLevel.HIGH))
+    _bulk(conn, repo, [("n1", 9, V.NEW_ANSWER)], [("m1", 10, V.MATCH), ("m2", 11, V.MATCH)])
+    repo.save(conn, verdict("hi", V.MISMATCH))
+    full = [e.record_id for e in repo.list_for_review(conn)]
+    assert full == ["hi", "m2", "m1", "n1"]
+    assert [e.record_id for e in repo.list_for_review(conn, limit=2)] == ["hi", "n1"]
+    assert [e.record_id for e in repo.list_for_review(conn, limit=3)] == ["hi", "m2", "n1"]
+
+
+def test_unread와_목록의_미확인_알림_수는_항상_같다(repo, conn):
+    import random
+    rnd = random.Random(7)
+    kinds = [V.MATCH, V.MISMATCH, V.NEW_ANSWER, V.SERVER_UNCONFIRMED, V.BOTH_ABSTAINED]
+    put_history(conn, *(history(f"r{i:03d}", minutes=i, risk=rnd.choice([None, RiskLevel.HIGH, RiskLevel.LOW]))
+                        for i in range(60)))
+    for i in range(60):
+        kind = rnd.choice(kinds)
+        repo.save(conn, verdict(f"r{i:03d}", kind, answer=None if kind not in ANSWER_VERDICTS else "답"))
+    for i in rnd.sample(range(60), 20):
+        repo.acknowledge(conn, f"r{i:03d}")
+    unread = repo.unread_count(conn)
+    for limit in (1, 5, 10, 20, 60, 100, None):
+        shown = repo.list_for_review(conn, limit=limit)
+        assert sum(1 for e in shown if e.notify and not e.acknowledged) == unread
+        if limit is not None:
+            assert len(shown) == min(max(limit, unread), 60)
