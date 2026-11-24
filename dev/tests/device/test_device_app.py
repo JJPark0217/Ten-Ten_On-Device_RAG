@@ -704,7 +704,7 @@ def test_default_core_pipeline_answers_offline_with_synced_rules(tmp_path):
 
 
 def test_default_core_pipeline_starts_with_builtin_rules_when_packaged_file_is_broken(tmp_path, monkeypatch):
-    """함께 설치된 rules/v1.json이 깨졌고 동기화 규칙도 없으면(첫 부팅) 내장 기본 키워드로 시작한다. QueryPipeline이 그
+    """함께 설치된 기본 규칙 파일(가장 큰 번호의 rules/v<N>.json)이 깨졌고 동기화 규칙도 없으면(첫 부팅) 내장 기본 키워드로 시작한다. QueryPipeline이 그
     파일을 다시 읽어 시작이 멈추면 안 된다."""
     from ondevice_rag.device.sync import device_rule_store
     from ondevice_rag.ragcore.pipeline import query_pipeline
