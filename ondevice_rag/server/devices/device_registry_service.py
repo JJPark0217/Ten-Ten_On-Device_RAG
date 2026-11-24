@@ -27,6 +27,7 @@ from ondevice_rag.ragcore.domain.enums import DeviceStatus
 from ondevice_rag.server.devices.credential_hash import hash_credential
 from ondevice_rag.server.devices.device_token_verifier import DeviceIdentity
 from ondevice_rag.server.storage.device_repository import DeviceRepository
+from ondevice_rag.server.storage.post_verification_repository import PostVerificationRepository
 from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
 from ondevice_rag.server.sync.db_version_ledger import DbVersionLedger
 
@@ -486,12 +487,12 @@ class DeviceRegistryService:
           못한다.
         - stale_warning_days: server_settings 값이 1~36500의 정수면 그 값, 없거나 깨졌으면 7이다(깨진 값은 debug
           로그만 남긴다. 5초마다 단말기 수만큼 오므로 warning으로 쌓지 않는다).
-        - results_ready: **P-08(판정 결과 전달)이 구현되기 전까지 항상 False다.** 서버에 단말기별 전달 대기 결과를
-          계산할 근거가 없다. P-08에서 '이 단말기에 아직 전달하지 않은 판정 결과가 있는가'로 계산하도록 바꿀 때
-          heartbeat에는 커서가 없으므로 전달 기록(post_verifications.delivered_at)으로만 계산해야 하고,
-          delivered_at을 찍는 시점을 정해야 하며(응답 시점이면 응답이 유실된 결과는 다음 재연결·수동 수신 때까지
-          늦어진다), 전달 뒤에는 False로 돌아가야 하고, 전달 대상에서 빠지는 결과는 세지 않아야 한다(안 그러면
-          단말기가 30초마다 수신을 반복한다). 단말기 쪽 PostVerificationInbox 연결과 함께 확인한다.
+        - results_ready: ACTIVE 단말기면 PostVerificationRepository.has_undelivered(그 단말기에 delivered_at이 빈
+          판정이 있는가)를 같은 읽기 스냅샷에서 계산한다. SUSPENDED는 판정 결과 API를 부를 수 없으므로(403) 항상
+          거짓이다(참이면 단말기가 주기마다 403을 받는다). delivered_at은 응답 시점이 아니라 단말기가 다음 요청에
+          그 커서를 다시 보냈을 때 찍힌다(PostVerificationReporter.results_for: 커서 이하 확인). 단말기는 빈 페이지가
+          올 때까지 되풀이하므로 마지막 요청이 앞의 것을 모두 확인하고 False로 돌아간다. 응답이 유실되면 참으로
+          남아 옛 커서로 다시 받는다. 권한 재확인으로 답변·근거를 비워 보낸 판정도 전달로 세므로 되풀이되지 않는다.
 
         흐름(모듈 독스트링의 트랜잭션 예외): ① 입력 검사 → 열린 트랜잭션 검사 ② 읽기 단계: 직접 BEGIN으로 같은
         스냅샷에서 레코드·DB 버전·설정을 읽고 응답을 계산한 뒤 rollback으로 닫는다 ③ 쓰기 단계: busy_timeout을
@@ -522,6 +523,10 @@ class DeviceRegistryService:
                 raise DeviceNotRegistered(f"device_id {device_id}는 등록되어 있지 않습니다.")
             server_version = DbVersionLedger.current_version(self._connection)
             raw_days = ServerSettingsRepository(self._connection).get("stale_warning_days")
+            results_ready = (
+                DeviceStatus(record.status) is DeviceStatus.ACTIVE
+                and PostVerificationRepository(self._connection).has_undelivered(device_id)
+            )
         finally:
             # 읽기 트랜잭션을 연 채 쓰면 SQLite가 기다리지 않고 BUSY를 낸다. 성공·실패 모두 여기서 닫는다.
             self._connection.rollback()
@@ -539,7 +544,7 @@ class DeviceRegistryService:
             wipe_required=record.wipe_required,
             wipe_seq=record.wipe_seq,
             stale_warning_days=_stale_warning_days(raw_days),
-            results_ready=False,   # P-08 전까지 고정(위 독스트링)
+            results_ready=results_ready,
         )
 
     def _touch_last_seen(self, device_id: str) -> None:
