@@ -97,4 +97,3 @@ class GroundingChecker:
         cited = sum(1 for sentence in sentences
                     if any(int(number) in valid_numbers for number in _CITATION.findall(sentence)))
         return max(0.0, min(1.0, (found + cited) / denominator))
-
