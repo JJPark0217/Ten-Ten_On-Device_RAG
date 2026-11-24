@@ -106,6 +106,8 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     ErrorResponse,
     HeartbeatQuery,
     HeartbeatReply,
+    OfflineRecordsResponse,
+    PostVerificationPage,
     QueryJobResponse,
     QueryResultBody,
     QuerySubmitRequest,
@@ -702,6 +704,29 @@ def cancel_query_job(job_id: str, request: Request) -> Response:
     if not _job_board(request).cancel(job_id, device):
         return error_response(404, ErrorCode.NOT_FOUND, "질의 작업이 없거나 보관 시간이 지났습니다.")
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------- 사후 검증 (FR-25, FR-26)
+
+@_json_router.post(api_paths.OFFLINE_RECORDS, response_model=OfflineRecordsResponse)
+def upload_offline_records(request: Request) -> Any:
+    """오프라인 이력 업로드(P-14). 본문 OfflineRecordsRequest(최대 50건) → accepted, duplicates.
+
+    인증(DeviceEndpoint.OFFLINE_RECORDS) → 본문 검사(422) → OfflineRecordReceiver.receive_batch(요청마다 새 연결).
+    접수기의 ValueError는 422 INVALID_INPUT, DB 잠금 대기 초과는 503. 새 건이 있으면 app.state.post_verification_worker의
+    notify를 접수기의 on_queued로 넘긴다(워커가 없으면 넘기지 않는다).
+    """
+    raise HTTPException(status_code=503, detail="오프라인 이력 업로드는 아직 준비되지 않았습니다.")
+
+
+@router.get(api_paths.POST_VERIFICATIONS, response_model=PostVerificationPage)
+def get_post_verifications(request: Request, cursor: str | None = None) -> Any:
+    """판정 결과 수신(P-15). 쿼리 cursor(선택) → results, next_cursor.
+
+    인증(DeviceEndpoint.POST_VERIFICATIONS) → PostVerificationReporter.results_for(device, cursor)(요청마다 새 연결).
+    DB 잠금 대기 초과는 503. 응답에 Cache-Control: no-store.
+    """
+    raise HTTPException(status_code=503, detail="판정 결과 수신은 아직 준비되지 않았습니다.")
 
 
 router.include_router(_open_router)
