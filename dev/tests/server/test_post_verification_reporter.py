@@ -128,7 +128,8 @@ def test_summarize_counts_rate_and_details(conn, reporter):
     assert first.verdict is Verdict.MISMATCH and first.device_id == DID
     assert first.offline_answer == "오프라인 답" and first.server_answer == "서버 답" and first.risk_level == "R1"
     body = summary.to_json()
-    assert set(body) == {"counts", "agreement_rate", "failed", "pending", "mismatches"}
+    assert set(body) == {"counts", "agreement_rate", "failed", "pending", "mismatches", "mismatches_total"}
+    assert body["mismatches_total"] == 2
     assert body["mismatches"][0]["verdict"] == "SERVER_UNCONFIRMED"
     assert set(body["mismatches"][0]) == {"record_id", "device_id", "verdict", "asked_at", "question",
                                           "risk_level", "offline_answer", "server_answer", "verified_at"}
@@ -394,3 +395,33 @@ def test_summarize_end_date_overflow_means_no_end_limit(conn, reporter, monkeypa
 
     monkeypatch.setattr(module, "_day_start_utc", boom)
     assert reporter.summarize(None, None, date(9999, 12, 30)).counts["MATCH"] == 1
+
+
+def test_summarize_mismatch_detail_is_capped_but_counts_and_rate_are_total(conn, reporter):
+    """불일치 상세는 최신순 MISMATCH_DETAIL_MAX건만, 건수·일치율·mismatches_total은 상한과 무관한 전체 기준이다."""
+    cap = module.MISMATCH_DETAIL_MAX
+    assert cap == 500
+    t0 = NOW - timedelta(days=2)
+    for _ in range(5):
+        _verdict(conn, Verdict.MATCH, asked_at=t0)
+    ids = []
+    for n in range(cap + 2):
+        verdict = Verdict.MISMATCH if n % 2 == 0 else Verdict.SERVER_UNCONFIRMED
+        ids.append(_verdict(conn, verdict, asked_at=t0 + timedelta(minutes=n + 1))[0])
+    summary = reporter.summarize(None, None, None)
+    assert len(summary.mismatches) == cap
+    assert [m.record_id for m in summary.mismatches] == ids[::-1][:cap]          # 최신순, 가장 오래된 2건이 빠진다
+    assert summary.mismatches_total == cap + 2
+    assert summary.counts["MISMATCH"] == (cap + 2) // 2 and summary.counts["SERVER_UNCONFIRMED"] == (cap + 2) // 2
+    assert summary.counts["MATCH"] == 5
+    assert summary.agreement_rate == pytest.approx(5 / (cap + 2 + 5))
+    assert summary.to_json()["mismatches_total"] == cap + 2 and len(summary.to_json()["mismatches"]) == cap
+
+
+def test_summarize_mismatch_total_follows_device_and_period_filters(conn, reporter):
+    _verdict(conn, Verdict.MISMATCH)
+    _verdict(conn, Verdict.MISMATCH, did=OTHER)
+    _verdict(conn, Verdict.MATCH)
+    assert reporter.summarize(DID, None, None).mismatches_total == 1
+    assert reporter.summarize(None, None, None).mismatches_total == 2
+    assert reporter.summarize(None, None, date(2000, 1, 1)).mismatches_total == 0

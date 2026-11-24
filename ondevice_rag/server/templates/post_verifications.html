@@ -31,6 +31,7 @@
 <section class="panel pv-section">
 <h2>불일치 상세</h2>
 <p class="muted">불일치와 서버 미확인 판정입니다(질문 시각 최신순).</p>
+<p id="pv-mismatch-limit" class="muted" role="status"></p>
 <div class="table-wrap"><table class="pv-detail">
 <thead><tr><th>질문 시각</th><th>단말기</th><th>판정</th><th>위험</th><th>질문</th><th>오프라인 답변</th><th>서버 답변</th></tr></thead>
 <tbody id="pv-mismatch-rows"><tr><td colspan="7">조회 조건을 고른 뒤 조회를 눌러 주세요.</td></tr></tbody>
@@ -74,6 +75,8 @@ async function loadSummary(){
  document.getElementById("pv-failed").textContent=count(d.failed);
  document.getElementById("pv-pending").textContent=count(d.pending);
  const rows=d.mismatches||[];
+ const limitNote=document.getElementById("pv-mismatch-limit");
+ limitNote.textContent=(typeof d.mismatches_total==="number"&&d.mismatches_total>rows.length)?"전체 "+d.mismatches_total+"건 중 최근 "+rows.length+"건만 표시합니다.":"";
  document.getElementById("pv-mismatch-rows").innerHTML=rows.map(x=>'<tr><td>'+esc(localTime(x.asked_at))+'</td><td>'+esc(deviceNames[x.device_id]||x.device_id)+'</td><td>'+esc(VERDICT_TEXT[x.verdict]||x.verdict)+'</td><td>'+esc(RISK_TEXT[x.risk_level]||x.risk_level||"-")+'</td><td class="pv-text">'+esc(x.question)+'</td><td class="pv-text">'+esc(x.offline_answer??"(보류)")+'</td><td class="pv-text">'+esc(x.server_answer??(x.verdict==="SERVER_UNCONFIRMED"?"(서버 보류)":"(없음)"))+'</td></tr>').join("")||'<tr><td colspan="7">불일치 판정이 없습니다.</td></tr>';
 }
 document.getElementById("pv-filter").addEventListener("submit",e=>{e.preventDefault();loadSummary();});

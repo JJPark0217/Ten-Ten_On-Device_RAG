@@ -288,3 +288,29 @@ def test_claim_next_exclude_ids_skips_them(db):
     assert repo.claim_next(exclude_ids=set()).record_id == "r1"    # 빈 집합은 제외 없음
     assert repo.claim_next(exclude_ids=None).record_id == "r3"
     assert repo.claim_next(exclude_ids={"r1"}) is None
+
+
+def _plan(conn, sql, params):
+    return " | ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params))
+
+
+def test_has_undelivered_walks_undelivered_verdicts_not_device_records(db):
+    """단말기 이력 전체를 훑지 않는다: 판정 쪽(delivered_at 인덱스)에서 시작해 이력은 기본키로 찾는다."""
+    from ondevice_rag.server.storage import post_verification_repository as module
+
+    _seed(db)
+    pv = PostVerificationRepository(db)
+    _save(pv, "a1")
+    plan = _plan(db, module._HAS_UNDELIVERED_SQL, (DEV_A,))
+    assert "idx_post_verifications_delivery" in plan
+    assert "idx_offline_records_device_asked" not in plan
+
+
+def test_list_after_starts_from_verdict_rowid_range(db):
+    """list_after는 seq(rowid) 범위에서 시작해 이력을 기본키로 찾는다(단말기 이력 전체를 훑고 정렬하지 않는다)."""
+    from ondevice_rag.server.storage import post_verification_repository as module
+
+    _seed(db)
+    plan = _plan(db, module._LIST_AFTER_SQL.format(columns=module._JOIN_COLUMNS), (DEV_A, 5, 50))
+    assert "rowid>?" in plan
+    assert "idx_offline_records_device_asked" not in plan and "TEMP B-TREE" not in plan
