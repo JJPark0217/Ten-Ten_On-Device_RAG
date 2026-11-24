@@ -5,11 +5,13 @@ import logging
 
 import pytest
 
-from ondevice_rag.device.models import DeviceRejected, ServerTimeout, ServerUnreachable
+from ondevice_rag.device.models import DeviceRejected, ServerApiError, ServerTimeout, ServerUnreachable
 from ondevice_rag.device.storage import offline_history_repository
 from ondevice_rag.device.storage.offline_history_repository import OfflineHistoryRepository
+from ondevice_rag.device.sync import offline_history_uploader
 from ondevice_rag.device.sync.offline_history_uploader import OfflineHistoryUploader
 from ondevice_rag.ragcore.domain.api_schemas import OfflineRecordsResponse
+from ondevice_rag.ragcore.domain.enums import ErrorCode
 
 from .post_verification_helpers import history, put_broken_history, put_history, upload_statuses
 
@@ -21,6 +23,7 @@ class FakeUploadApi:
         self.batches: list[list[str]] = []
         self.respond = lambda ids: OfflineRecordsResponse(accepted=ids, duplicates=[])
         self.errors: dict[int, BaseException] = {}
+        self.poison: set[str] = set()          # 이 record_id가 든 묶음은 통째로 422 INVALID_INPUT
         self.connect = connect
         self.locked_during_call: list[bool] = []
 
@@ -36,6 +39,8 @@ class FakeUploadApi:
             self.locked_during_call.append(False)
         if index in self.errors:
             raise self.errors[index]
+        if self.poison.intersection(ids):
+            raise ServerApiError(422, ErrorCode.INVALID_INPUT, "규칙에 어긋나는 이력이 있습니다")
         return self.respond(ids)
 
 
@@ -179,4 +184,137 @@ def test_요청_중_다른_곳이_UPLOADED로_바꾼_행은_합계에_세지_않
             return super().upload_offline_records(records)
 
     assert OfflineHistoryUploader(connect, Api(), batch_size=2).upload_pending() == 1
+    assert set(statuses(connect).values()) == {"UPLOADED"}
+
+
+# ---------------------------------------------------------------- 서버가 묶음을 422로 거절할 때 (결함 3)
+
+def test_앞쪽_한_건이_거절돼도_같은_호출에서_나머지가_모두_올라간다(connect, api):
+    ids = fill(connect, 10)
+    api.poison = {ids[0]}
+    uploader = OfflineHistoryUploader(connect, api)
+    assert uploader.upload_pending() == 9
+    st = statuses(connect)
+    assert st[ids[0]] == "PENDING" and all(st[i] == "UPLOADED" for i in ids[1:])
+    assert uploader.pending_count() == 1                   # 화면 표시용으로는 거절된 건도 센다
+
+
+def test_거절된_건은_다음_호출에서_다시_보내지_않는다(connect, api):
+    ids = fill(connect, 5)
+    api.poison = {ids[2]}
+    uploader = OfflineHistoryUploader(connect, api)
+    assert uploader.upload_pending() == 4
+    sent_before = len(api.batches)
+    assert uploader.upload_pending() == 0
+    assert len(api.batches) == sent_before                 # 요청 자체가 없다(걸러서 비면 끝)
+    more = fill(connect, 2, start=100)
+    assert uploader.upload_pending() == 2
+    assert api.batches[sent_before] == more and ids[2] not in sum(api.batches[sent_before:], [])
+
+
+def test_거절된_건이_배치_크기보다_많아도_뒤의_이력이_올라간다(connect, api):
+    ids = fill(connect, 60)
+    api.poison = set(ids[:55])                             # 가장 오래된 55건이 모두 거절
+    uploader = OfflineHistoryUploader(connect, api, batch_size=50)
+    assert uploader.upload_pending() == 5                  # 같은 호출 안에서 뒤 5건까지
+    assert [statuses(connect)[i] for i in ids[55:]] == ["UPLOADED"] * 5
+    assert uploader.pending_count() == 55
+    sent = len(api.batches)
+    assert uploader.upload_pending() == 0 and len(api.batches) == sent
+    ids2 = fill(connect, 3, start=200)
+    assert uploader.upload_pending() == 3 and api.batches[-1] == ids2
+
+
+def test_거절된_건이_batch_size를_넘는_다음_호출에서도_뒤_이력을_막지_않는다(connect, api):
+    ids = fill(connect, 8)
+    api.poison = set(ids[:5])
+    uploader = OfflineHistoryUploader(connect, api, batch_size=3)
+    assert uploader.upload_pending() == 3
+    later = fill(connect, 4, start=300)
+    assert uploader.upload_pending() == 4
+    assert statuses(connect)[later[-1]] == "UPLOADED"
+
+
+def test_422가_아닌_오류는_이분하지_않고_올리며_앞서_받아들여진_것은_커밋돼_있다(connect, api):
+    ids = fill(connect, 8)
+    api.poison = {ids[5]}
+    api.errors[3] = ServerTimeout("느림")
+    uploader = OfflineHistoryUploader(connect, api)
+    # 호출 순서: [0..7] 422 → [0..3] 받음 → [4..7] 422 → [4,5] 쪽에서 3번째(index 3) 호출이 시간 초과
+    with pytest.raises(ServerTimeout):
+        uploader.upload_pending()
+    st = statuses(connect)
+    assert [st[i] for i in ids[:4]] == ["UPLOADED"] * 4 and [st[i] for i in ids[4:]] == ["PENDING"] * 4
+    assert len(api.batches) == 4                           # 오류 뒤에는 더 보내지 않는다
+
+
+@pytest.mark.parametrize("error", [DeviceRejected("중지"),
+                                   ServerApiError(500, None, "서버 오류"),
+                                   ServerApiError(409, ErrorCode.INVALID_INPUT, "충돌")])
+def test_422가_아닌_ServerApiError도_그대로_올린다(connect, api, error):
+    fill(connect, 4)
+    api.errors[0] = error
+    with pytest.raises(type(error)):
+        OfflineHistoryUploader(connect, api).upload_pending()
+    assert len(api.batches) == 1
+
+
+def test_이분_요청_횟수에_상한이_있다(connect, api, monkeypatch):
+    monkeypatch.setattr(offline_history_uploader, "BISECT_REQUEST_FACTOR", 1)   # 묶음당 최대 batch_size번
+    ids = fill(connect, 8)
+    api.poison = set(ids)                                  # 전부 거절: 끝까지 가르려면 15번이 든다
+    uploader = OfflineHistoryUploader(connect, api, batch_size=8)
+    assert uploader.upload_pending() == 0
+    assert len(api.batches) == 8                           # 상한에서 포기
+    assert set(statuses(connect).values()) == {"PENDING"}
+    count = len(api.batches)
+    uploader.upload_pending()                              # 포기한 건은 거절 목록에 넣지 않아 다음에 다시 시도한다
+    assert len(api.batches) > count
+
+
+def test_상한_기본값은_2배이고_전부_거절돼도_상한_안에서_끝난다(connect, api):
+    assert offline_history_uploader.BISECT_REQUEST_FACTOR == 2
+    ids = fill(connect, 50)
+    api.poison = set(ids)
+    uploader = OfflineHistoryUploader(connect, api)
+    assert uploader.upload_pending() == 0
+    assert len(api.batches) == 99 <= 2 * 50
+    assert uploader.pending_count() == 50
+    assert uploader.upload_pending() == 0 and len(api.batches) == 99
+
+
+def test_길이_1_묶음이_거절되면_그_건만_걸러진다(connect, api):
+    ids = fill(connect, 1)
+    api.poison = set(ids)
+    uploader = OfflineHistoryUploader(connect, api)
+    assert uploader.upload_pending() == 0
+    assert api.batches == [ids]                            # 더 쪼갤 수 없어 한 번만 보냈다
+    assert statuses(connect)[ids[0]] == "PENDING" and uploader.pending_count() == 1
+    assert uploader.upload_pending() == 0 and len(api.batches) == 1
+
+
+def test_거절_경고를_남긴다(connect, api, caplog):
+    ids = fill(connect, 3)
+    api.poison = {ids[1]}
+    with caplog.at_level(logging.WARNING):
+        OfflineHistoryUploader(connect, api).upload_pending()
+    assert ids[1] in caplog.text
+
+
+def test_묶음_전체가_거절되면_모두_PENDING으로_남고_멈춘다(connect, api):
+    ids = fill(connect, 6)
+    api.poison = set(ids)
+    uploader = OfflineHistoryUploader(connect, api)
+    assert uploader.upload_pending() == 0
+    assert set(statuses(connect).values()) == {"PENDING"} and uploader.pending_count() == 6
+    before = len(api.batches)
+    assert uploader.upload_pending() == 0 and len(api.batches) == before
+
+
+def test_거절_목록은_업로더_인스턴스_메모리에만_있다(connect, api):
+    ids = fill(connect, 3)
+    api.poison = {ids[0]}
+    assert OfflineHistoryUploader(connect, api).upload_pending() == 2
+    api.poison = set()                                     # 서버 규칙이 바뀌었다고 하면 새 인스턴스는 다시 보낸다
+    assert OfflineHistoryUploader(connect, api).upload_pending() == 1
     assert set(statuses(connect).values()) == {"UPLOADED"}
