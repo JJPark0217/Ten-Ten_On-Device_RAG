@@ -10,6 +10,8 @@
 - 시각 제외: '3시 30분'은 시각이므로 뽑지 않는다.
 - 범위: '30~60초', '30초~60초'는 구간 토큰(하한·상한)이다.
 - 대상 아님: 일(日)·월 단위, 단위 없는 수.
+- 한 글자 영문 단위(h·s·V·A)는 대소문자를 구분하고, 영문자로 끝나는 단위 바로 뒤의 숫자('2S1P')는 단위로 보지 않는다.
+- 입력은 NFC여야 한다(NFD 한글은 단위로 인식되지 않고, 위치 start/end도 호출한 문자열 기준이다).
 """
 from __future__ import annotations
 
@@ -22,13 +24,18 @@ _NORMALIZER = NumericFactExtractor()
 
 _NUMBER = r"[-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
 _UNSIGNED = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
-_HOUR = r"시간|hours?|hrs?|h"
+_HOUR = r"시간|hours?|hrs?|(?-i:h)"
 _SEC_KO = r"초(?!과|기)"
-_MIN_KO = r"분(?!기|의\s*\d|해|리|석)"
+_MIN_KO = r"분(?!기|의\s*\d|해|리|석|할|류|위|면|배|산|포)"
 _UNIT_BODY = _UNIT.replace("|초|분|", f"|{_SEC_KO}|{_MIN_KO}|")
 if _UNIT_BODY == _UNIT:                      # 추출기 단위 목록이 바뀌어 치환이 안 되면 조용히 오탐이 늘지 않게 알린다
     raise RuntimeError("수치 추출기 단위 목록에서 초·분 항목을 찾지 못했다")
-_ALL_UNIT = rf"(?:{_UNIT_BODY}|{_HOUR})(?![A-Za-z])"
+# 한 글자 영문 단위는 대소문자를 구분한다(s·h는 소문자만, V·A는 대문자만: '3H' 연필, '1 a' 관사 제외).
+_UNIT_BODY = re.sub(r"\|s\|V\|A$", "|(?-i:s)|(?-i:V)|(?-i:A)", _UNIT_BODY)
+if "(?-i:s)" not in _UNIT_BODY:
+    raise RuntimeError("수치 추출기 단위 목록 끝이 s|V|A가 아니다")
+# 영문자로 끝나는 단위 바로 뒤에 숫자가 오면 단위가 아니다('2S1P', '3s1p').
+_ALL_UNIT = rf"(?:{_UNIT_BODY}|{_HOUR})(?![A-Za-z]|(?<=[A-Za-z])\d)"
 
 _PRIMITIVE = re.compile(
     rf"(?<![\w.])(?:"

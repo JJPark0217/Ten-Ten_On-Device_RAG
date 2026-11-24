@@ -120,3 +120,23 @@ def test_같은_크기의_조각은_합치지_않는다():
 def test_구간_토큰_안의_숫자는_단위_없는_숫자로_세지_않는다():
     text = "30~60초 대기"
     assert bare_numbers(text, extract_unit_tokens(text)) == ()
+
+
+@pytest.mark.parametrize("text", ["4분할 처리", "2분류 체계", "1분위 값", "2분면 구조", "3H 연필", "3S 모델",
+                                   "2분산 처리", "3분포 곡선", "2분배 방식", "4분할", "2S1P 배터리", "3s1p 구성", "1 a 번째", "배터리 2S1P"])
+def test_비단위_말은_토큰이_아니다(text):
+    assert extract_unit_tokens(text) == ()
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("500 h마다", [("초", 1_800_000, 1_800_000)]),
+    ("5 s 후", [("초", 5, 5)]),
+    ("전류 3A", [("A", 3, 3)]),
+    ("300 KPA", [("kPa", 300, 300)]),
+    ("50 hz", [("Hz", 50, 50)]),
+    ("5 SEC", [("초", 5, 5)]),
+    ("10 MIN", [("초", 600, 600)]),
+])
+def test_한글자_영문_단위는_대소문자를_가리고_여러글자는_가리지_않는다(text, expected):
+    assert values(text) == expected
+
