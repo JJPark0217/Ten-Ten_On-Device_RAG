@@ -71,6 +71,14 @@ def _day_start_utc(day: date, tz: tzinfo) -> str:
     return utc_text(datetime.combine(day, time(0), tzinfo=tz))
 
 
+def _day_start_or_none(day: date, tz: tzinfo) -> str | None:
+    """날짜 시작 시각(UTC 문자열). 시간대 변환이 날짜 범위를 넘으면(0001-01-01 등) None: 그쪽 끝 제한을 두지 않는다."""
+    try:
+        return _day_start_utc(day, tz)
+    except OverflowError:
+        return None
+
+
 @dataclass(frozen=True)
 class MismatchDetail:
     record_id: str
@@ -130,10 +138,11 @@ class PostVerificationReporter:
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ValueError("시작 날짜가 끝 날짜보다 늦습니다.")
         tz = _local_tz()
-        asked_from = None if date_from is None else _day_start_utc(date_from, tz)
+        # 아주 이른 시작 날짜 등 시간대 변환이 범위를 넘는 쪽은 제한을 두지 않는다(None)
+        asked_from = None if date_from is None else _day_start_or_none(date_from, tz)
         # date_to가 date.max면 다음 날이 없으므로 끝 제한을 두지 않는다
         asked_to = (None if date_to is None or date_to == date.max
-                    else _day_start_utc(date_to + timedelta(days=1), tz))
+                    else _day_start_or_none(date_to + timedelta(days=1), tz))
         self._require_clean_connection()
         try:
             # 이 연결 설정(DEFERRED)에서는 SELECT가 트랜잭션을 열지 않는다. 두 조회가 같은 스냅샷을 보도록 직접 연다.

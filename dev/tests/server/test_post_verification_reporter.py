@@ -375,3 +375,22 @@ def test_summarize_open_end_date_max(conn, reporter):
     _verdict(conn, Verdict.MATCH)
     summary = reporter.summarize(None, None, date.max)
     assert summary.counts["MATCH"] == 1 and summary.agreement_rate == 1.0
+
+
+def test_summarize_very_early_start_date_means_no_start_limit(conn, reporter):
+    """date_from=0001-01-01은 현지→UTC 변환에서 범위를 넘는다(OverflowError). 시작 제한 없음으로 본다."""
+    _verdict(conn, Verdict.MATCH)
+    summary = reporter.summarize(None, date.min, None)
+    assert summary.counts["MATCH"] == 1
+    assert reporter.summarize(None, date.min, date.max).counts["MATCH"] == 1
+
+
+def test_summarize_end_date_overflow_means_no_end_limit(conn, reporter, monkeypatch):
+    """끝 날짜의 시간대 변환이 범위를 넘으면 끝 제한을 두지 않는다."""
+    _verdict(conn, Verdict.MATCH)
+
+    def boom(day, tz):
+        raise OverflowError("범위 초과")
+
+    monkeypatch.setattr(module, "_day_start_utc", boom)
+    assert reporter.summarize(None, None, date(9999, 12, 30)).counts["MATCH"] == 1
