@@ -87,6 +87,8 @@ from ondevice_rag.device.runtime.resource_monitor import ResourceMonitor
 from ondevice_rag.device.runtime.system_sensor import SystemSensor
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsView
 from ondevice_rag.device.storage.offline_history_repository import OfflineHistoryRepository
+from ondevice_rag.device.sync.offline_history_uploader import OfflineHistoryUploader
+from ondevice_rag.device.sync.post_verification_inbox import PostVerificationInbox
 from ondevice_rag.device.sync.device_rule_store import DeviceRuleStore
 from ondevice_rag.device.sync.device_sync_agent import DeviceSyncAgent
 from ondevice_rag.device.sync.index_lock import IndexLock
@@ -855,12 +857,15 @@ class DeviceApp:
         Vector DB 없이 시작했으면 동기화 워커를 만들지 않는다. 동기화·전체 삭제(NFR-12)가 매번 실패하며 30초마다 오류를
         남기기 때문이다. 화면의 '지금 동기화'는 '지금은 동기화를 할 수 없습니다'(503)로 답한다."""
         self.sync_agent: DeviceSyncAgent | None = None
+        # 사후 검증(P-01·P-09): 이력 업로드(3단계)와 결과 수신(10단계). 수신함은 화면(SCR-D05·배지)도 같이 쓴다
+        self.verification_inbox = PostVerificationInbox(self.connect, self.api)
         if self.vector_store is not None:
             self.sync_agent = DeviceSyncAgent(
                 self.connect, self.switcher, self.api, embedding_model_id=self.embedding_model_id,
                 rules_dir=self.config.paths.rules, page_size=self.config.page_size, monitor=self.connection_monitor,
                 view=self.settings, settle_s=self.config.settle_s,
-                link_connect=self.monitor_connect)   # 연결 알림 안의 삭제 지시 저장은 모니터와 같은 짧은 대기 연결로(ISS-173)
+                link_connect=self.monitor_connect,   # 연결 알림 안의 삭제 지시 저장은 모니터와 같은 짧은 대기 연결로(ISS-173)
+                uploader=OfflineHistoryUploader(self.connect, self.api), inbox=self.verification_inbox)
         else:
             logger.warning("Vector DB가 없어 동기화 워커를 시작하지 않습니다. 이 상태에서는 동기화와 전체 삭제를 할 수 "
                            "없습니다(개발·시연용)")
