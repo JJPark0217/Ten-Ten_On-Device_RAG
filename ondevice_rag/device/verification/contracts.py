@@ -46,6 +46,16 @@ class GroundingEvaluator(Protocol):
 
 
 @runtime_checkable
+class ContradictionChecker(Protocol):
+    """V-09 GroundingChecker의 수치 모순 검사(PR #90 리뷰 1번)."""
+
+    def contradictions(self, answer: GeneratedAnswer, evidence: Sequence[RetrievedChunk],
+                       question: str = "") -> Sequence[Any]:
+        """답변의 수치가 근거의 같은 측정 항목·단위 값과 어긋난 것들. 없으면 빈 목록."""
+        ...
+
+
+@runtime_checkable
 class ConfidenceScorer(Protocol):
     """V-08 AnswerConfidenceScorer."""
 

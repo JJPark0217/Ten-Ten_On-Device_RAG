@@ -528,13 +528,14 @@ class DefaultDeviceCore:
             rules = bundle or {}
             terms = dict(equipment_dictionary=rules.get("equipment"), measured_terms=rules.get("measured_terms"),
                          qualifier_groups=rules.get("numeric_qualifier_groups"))
-            scorer = AnswerConfidenceScorer(recheck, GroundingChecker(**terms))
+            grounding = GroundingChecker(**terms)
+            scorer = AnswerConfidenceScorer(recheck, grounding)
             return OfflineAnswerRechecker(
                 scorer, generator, engine, recheck,
                 lambda b: AnswerAgreementJudge(embedder=embedder, **thresholds, **{
                     "equipment_dictionary": (b or {}).get("equipment"), "measured_terms": (b or {}).get("measured_terms"),
                     "qualifier_groups": (b or {}).get("numeric_qualifier_groups")}),
-                rule_bundle=bundle, progress=progress, rebuild=make)
+                rule_bundle=bundle, progress=progress, contradiction_checker=grounding, rebuild=make)
 
         return make(None)
 
