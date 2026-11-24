@@ -47,6 +47,17 @@
       this.onCancel = null;
       this.onLock = null;
       this.onSync = null;
+      // 사후 검증 패널(verifications.js)이 쓰는 api
+      this.verifications = {
+        list: async () => {
+          this.calls.push(["verifyList"]);
+          return reply(200, clone(F.verify_list));
+        },
+        ack: async (id) => {
+          this.calls.push(["verifyAck", id]);
+          return reply(200, { record_id: id, acknowledged: true, changed: true, unread: 1 });
+        },
+      };
     }
     async status() {
       this.calls.push(["status"]);
@@ -85,7 +96,8 @@
     root.innerHTML = pristine;
     const api = new FakeApi();
     let clock = 0;
-    const screen = new OndeviceChat.ChatScreen(root, { api, statusPollMs: 100000, jobPollMs: 100, now: () => clock });
+    const screen = new OndeviceChat.ChatScreen(root, { api, statusPollMs: 100000, jobPollMs: 100, now: () => clock,
+                                                       verificationsApi: api.verifications });
     const ctx = { api, screen, advance: (ms) => { clock += ms; } };
     try {
       await fn(ctx);
@@ -125,13 +137,75 @@
     eq([$("#btn-lock").getAttribute("aria-pressed"), iconOf($("#btn-lock")), $("#btn-lock").disabled], ["false", "#ic-unlock", false], "자물쇠 풀림");
     check(!$("#btn-lock").classList.contains("active"), "자물쇠 색 없음");
     check(!$("#btn-sync").disabled && !$("#btn-sync").classList.contains("busy"), "동기화 버튼 누를 수 있음");
-    check($("#btn-bell").disabled, "사후 검증 알림은 SCR-D05 전까지 누를 수 없다");
+    check($("#btn-bell").disabled, "수신함이 없으면(unread_count null) 사후 검증 알림을 누를 수 없다");
     check($("#btn-bell .badge").hidden, "배지 없음");
     check(!$("#btn-new").disabled, "새 대화 누를 수 있음");
     check($("#device-notice").hidden, "단말기 안내 없음");
     check($("#sync-prog").hidden && $("#sync-toast").hidden, "동기화 막대 없음");
     eq([$("#ask-input").disabled, $("#ask-send").disabled, $("#ask-input").placeholder], [false, false, "질문을 입력하세요"], "입력창");
     eq(logItems().length, 0, "처음 상태에서는 안내를 쌓지 않는다");
+  });
+
+  await scenario("bell-badge", async (ctx) => {
+    ctx.api.statuses = [F.status_unread, F.status_unread_many, F.status_unread_zero, F.status_normal];
+    await started(ctx);
+    const bell = $("#btn-bell"), badge = $("#btn-bell .badge");
+    check(!bell.disabled, "건수가 있으면 종 버튼을 누를 수 있다");
+    check(visible(badge), "배지 보임");
+    eq(badge.textContent, "3", "배지 건수");
+    await ctx.screen.refreshStatus();
+    eq(badge.textContent, "99+", "100건 이상은 99+");
+    await ctx.screen.refreshStatus();
+    check(!visible(badge), "0건이면 배지를 숨긴다");
+    check(!bell.disabled, "0건이어도 지난 결과를 보러 갈 수 있다");
+    await ctx.screen.refreshStatus();
+    check(!visible(badge) && !bell.disabled, "건수를 읽지 못하면(null) 배지는 숨기고 버튼은 그대로 둔다");
+  });
+
+  await scenario("verify-panel", async (ctx) => {
+    ctx.api.statusDefault = F.status_unread;
+    await started(ctx);
+    // 답이 하나 끝나 있고, 둘째 질문은 처리 중이다
+    await askAndFinish(ctx, "첫 질문", [F.job_server_answer]);
+    ctx.api.jobDefault = F.job_generating;
+    $("#ask-input").value = "둘째 질문";
+    $("#ask-form").requestSubmit();
+    await wait(150);
+    const before = logItems().map((n) => n.textContent);
+    check(before.length >= 3 && $("#ask-input").disabled, "답 하나와 처리 중 질문이 있다");
+
+    const panel = $("#verify-panel"), badge = $("#btn-bell .badge");
+    check(panel.hidden, "패널은 처음에 닫혀 있다");
+    $("#btn-bell").click();
+    await wait(30);
+    check(visible(panel), "종 버튼을 누르면 화면 안에서 패널이 열린다");
+    eq(panel.style.top, $(".head").offsetHeight + "px", "위쪽 상태 표시(배지)는 가리지 않는다");
+    eq(ctx.api.count("verifyList"), 1, "열 때 목록을 읽는다");
+    const cards = $$("#verify-panel .vcard");
+    eq(cards.map((c) => c.dataset.recordId), ["r1", "r2"], "목록");
+    eq($("#verify-unread").textContent, "확인할 결과 2건", "패널 건수");
+    eq(badge.textContent, "2", "목록의 건수로 배지를 고친다");
+    const ack = cards[0].querySelector('[data-slot="ack"]');
+    const box = ack.getBoundingClientRect();
+    check(box.width >= 48 && box.height >= 48, "확인 버튼 48px 이상");
+    ack.click();
+    await wait(30);
+    eq(ctx.api.calls.filter((c) => c[0] === "verifyAck").map((c) => c[1]), ["r1"], "확인 요청");
+    eq(badge.textContent, "1", "확인하면 배지를 바로 고친다");
+    check(!visible(ack), "확인 뒤 버튼 숨김");
+
+    $("#verify-close").click();
+    check(panel.hidden, "닫기");
+    eq(logItems().map((n) => n.textContent), before, "패널을 열고 닫아도 대화 기록이 그대로다");
+    check(!!ctx.screen.job && $("#ask-input").disabled, "처리 중 질문도 그대로다");
+    $("#btn-bell").click();
+    await wait(30);
+    eq(ctx.api.count("verifyList"), 2, "다시 열면 목록을 새로 읽는다");
+    panel.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    check(panel.hidden, "바깥(어두운 곳)을 누르면 닫힌다");
+    ctx.api.jobDefault = F.job_server_answer;
+    await wait(300);
+    check(!ctx.screen.job && !$("#ask-input").disabled, "처리 중이던 질문이 끝까지 처리된다");
   });
 
   await scenario("status-stale", async (ctx) => {

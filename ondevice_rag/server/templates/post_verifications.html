@@ -1,3 +1,81 @@
 {% extends "base.html" %}
-{% block content %}<section class="page-heading"><div><p class="eyebrow">POST VERIFICATION</p><h1>사후 검증 결과</h1><p class="muted">사후 검증 워커와 리포터는 별도 분담 모듈 연동 후 활성화됩니다.</p></div></section>
-<section class="panel"><p class="muted">현재 담당 범위에서는 화면 골격만 준비했습니다. 결과 API 연동은 PostVerificationReporter 구현과 함께 연결합니다.</p></section>{% endblock %}
+{#
+  사후 검증 결과 화면 SCR-A06(P-18). 단말기·기간(질문 시각 기준, 서버 현지 날짜, 양 끝 포함)을 골라
+  GET /admin/api/post-verifications?device_id=&date_from=YYYY-MM-DD&date_to=YYYY-MM-DD를 부른다. 비운 조건은 보내지 않는다
+  (단말기를 비우면 전체 단말기, 날짜를 비우면 그쪽 끝이 열린다). 단말기 목록은 단말기 관리 화면과 같은 GET /admin/api/devices다.
+  일치율은 MATCH ÷ (MATCH + MISMATCH + SERVER_UNCONFIRMED)이고 분모가 0이면 서버가 null을 보낸다('-'로 보인다).
+#}
+{% block content %}
+<section class="page-heading"><div><p class="eyebrow">POST VERIFICATION</p><h1>사후 검증 결과</h1><p class="muted">단말기가 오프라인으로 답한 질문을 서버가 다시 확인한 결과입니다. 기간은 질문 시각 기준입니다.</p></div></section>
+<section class="panel">
+<form id="pv-filter" class="filters">
+ <select id="pv-device" aria-label="단말기"><option value="">전체 단말기</option></select>
+ <input id="pv-from" type="date" aria-label="시작 날짜">
+ <input id="pv-to" type="date" aria-label="끝 날짜">
+ <button class="button primary" type="submit" id="pv-search">조회</button>
+</form>
+<p id="message" class="message" role="status"></p>
+</section>
+<section class="stats pv-stats">
+ <article class="stat"><span>일치율</span><strong id="pv-rate">-</strong></article>
+ <article class="stat"><span>검증 실패</span><strong id="pv-failed">-</strong></article>
+ <article class="stat"><span>검증 대기</span><strong id="pv-pending">-</strong></article>
+</section>
+<section class="panel pv-section">
+<h2>판정별 건수</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>일치</th><th>불일치</th><th>새 답변</th><th>서버도 보류</th><th>서버 미확인</th></tr></thead>
+<tbody><tr id="pv-counts"><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td></tr></tbody>
+</table></div>
+</section>
+<section class="panel pv-section">
+<h2>불일치 상세</h2>
+<p class="muted">불일치와 서버 미확인 판정입니다(질문 시각 최신순).</p>
+<div class="table-wrap"><table class="pv-detail">
+<thead><tr><th>질문 시각</th><th>단말기</th><th>판정</th><th>위험</th><th>질문</th><th>오프라인 답변</th><th>서버 답변</th></tr></thead>
+<tbody id="pv-mismatch-rows"><tr><td colspan="7">조회 조건을 고른 뒤 조회를 눌러 주세요.</td></tr></tbody>
+</table></div>
+</section>
+{% endblock %}
+{% block scripts %}<script>
+const VERDICTS=["MATCH","MISMATCH","NEW_ANSWER","BOTH_ABSTAINED","SERVER_UNCONFIRMED"];
+const VERDICT_TEXT={MATCH:"일치",MISMATCH:"불일치",NEW_ANSWER:"새 답변",BOTH_ABSTAINED:"서버도 보류",SERVER_UNCONFIRMED:"서버 미확인"};
+const RISK_TEXT={HIGH:"높음",MEDIUM:"보통",LOW:"낮음"};
+const deviceNames={};
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function pad(n){return String(n).padStart(2,"0");}
+function localTime(iso){if(!iso)return "-";const d=new Date(iso);if(isNaN(d.getTime()))return String(iso);
+ return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate())+" "+pad(d.getHours())+":"+pad(d.getMinutes());}
+function count(n){return typeof n==="number"?String(n):"-";}
+async function loadDeviceOptions(){
+ const r=await fetch("/admin/api/devices");const d=await r.json().catch(()=>({}));
+ if(r.status===401){window.location.assign("/admin/login");return false;}
+ if(!r.ok){document.getElementById("message").textContent=d.message||"단말기 목록을 불러오지 못했습니다.";return true;}
+ const select=document.getElementById("pv-device");
+ for(const x of d.items||[]){
+  deviceNames[x.device_id]=x.device_name||x.device_id;
+  const option=document.createElement("option");option.value=x.device_id;option.textContent=x.device_name||x.device_id;select.appendChild(option);
+ }
+ return true;
+}
+async function loadSummary(){
+ const message=document.getElementById("message");
+ const device=document.getElementById("pv-device").value,from=document.getElementById("pv-from").value,to=document.getElementById("pv-to").value;
+ if(from&&to&&from>to){message.textContent="시작 날짜가 끝 날짜보다 늦습니다.";return;}
+ const p=new URLSearchParams();if(device)p.set("device_id",device);if(from)p.set("date_from",from);if(to)p.set("date_to",to);
+ message.textContent="불러오는 중...";
+ const r=await fetch("/admin/api/post-verifications"+(p.toString()?"?"+p:""));const d=await r.json().catch(()=>({}));
+ if(r.status===401){window.location.assign("/admin/login");return;}
+ if(!r.ok){message.textContent=d.message||"사후 검증 결과를 불러오지 못했습니다.";return;}
+ message.textContent="";
+ const counts=d.counts||{};
+ document.getElementById("pv-counts").innerHTML=VERDICTS.map(v=>'<td>'+esc(count(counts[v]))+'</td>').join("");
+ document.getElementById("pv-rate").textContent=typeof d.agreement_rate==="number"?(d.agreement_rate*100).toFixed(1)+"%":"-";
+ document.getElementById("pv-failed").textContent=count(d.failed);
+ document.getElementById("pv-pending").textContent=count(d.pending);
+ const rows=d.mismatches||[];
+ document.getElementById("pv-mismatch-rows").innerHTML=rows.map(x=>'<tr><td>'+esc(localTime(x.asked_at))+'</td><td>'+esc(deviceNames[x.device_id]||x.device_id)+'</td><td>'+esc(VERDICT_TEXT[x.verdict]||x.verdict)+'</td><td>'+esc(RISK_TEXT[x.risk_level]||x.risk_level||"-")+'</td><td class="pv-text">'+esc(x.question)+'</td><td class="pv-text">'+esc(x.offline_answer??"(보류)")+'</td><td class="pv-text">'+esc(x.server_answer??(x.verdict==="SERVER_UNCONFIRMED"?"(서버 보류)":"(없음)"))+'</td></tr>').join("")||'<tr><td colspan="7">불일치 판정이 없습니다.</td></tr>';
+}
+document.getElementById("pv-filter").addEventListener("submit",e=>{e.preventDefault();loadSummary();});
+loadDeviceOptions().then(ok=>{if(ok)loadSummary();});
+</script>{% endblock %}

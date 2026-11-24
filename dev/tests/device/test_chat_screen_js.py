@@ -167,6 +167,11 @@ def build_fixtures() -> dict:
     f["status_restart1"] = ep2.status_payload(_view(access_level=3, db_version=59))
     busy_worker = _Worker()
     busy_worker.busy = True
+    for name, count in (("status_unread", 3), ("status_unread_many", 120), ("status_unread_zero", 0)):
+        f[name] = UiEndpoints(worker=_Worker(), presenter=_Presenter(), connect=None, monitor=None,
+                              unread_count=lambda count=count: count, now=lambda: NOW, tz=KST).status_payload(_view())
+    from .test_ui_verifications import FakeInbox, entry, make as make_verify
+    f["verify_list"] = make_verify(verifications=FakeInbox([entry("r1"), entry("r2")])).get_verifications().body
     f["status_query_busy"] = UiEndpoints(worker=busy_worker, presenter=_Presenter(), connect=None, monitor=None,
                                          now=lambda: NOW, tz=KST).status_payload(_view())
 
@@ -263,7 +268,7 @@ def test_chat_screen_cases_all_pass(js_results):
 def test_chat_screen_ran_every_scenario(js_results):
     # 시나리오가 통째로 빠지거나 중간에 멈추면 잡는다. 시나리오를 더하면 이 목록도 늘린다
     expected = {
-        "status", "status-stale", "status-token-rejected", "status-pending", "status-suspended", "status-locked", "status-critical",
+        "status", "bell-badge", "verify-panel", "status-stale", "status-token-rejected", "status-pending", "status-suspended", "status-locked", "status-critical",
         "status-unknown", "sync-progress", "sync-events", "link-toasts", "settings-unreadable", "query-busy-status",
         "ask-answer", "empty-question", "source-sheet", "offline-answer", "xss", "abstain-conflict",
         "abstain-equipment", "abstain-no-result", "verification-text", "verification-partial", "verification-incomplete", "verification-none",
@@ -275,4 +280,4 @@ def test_chat_screen_ran_every_scenario(js_results):
         "job-unreachable-slow", "keep-bottom-on-shrink",
     }
     assert expected <= set(js_results["sections"]), expected - set(js_results["sections"])
-    assert js_results["cases"] >= 254     # 11-24 기준 확인 수(11-20에는 233)(11-13에는 168, 11-14에는 223). 시험을 더하면 이 값도 올린다
+    assert js_results["cases"] >= 262     # 11-24 사후 검증 배지 시험을 더한 뒤 확인 수(더하기 전 254)(11-20에는 233, 11-13에는 168, 11-14에는 223). 시험을 더하면 이 값도 올린다

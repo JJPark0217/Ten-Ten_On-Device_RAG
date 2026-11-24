@@ -1,0 +1,35 @@
+{#
+  사후 검증 판정 목록 조각(SCR-D05, P-19). 독립 화면(verifications.html)과 대화 화면의 사후 검증 패널(main.html의
+  #verify-panel)이 함께 쓴다. static/verifications.js의 VerificationScreen이 이 조각을 담은 요소에서 #verify-status·
+  #verify-list·#tpl-verify-item을 찾는다(건수 #verify-unread는 감싸는 쪽이 둔다).
+  카드 한 장이 판정 하나다: 판정·고위험 표시, 질문과 질문 시각, 오프라인 답변과 서버 답변(각 출처), '확인' 버튼.
+#}
+<div class="verify-status" id="verify-status" role="status">불러오는 중입니다</div>
+<div class="verify-list" id="verify-list"></div>
+<template id="tpl-verify-item">
+  <article class="vcard">
+    <div class="row vhead">
+      <span class="vtag" data-slot="verdict"></span>
+      <span class="vtag risk" data-slot="risk" hidden>고위험</span>
+      <span class="grow"></span>
+      <span class="small" data-slot="verified"></span>
+    </div>
+    <div class="vq" data-slot="question"></div>
+    <div class="small" data-slot="asked"></div>
+    <section class="vside">
+      <div class="vlabel"><span class="tag off">오프라인 답변</span></div>
+      <div class="answer-text" data-slot="offline"></div>
+      <div class="vsrcs" data-slot="offline-sources"></div>
+    </section>
+    <section class="vside">
+      <div class="vlabel"><span class="tag srv">서버 답변</span></div>
+      <div class="answer-text" data-slot="server"></div>
+      <div class="vsrcs" data-slot="server-sources"></div>
+    </section>
+    <div class="row vacts">
+      <span class="small" data-slot="ack-msg"></span>
+      <span class="grow"></span>
+      <button type="button" class="btn pri" data-slot="ack">확인</button>
+    </div>
+  </article>
+</template>
