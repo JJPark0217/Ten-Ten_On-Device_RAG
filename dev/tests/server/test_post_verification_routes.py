@@ -266,3 +266,12 @@ def test_admin_summary_invalid_dates_are_422(admin, params):
     response = admin.get(api_paths.ADMIN_POST_VERIFICATIONS, params=params)
     _assert_error(response, 422, ErrorCode.INVALID_INPUT)
     assert response.json()["message"]
+
+
+@pytest.mark.parametrize("params", [{"date_from": ""}, {"date_to": ""}, {"device_id": ""}])
+def test_admin_summary_empty_params_mean_no_filter(admin, params):
+    """폼이 빈 칸을 보내도(date_from= 등) 필터 없음이다. 빈 device_id는 전체 단말기다."""
+    _login(admin)
+    response = admin.get(api_paths.ADMIN_POST_VERIFICATIONS, params=params)
+    assert response.status_code == 200, response.text
+    assert sum(response.json()["counts"].values()) == 3

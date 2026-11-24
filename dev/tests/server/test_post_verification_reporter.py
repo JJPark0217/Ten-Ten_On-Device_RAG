@@ -360,3 +360,18 @@ def test_heartbeat_results_ready_true_until_delivered(conn, reporter, service):
     page = reporter.results_for(_identity(), page.next_cursor, limit=1)
     assert page.results == []
     assert ready() is False
+
+
+# ---- 변이 시험 보강 ----
+def test_foreign_db_id_with_valid_seq_restarts_without_ack(conn, reporter):
+    """순번은 범위 안인데 식별값만 다른 커서(서버 DB를 새로 만든 뒤의 옛 커서)도 처음부터, 확인 없이."""
+    a, seq = _verdict(conn, Verdict.MATCH)
+    reporter.results_for(_identity(), None)
+    page = reporter.results_for(_identity(), "0" * 32 + f":{seq}")
+    assert [r.record_id for r in page.results] == [a] and _delivered(conn, a) is None
+
+
+def test_summarize_open_end_date_max(conn, reporter):
+    _verdict(conn, Verdict.MATCH)
+    summary = reporter.summarize(None, None, date.max)
+    assert summary.counts["MATCH"] == 1 and summary.agreement_rate == 1.0
