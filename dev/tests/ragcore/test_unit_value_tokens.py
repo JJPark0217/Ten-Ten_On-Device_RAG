@@ -110,3 +110,13 @@ def test_허용_오차와_포함():
     assert not covers(wide, extract_unit_tokens("70초")[0], 0.01)
     assert covers(wide, extract_unit_tokens("40~50초")[0], 0.01)
     assert not covers(extract_unit_tokens("40~50초")[0], wide, 0.01)
+
+
+def test_같은_크기의_조각은_합치지_않는다():
+    assert [t.low for t in extract_unit_tokens("30분 30분")] == [1800, 1800]
+    assert [t.low for t in extract_unit_tokens("10초 20초")] == [10, 20]
+
+
+def test_구간_토큰_안의_숫자는_단위_없는_숫자로_세지_않는다():
+    text = "30~60초 대기"
+    assert bare_numbers(text, extract_unit_tokens(text)) == ()
