@@ -725,8 +725,33 @@ def get_post_verifications(request: Request, cursor: str | None = None) -> Any:
 
     인증(DeviceEndpoint.POST_VERIFICATIONS) → PostVerificationReporter.results_for(device, cursor)(요청마다 새 연결).
     DB 잠금 대기 초과는 503. 응답에 Cache-Control: no-store.
+
+    커서 해석·전달 확인·권한 재확인 숨김은 모두 리포터가 한다(깨진 커서도 422가 아니라 처음부터 돌려준다).
+    전달 확인을 찍으므로 쓰기 잠금을 잡는다. DB 대기는 단말기 기본 제한 시간(10초)보다 짧은 5초다.
     """
-    raise HTTPException(status_code=503, detail="판정 결과 수신은 아직 준비되지 않았습니다.")
+    from ondevice_rag.server.verification.post_verification_reporter import PostVerificationReporter
+
+    db_wait_s = 5.0
+    device = authenticate_device(request, DeviceEndpoint.POST_VERIFICATIONS)
+    if isinstance(device, JSONResponse):
+        return device
+    db_path = getattr(request.app.state, "database_path", None)
+    if db_path is None:
+        raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
+    connection = None
+    try:
+        # 연결을 여는 중의 BUSY도 아래 503 판정을 거치도록 try 안에서 연다.
+        connection = connect_database(db_path, timeout=db_wait_s, check_same_thread=False)
+        page = PostVerificationReporter(connection).results_for(device, cursor)
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.warning("판정 결과를 DB 잠금 때문에 보내지 못했습니다: device_id=%s", device.device_id)
+        raise HTTPException(status_code=503, detail="서버가 바빠 판정 결과를 보내지 못했습니다.") from None
+    finally:
+        if connection is not None:
+            connection.close()
+    return JSONResponse(page.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
 
 router.include_router(_open_router)

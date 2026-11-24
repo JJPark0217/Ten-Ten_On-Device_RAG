@@ -257,6 +257,56 @@ def list_devices(request: Request):
     return response
 
 
+def _parse_day(text: str | None, name: str):
+    """YYYY-MM-DD 날짜 쿼리. 없으면 None, 형식이 틀리면 ValueError(문구는 화면에 그대로 보인다)."""
+    import re
+    from datetime import date
+
+    if text is None or text == "":
+        return None
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        raise ValueError(f"{name}는 YYYY-MM-DD 형식이어야 합니다.")
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"{name}가 올바른 날짜가 아닙니다.") from None
+
+
+@router.get(api_paths.ADMIN_POST_VERIFICATIONS)
+def post_verification_summary(
+    request: Request,
+    device_id: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+):
+    """사후 검증 집계(P-16, SCR-A06). 판정별 건수·일치율·검증 실패·대기·불일치 상세.
+
+    device_id가 없으면 전체 단말기. date_from·date_to는 서버 현지 날짜(YYYY-MM-DD, 둘 다 포함)이고 질문 시각 기준이다.
+    날짜 형식 오류와 date_from > date_to는 422 INVALID_INPUT. 계산은 PostVerificationReporter.summarize가 한다.
+    """
+    from ondevice_rag.server.verification.post_verification_reporter import PostVerificationReporter
+
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    try:
+        start = _parse_day(date_from, "date_from")
+        end = _parse_day(date_to, "date_to")
+    except ValueError as exc:
+        return _error(422, ErrorCode.INVALID_INPUT, str(exc))
+    if start is not None and end is not None and start > end:
+        return _error(422, ErrorCode.INVALID_INPUT, "date_from이 date_to보다 늦습니다.")
+    connection = request.app.state.db_connection()
+    try:
+        summary = PostVerificationReporter(connection).summarize(device_id or None, start, end)
+    finally:
+        connection.close()
+    response = JSONResponse(content=summary.to_json())
+    token = request.cookies.get("admin_session")
+    if token:
+        _refresh_cookie(request, response, token)
+    return response
+
+
 
 # ---------------------------------------------------------------- Browser pages (SCR-A01~A07)
 
