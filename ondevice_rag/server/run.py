@@ -166,6 +166,30 @@ def _equipment_resolver(equipment_dictionary: dict[str, Any]):
     return resolve
 
 
+def _build_judge(config: dict, embedder, rule_bundle: dict, *, ensemble: bool):
+    """서버 답변 일치 판정기(AnswerAgreementJudge). agreement 설정이 잘못되어 ValueError가 나면:
+    앙상블(ensemble=True)은 판정기를 쓰므로 그대로 올리고, 그 밖에는 오류 로그만 남기고 None을 돌려준다
+    (사후 검증 워커 없이 시작한다. create_app이 '워커 없이 시작합니다' 경고를 낸다)."""
+    agreement_config = config.get("agreement") or {}
+    try:
+        return AnswerAgreementJudge(
+            numeric_tolerance=float(agreement_config.get("numeric_tolerance", 0.01)),
+            step_order_min=float(agreement_config.get("step_order_min", 0.8)),
+            semantic_min=float(agreement_config.get("semantic_min", 0.85)),
+            embedder=embedder,
+            equipment_dictionary=rule_bundle.get("equipment"),
+            measured_terms=rule_bundle.get("measured_terms"),
+            qualifier_groups=rule_bundle.get("numeric_qualifier_groups"),
+        )
+    except ValueError:
+        if ensemble:
+            raise
+        logger.error(
+            "agreement 설정이 잘못되어 사후 검증 판정기를 만들지 못했습니다. 사후 검증 없이 시작합니다.", exc_info=True
+        )
+        return None
+
+
 def build_runtime_app(config_dir: str | Path | None = None):
     """Load local models/adapters before app startup; no network model downloads are performed."""
     root = Path(__file__).resolve().parents[2]
@@ -218,22 +242,16 @@ def build_runtime_app(config_dir: str | Path | None = None):
     )
     engines = [primary]
     checker = None
-    # 앙상블 검증(FR-21)과 사후 검증(FR-25, PostVerificationWorker)이 같은 판정기를 쓴다(4.9절). 서버는 시작할 때 게시한
-    # 규칙 판 하나만 쓰므로(규칙을 바꾸려면 다시 시작) 단말기처럼 규칙 판마다 새로 만들 필요가 없다.
-    agreement_config = config.get("agreement") or {}
-    judge = AnswerAgreementJudge(
-        numeric_tolerance=float(agreement_config.get("numeric_tolerance", 0.01)),
-        step_order_min=float(agreement_config.get("step_order_min", 0.8)),
-        semantic_min=float(agreement_config.get("semantic_min", 0.85)),
-        embedder=embedder,
-        equipment_dictionary=rule_bundle.get("equipment"),
-        measured_terms=rule_bundle.get("measured_terms"),
-        qualifier_groups=rule_bundle.get("numeric_qualifier_groups"),
-    )
     try:
         # The management/API server must start even when the optional local Ollama
         # daemon is unavailable. Model inference resumes when Ollama is available.
         answer_check_mode = str((config.get("answer_check") or {}).get("server", "NONE")).upper()
+        # 앙상블 검증(FR-21)과 사후 검증(FR-25, PostVerificationWorker)이 같은 판정기를 쓴다(4.9절). 서버는 시작할 때 게시한
+        # 규칙 판 하나만 쓰므로(규칙을 바꾸려면 다시 시작) 단말기처럼 규칙 판마다 새로 만들 필요가 없다.
+        # 엔진 정리 except 안에서 만든다(생성 실패 때 primary 엔진을 닫기 위해).
+        judge = _build_judge(
+            config, embedder, rule_bundle, ensemble=answer_check_mode == AnswerCheckMethod.ENSEMBLE.value
+        )
         if answer_check_mode == AnswerCheckMethod.NONE.value:
             checker = PassThroughAnswerChecker()
         elif answer_check_mode == AnswerCheckMethod.ENSEMBLE.value:
