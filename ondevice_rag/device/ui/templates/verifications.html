@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{#
+  사후 검증 결과 화면 SCR-D05(P-19). 오프라인으로 답한 질문을 서버가 다시 확인한 판정을 보인다.
+  카드 한 장이 판정 하나다: 판정·고위험 표시, 질문과 질문 시각, 오프라인 답변과 서버 답변(각 출처), '확인' 버튼.
+  카드는 <template id="tpl-verify-item">을 static/verifications.js가 복사해 채운다. 문구는 /ui/verifications가 만들어
+  보내고 스크립트는 textContent로 넣기만 한다. 버튼은 48px 이상이다(style.css의 .btn 52px).
+  autostart가 거짓이면 verifications.js가 스스로 시작하지 않는다(화면 시험이 가짜 API로 시작한다).
+#}
+{% block title %}사후 검증 결과 · On-Device RAG{% endblock %}
+{% block content %}
+<div id="verify-app" class="app" data-api-base="/ui" data-autostart="{{ '1' if autostart | default(true) else '0' }}">
+  <header class="head">
+    <div class="row">
+      <a class="btn" id="verify-back" href="/">대화로 돌아가기</a>
+      <span class="grow"></span>
+      <span class="chip" id="verify-unread" hidden></span>
+    </div>
+    <h1 class="verify-title">사후 검증 결과</h1>
+    <div class="meta" id="verify-meta">오프라인으로 답한 질문을 서버가 다시 확인한 결과입니다</div>
+  </header>
+
+  <main class="verify-main" id="verify-main">
+    <div class="verify-status" id="verify-status" role="status">불러오는 중입니다</div>
+    <div class="verify-list" id="verify-list"></div>
+  </main>
+
+  <template id="tpl-verify-item">
+    <article class="vcard">
+      <div class="row vhead">
+        <span class="vtag" data-slot="verdict"></span>
+        <span class="vtag risk" data-slot="risk" hidden>고위험</span>
+        <span class="grow"></span>
+        <span class="small" data-slot="verified"></span>
+      </div>
+      <div class="vq" data-slot="question"></div>
+      <div class="small" data-slot="asked"></div>
+      <section class="vside">
+        <div class="vlabel"><span class="tag off">오프라인 답변</span></div>
+        <div class="answer-text" data-slot="offline"></div>
+        <div class="vsrcs" data-slot="offline-sources"></div>
+      </section>
+      <section class="vside">
+        <div class="vlabel"><span class="tag srv">서버 답변</span></div>
+        <div class="answer-text" data-slot="server"></div>
+        <div class="vsrcs" data-slot="server-sources"></div>
+      </section>
+      <div class="row vacts">
+        <span class="small" data-slot="ack-msg"></span>
+        <span class="grow"></span>
+        <button type="button" class="btn pri" data-slot="ack">확인</button>
+      </div>
+    </article>
+  </template>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', path='/verifications.js') }}"></script>
+{% endblock %}

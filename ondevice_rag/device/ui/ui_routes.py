@@ -9,8 +9,11 @@
     GET  /ui/status                 위쪽 상태 묶음(DeviceStatusPresenter)과 동기화 진행 (I-27)
     POST /ui/offline-lock           오프라인 모드 고정 켜기·끄기. 본문 {"locked": true|false} (I-28)
     POST /ui/sync                   '지금 동기화' (I-29)
-    (8.4절의 나머지 둘 GET /ui/verifications, POST /ui/verifications/{record_id}/ack는 사후 검증 결과
-    화면(SCR-D05, P-10)과 함께 넣는다)
+    GET  /ui/verifications          사후 검증 판정 목록과 알림 건수 (P-10·P-17)
+    POST /ui/verifications/{record_id}/ack  판정 '확인' 처리 (P-10·P-17)
+    GET  /verifications             사후 검증 결과 화면(SCR-D05, templates/verifications.html·static/verifications.js, P-19)
+
+    8.4절의 단말기 화면 API 8개(위의 /ui/… 8개)가 모두 여기에 있다.
 
 구성:
     QueryWorker   질의 워커(2.2절, 1개). 질문 한 건씩 스레드에서 DeviceQueryCoordinator.ask()를 부르고, 화면이
@@ -35,7 +38,8 @@
     - 다음 행동 문구: AbstainNotice.next_action이 화면 문구인지 화면에 대한 지시(4.8절 표의 '충돌 문서의 출처 표시')인지
       정해지지 않아(ISS-134), 문장으로 안내하는 두 사유(NO_RESULT·LOW_CONFIDENCE)만 이 모듈의 문구를 쓴다. 나머지
       사유는 장비 후보 버튼·문서별 값·출처 버튼이 다음 행동이다.
-    - 사후 검증 알림 배지(unread_count)는 P-10(PostVerificationInbox)이 들어오면 채운다. 지금은 None이다(ISS-132).
+    - 사후 검증 알림 배지(unread_count): verifications(PostVerificationInbox)를 넘기면 그 unread_count()를 쓴다.
+      넘기지 않으면 None이고 화면은 배지와 종 버튼을 쓰지 않는다(ISS-132).
 """
 from __future__ import annotations
 
@@ -69,6 +73,7 @@ from ondevice_rag.device.query.device_query_coordinator import QueryCancelled
 from ondevice_rag.device.query.query_progress import ProgressSnapshot
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
 from ondevice_rag.device.sync.device_sync_agent import SyncProgress, SyncStage, SyncTrigger
+from ondevice_rag.device.storage.verification_inbox_repository import InboxEntry
 from ondevice_rag.ragcore.domain.enums import (
     AbstainReason,
     AnswerCheckMethod,
@@ -77,8 +82,10 @@ from ondevice_rag.ragcore.domain.enums import (
     ProcessedBy,
     QueryStatus,
     ResourceLevel,
+    RiskLevel,
+    Verdict,
 )
-from ondevice_rag.ragcore.domain.objects import AnswerCheck, QueryResult, RetrievedChunk
+from ondevice_rag.ragcore.domain.objects import AnswerCheck, QueryResult, RetrievedChunk, SourceRef
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +155,34 @@ SYNC_STAGE_TEXT = {
     SyncStage.REPORTING: "동기화 마무리 중…",
 }
 SYNC_FAILED_TEXT = "동기화하지 못했습니다. 잠시 뒤 다시 시도해 주세요."
+
+# 사후 검증 결과 화면(SCR-D05, P-17·P-19). 판정 5종(5.8절)의 화면 이름
+VERDICT_TEXT = {
+    Verdict.MATCH: "일치",
+    Verdict.MISMATCH: "불일치",
+    Verdict.NEW_ANSWER: "새 답변",
+    Verdict.BOTH_ABSTAINED: "서버도 보류",
+    Verdict.SERVER_UNCONFIRMED: "서버 미확인",
+}
+# 오프라인 답변이 보류였을 때 답변 자리에 보이는 사유(4.8절 사유 코드). 모르는 사유면 앞부분만 보인다
+OFFLINE_ABSTAINED_TEXT = "단말기는 답하지 않고 보류했습니다"
+ABSTAIN_REASON_TEXT = {
+    AbstainReason.NO_RESULT: "관련 문서를 찾지 못함",
+    AbstainReason.LOW_CONFIDENCE: "답변 확신이 낮음",
+    AbstainReason.EQUIPMENT_AMBIGUOUS: "장비를 정하지 못함",
+    AbstainReason.VALUE_CONFLICT: "문서 간 값이 다름",
+    AbstainReason.OFFLINE_UNCERTAIN: "단말기에서 확신할 수 없음",
+    AbstainReason.ENSEMBLE_DISAGREE: "모델 판단이 엇갈림",
+}
+# 서버 답변이 없을 때(숨김이 아닌 경우) 서버 답변 자리에 보이는 문구
+SERVER_ABSTAINED_TEXT = {
+    Verdict.BOTH_ABSTAINED: "서버도 답하지 않고 보류했습니다.",
+    Verdict.SERVER_UNCONFIRMED: "서버는 이 질문에 답하지 않고 보류했습니다. 오프라인 답변을 서버 문서로 확인하지 못했습니다.",
+}
+SERVER_ANSWER_MISSING = "서버 답변이 없습니다."
+WITHHELD_TEXT = "권한 밖 근거라 서버 답변을 표시하지 않습니다"
+VERIFICATIONS_UNAVAILABLE = "지금은 사후 검증 결과를 볼 수 없습니다."
+MAX_VERIFICATION_ITEMS = 200     # 목록 한 번에 보내는 최대 건수(단말기 화면 한 장. 순서는 수신함이 정한다)
 
 
 class JobState(str, Enum):
@@ -225,6 +260,14 @@ class _Monitor(Protocol):           # ConnectionMonitor (D-07~D-09)
     def pause(self) -> None: ...
 
     def start(self) -> None: ...
+
+
+class _Verifications(Protocol):     # PostVerificationInbox (P-10)
+    def unread_count(self) -> int: ...
+
+    def list_for_review(self, limit: int | None = None) -> list[InboxEntry]: ...
+
+    def acknowledge(self, record_id: str) -> bool: ...
 
 
 class QueryBusy(Exception):
@@ -585,7 +628,11 @@ class UiEndpoints:
     connect     DB 연결을 여는 함수(`with connect() as conn:`, 정상 종료면 commit). 오프라인 모드 고정 값을 쓴다.
     monitor     ConnectionMonitor. 고정을 켜면 pause(), 끄면 start()로 heartbeat를 다시 시작한다(6.3절).
     source_text chunk_id로 원문을 찾는 함수(없으면 원문 창이 '찾지 못했습니다'를 보인다, ISS-133).
-    unread_count  사후 검증 알림 건수 함수(P-10). None이면 배지를 보이지 않는다(ISS-132).
+    verifications PostVerificationInbox(P-10). 사후 검증 결과 화면의 목록·확인과 알림 건수에 쓴다. None이면
+                /ui/verifications가 503이고, unread_count를 따로 넘기지 않았으면 배지를 보이지 않는다.
+    unread_count  사후 검증 알림 건수 함수(P-10). 예전 조립과의 호환용이다. verifications를 넘기면 이 값은 쓰지
+                않는다(둘 다 넘기면 verifications.unread_count가 이긴다. 목록 화면과 배지 건수가 같은 수신함에서
+                나와야 해서다). 둘 다 None이면 배지를 보이지 않는다(ISS-132).
     now, tz     지금 시각(시간대 있음)과 화면 문구의 시간대(None이면 시스템 시간대).
 
     여러 요청 스레드에서 동시에 불린다(FastAPI가 동기 함수를 스레드 풀에서 부른다).
@@ -602,6 +649,7 @@ class UiEndpoints:
         settings_repo: DeviceSettingsRepository | None = None,
         source_text: Callable[[str], str | None] | None = None,
         unread_count: Callable[[], int] | None = None,
+        verifications: _Verifications | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         tz: tzinfo | None = None,
     ) -> None:
@@ -612,7 +660,8 @@ class UiEndpoints:
         self._sync = sync
         self._repo = settings_repo or DeviceSettingsRepository()
         self._source_text = source_text
-        self._unread_count = unread_count
+        self._verifications = verifications
+        self._unread_count = verifications.unread_count if verifications is not None else unread_count
         self._now = now
         self._tz = tz
         self._lock_toggle = threading.Lock()     # 고정 켜기·끄기가 겹쳐 쓰기·pause·start 순서가 섞이지 않게
@@ -994,6 +1043,105 @@ class UiEndpoints:
             return _error(500, "INTERNAL", "동기화를 시작하지 못했습니다. 다시 눌러 주세요.")
         return UiReply(202, {"accepted": True})
 
+    # ------------------------------------------------------------ 사후 검증 결과 (P-10·P-17, SCR-D05)
+
+    def get_verifications(self) -> UiReply:
+        """GET /ui/verifications. 200 {"items": [...], "unread": n | None}.
+
+        순서는 수신함(list_for_review)이 정한 그대로다(확인하지 않은 HIGH 위험 불일치가 맨 위). 최대
+        MAX_VERIFICATION_ITEMS건. 항목 하나를 문구로 바꾸지 못하면 경고를 남기고 그 항목만 뺀다.
+        unread는 알림 배지와 같은 값이고, 읽지 못하면 None이다(목록은 그대로 보낸다)."""
+        if self._verifications is None:
+            return _error(503, "VERIFICATIONS_UNAVAILABLE", VERIFICATIONS_UNAVAILABLE)
+        try:
+            entries = self._verifications.list_for_review(limit=MAX_VERIFICATION_ITEMS)
+        except Exception:
+            logger.exception("사후 검증 결과를 읽지 못했습니다")
+            return _error(500, "INTERNAL", "사후 검증 결과를 읽지 못했습니다. 잠시 뒤 다시 열어 주세요.")
+        items = []
+        for entry in entries:
+            try:
+                items.append(self.verification_item(entry))
+            except Exception:
+                logger.warning("사후 검증 결과 한 건을 보이지 못했습니다: record_id=%s",
+                               getattr(entry, "record_id", None), exc_info=True)
+        return UiReply(200, {"items": items, "unread": self._unread()})
+
+    def ack_verification(self, record_id: str) -> UiReply:
+        """POST /ui/verifications/{record_id}/ack. 200 {"record_id", "acknowledged": true, "changed", "unread"}.
+
+        acknowledged는 처리 뒤의 상태라 200이면 늘 참이다. changed는 이번 요청으로 바뀌었는지다(이미 확인한 것을
+        다시 누르면 거짓). 수신함의 acknowledge()는 '없음'과 '이미 확인함'을 모두 False로 돌려주므로, False이면
+        목록에서 record_id를 찾아 없으면 404로 알린다."""
+        if self._verifications is None:
+            return _error(503, "VERIFICATIONS_UNAVAILABLE", VERIFICATIONS_UNAVAILABLE)
+        try:
+            changed = bool(self._verifications.acknowledge(record_id))
+            found = changed or any(e.record_id == record_id for e in self._verifications.list_for_review())
+        except Exception:
+            logger.exception("사후 검증 결과를 확인 처리하지 못했습니다: record_id=%s", record_id)
+            return _error(500, "INTERNAL", "확인 처리를 하지 못했습니다. 다시 눌러 주세요.")
+        if not found:
+            return _error(404, "VERIFICATION_NOT_FOUND", "사후 검증 결과를 찾지 못했습니다.")
+        return UiReply(200, {"record_id": record_id, "acknowledged": True, "changed": changed,
+                             "unread": self._unread()})
+
+    def verification_item(self, entry: InboxEntry) -> dict[str, Any]:
+        """수신함 한 건을 화면 본문으로. 오프라인 답변과 서버 답변을 나란히 비교할 수 있게 만든다.
+
+        - 오프라인 답변이 보류였으면 offline_answer는 None이고 offline_abstain_text에 사유 문구가 온다.
+        - 숨김(withheld, 서버가 권한 재확인으로 비운 것)이면 server_answer·server_sources를 비우고 withheld_text를 보낸다.
+          수신함이 값을 들고 있어도 보내지 않는다.
+        - 숨김이 아닌데 서버 답변이 없으면(서버도 보류·서버 미확인) server_note에 그 까닭을 보낸다.
+        - 출처는 대화 화면과 같은 문구(label·title·sub)다. 이 화면에는 원문 창이 없어 text는 늘 None이다."""
+        verdict = Verdict(entry.verdict)
+        withheld = bool(entry.withheld)
+        offline_answer = entry.offline_answer if entry.offline_answer else None
+        offline_abstain_text = None
+        if offline_answer is None:
+            label = None
+            if entry.offline_abstain_reason:
+                try:
+                    label = ABSTAIN_REASON_TEXT.get(AbstainReason(entry.offline_abstain_reason))
+                except ValueError:
+                    label = None
+            offline_abstain_text = f"{OFFLINE_ABSTAINED_TEXT} · {label}" if label else f"{OFFLINE_ABSTAINED_TEXT}."
+        server_answer = None if withheld else (entry.server_answer or None)
+        server_note = None
+        if server_answer is None and not withheld:
+            server_note = SERVER_ABSTAINED_TEXT.get(verdict, SERVER_ANSWER_MISSING)
+        return {
+            "record_id": entry.record_id,
+            "verdict": verdict.value,
+            "verdict_text": VERDICT_TEXT[verdict],
+            "notify": bool(entry.notify),
+            "acknowledged": bool(entry.acknowledged),
+            "question": entry.question,
+            "asked_at": _utc(entry.asked_at).isoformat(),
+            "asked_at_text": _local_text(_utc(entry.asked_at), self._tz),
+            "risk_level": entry.risk_level,
+            "high_risk": entry.risk_level == RiskLevel.HIGH.value,
+            "offline_answer": offline_answer,
+            "offline_abstain_reason": entry.offline_abstain_reason,
+            "offline_abstain_text": offline_abstain_text,
+            "offline_sources": _source_entries(_refs(entry.offline_sources), lambda _: None),
+            "server_answer": server_answer,
+            "server_sources": [] if withheld else _source_entries(_refs(entry.server_sources), lambda _: None),
+            "server_note": server_note,
+            "withheld": withheld,
+            "withheld_text": WITHHELD_TEXT if withheld else None,
+            "verified_at_text": _local_text(_utc(entry.verified_at), self._tz),
+        }
+
+
+def _utc(at: datetime) -> datetime:
+    """수신함 시각은 UTC다. 시간대가 빠진 값이면 UTC로 본다(시스템 시간대로 잘못 읽지 않게)."""
+    return at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at
+
+
+def _refs(sources: tuple[SourceRef, ...] | list[SourceRef]) -> list[_Ref]:
+    return [_Ref(s.no, s.doc_name, s.version, s.page, s.section, s.chunk_id) for s in sources]
+
 
 def _value_label(doc_name: str, version: str, ref: _Ref | None) -> str:
     base = f"{doc_name} {_version(version)}"
@@ -1025,13 +1173,20 @@ def create_ui_router(endpoints: UiEndpoints) -> APIRouter:
     def reply(r: UiReply) -> JSONResponse:
         return JSONResponse(r.body, status_code=r.status, headers={"Cache-Control": "no-store"})
 
-    @router.get("/", response_class=HTMLResponse, include_in_schema=False)
-    def chat_page(request: Request) -> HTMLResponse:
+    def page(request: Request, name: str) -> HTMLResponse:
         def url_for(name: str, **params: Any) -> str:
             return str(request.url_for(name, **params))
 
-        page = env.get_template("main.html").render(url_for=url_for, autostart=True)
-        return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+        html = env.get_template(name).render(url_for=url_for, autostart=True)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @router.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def chat_page(request: Request) -> HTMLResponse:
+        return page(request, "main.html")
+
+    @router.get("/verifications", response_class=HTMLResponse, include_in_schema=False)
+    def verifications_page(request: Request) -> HTMLResponse:
+        return page(request, "verifications.html")
 
     @router.post("/ui/query")
     def post_query(body: Any = Body(default=None)) -> JSONResponse:
@@ -1056,6 +1211,14 @@ def create_ui_router(endpoints: UiEndpoints) -> APIRouter:
     @router.post("/ui/sync")
     def post_sync() -> JSONResponse:
         return reply(endpoints.post_sync())
+
+    @router.get("/ui/verifications")
+    def get_verifications() -> JSONResponse:
+        return reply(endpoints.get_verifications())
+
+    @router.post("/ui/verifications/{record_id}/ack")
+    def ack_verification(record_id: str) -> JSONResponse:
+        return reply(endpoints.ack_verification(record_id))
 
     return router
 

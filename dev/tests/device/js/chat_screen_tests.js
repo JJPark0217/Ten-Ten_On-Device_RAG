@@ -85,8 +85,10 @@
     root.innerHTML = pristine;
     const api = new FakeApi();
     let clock = 0;
-    const screen = new OndeviceChat.ChatScreen(root, { api, statusPollMs: 100000, jobPollMs: 100, now: () => clock });
-    const ctx = { api, screen, advance: (ms) => { clock += ms; } };
+    const navigated = [];      // 종 버튼이 실제로 화면을 옮기지 않게 이동할 주소만 남긴다
+    const screen = new OndeviceChat.ChatScreen(root, { api, statusPollMs: 100000, jobPollMs: 100, now: () => clock,
+                                                       navigate: (url) => navigated.push(url) });
+    const ctx = { api, screen, navigated, advance: (ms) => { clock += ms; } };
     try {
       await fn(ctx);
     } catch (e) {
@@ -125,13 +127,31 @@
     eq([$("#btn-lock").getAttribute("aria-pressed"), iconOf($("#btn-lock")), $("#btn-lock").disabled], ["false", "#ic-unlock", false], "자물쇠 풀림");
     check(!$("#btn-lock").classList.contains("active"), "자물쇠 색 없음");
     check(!$("#btn-sync").disabled && !$("#btn-sync").classList.contains("busy"), "동기화 버튼 누를 수 있음");
-    check($("#btn-bell").disabled, "사후 검증 알림은 SCR-D05 전까지 누를 수 없다");
+    check($("#btn-bell").disabled, "수신함이 없으면(unread_count null) 사후 검증 알림을 누를 수 없다");
     check($("#btn-bell .badge").hidden, "배지 없음");
     check(!$("#btn-new").disabled, "새 대화 누를 수 있음");
     check($("#device-notice").hidden, "단말기 안내 없음");
     check($("#sync-prog").hidden && $("#sync-toast").hidden, "동기화 막대 없음");
     eq([$("#ask-input").disabled, $("#ask-send").disabled, $("#ask-input").placeholder], [false, false, "질문을 입력하세요"], "입력창");
     eq(logItems().length, 0, "처음 상태에서는 안내를 쌓지 않는다");
+  });
+
+  await scenario("bell-badge", async (ctx) => {
+    ctx.api.statuses = [F.status_unread, F.status_unread_many, F.status_unread_zero, F.status_normal];
+    await started(ctx);
+    const bell = $("#btn-bell"), badge = $("#btn-bell .badge");
+    check(!bell.disabled, "건수가 있으면 종 버튼을 누를 수 있다");
+    check(visible(badge), "배지 보임");
+    eq(badge.textContent, "3", "배지 건수");
+    bell.click();
+    eq(ctx.navigated, ["/verifications"], "누르면 사후 검증 결과 화면으로 간다");
+    await ctx.screen.refreshStatus();
+    eq(badge.textContent, "99+", "100건 이상은 99+");
+    await ctx.screen.refreshStatus();
+    check(!visible(badge), "0건이면 배지를 숨긴다");
+    check(!bell.disabled, "0건이어도 지난 결과를 보러 갈 수 있다");
+    await ctx.screen.refreshStatus();
+    check(!visible(badge) && !bell.disabled, "건수를 읽지 못하면(null) 배지는 숨기고 버튼은 그대로 둔다");
   });
 
   await scenario("status-stale", async (ctx) => {
