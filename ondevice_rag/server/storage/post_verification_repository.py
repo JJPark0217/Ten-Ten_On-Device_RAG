@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -24,7 +25,34 @@ from typing import Any
 
 from ondevice_rag.ragcore.domain.enums import Verdict
 from ondevice_rag.ragcore.domain.objects import SourceRef
-from ondevice_rag.server.storage.offline_record_repository import StoredOfflineRecord
+from ondevice_rag.server.storage.offline_record_repository import (
+    StoredOfflineRecord,
+    _COLUMNS as _RECORD_COLUMNS,
+    _range_clause,
+    record_from_row,
+    sources_from_json,
+    sources_json,
+    utc_text,
+)
+
+_PV_COLUMNS = ("p.rowid, p.record_id, p.verdict, p.server_answer, p.server_sources_json, p.server_processing_mode, "
+               "p.ensemble_json, p.verified_at, p.delivered_at")
+_JOIN_COLUMNS = _PV_COLUMNS + ", " + ", ".join(f"o.{c.strip()}" for c in _RECORD_COLUMNS.split(","))
+_PV_WIDTH = 9
+
+
+def _row_from(values: Sequence) -> PostVerificationRow:
+    return PostVerificationRow(
+        seq=int(values[0]), record_id=values[1], verdict=Verdict(values[2]), server_answer=values[3],
+        server_sources=sources_from_json(values[4]), server_processing_mode=values[5],
+        ensemble=json.loads(values[6]) if values[6] is not None else None,
+        verified_at=values[7], delivered_at=values[8],
+    )
+
+
+def _join_from(row: Sequence) -> VerificationJoin:
+    values = tuple(row)
+    return VerificationJoin(record=record_from_row(values[_PV_WIDTH:]), result=_row_from(values[:_PV_WIDTH]))
 
 
 @dataclass(frozen=True)
@@ -64,26 +92,54 @@ class PostVerificationRepository:
         verified_at: datetime,
     ) -> int:
         """판정을 저장하고 seq(rowid)를 돌려준다. 같은 record_id가 이미 있으면 sqlite3.IntegrityError를 그대로 올린다."""
-        raise NotImplementedError
+        cursor = self._connection.execute(
+            "INSERT INTO post_verifications (record_id, verdict, server_answer, server_sources_json, "
+            "server_processing_mode, ensemble_json, verified_at, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+            (
+                record_id, Verdict(verdict).value, server_answer, sources_json(server_sources), server_processing_mode,
+                json.dumps(ensemble, ensure_ascii=False) if ensemble is not None else None, utc_text(verified_at),
+            ),
+        )
+        return int(cursor.lastrowid)
 
     def get(self, record_id: str) -> PostVerificationRow | None:
-        raise NotImplementedError
+        row = self._connection.execute(
+            f"SELECT {_PV_COLUMNS} FROM post_verifications p WHERE p.record_id = ?", (record_id,)
+        ).fetchone()
+        return _row_from(tuple(row)) if row is not None else None
 
     def max_seq(self) -> int:
         """가장 큰 seq. 행이 없으면 0."""
-        raise NotImplementedError
+        return int(self._connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM post_verifications").fetchone()[0])
 
     def list_after(self, device_id: str, after_seq: int, limit: int) -> list[VerificationJoin]:
         """그 단말기(offline_records.device_id)의 판정 가운데 seq > after_seq인 것을 seq 순으로 최대 limit개."""
-        raise NotImplementedError
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError(f"limit은 1 이상의 정수여야 합니다: {limit!r}")
+        rows = self._connection.execute(
+            f"SELECT {_JOIN_COLUMNS} FROM post_verifications p JOIN offline_records o ON o.record_id = p.record_id "
+            "WHERE o.device_id = ? AND p.rowid > ? ORDER BY p.rowid LIMIT ?",
+            (device_id, int(after_seq), limit),
+        )
+        return [_join_from(r) for r in rows]
 
     def mark_delivered(self, device_id: str, up_to_seq: int, delivered_at: datetime) -> int:
         """그 단말기의 판정 가운데 seq <= up_to_seq이고 delivered_at이 비어 있는 것에 시각을 찍는다. 바뀐 행 수."""
-        raise NotImplementedError
+        cursor = self._connection.execute(
+            "UPDATE post_verifications SET delivered_at = ? WHERE delivered_at IS NULL AND rowid <= ? "
+            "AND record_id IN (SELECT record_id FROM offline_records WHERE device_id = ?)",
+            (utc_text(delivered_at), int(up_to_seq), device_id),
+        )
+        return max(0, int(cursor.rowcount))
 
     def has_undelivered(self, device_id: str) -> bool:
         """그 단말기에 delivered_at이 비어 있는 판정이 있는가(heartbeat의 results_ready)."""
-        raise NotImplementedError
+        row = self._connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM post_verifications p JOIN offline_records o ON o.record_id = p.record_id "
+            "WHERE o.device_id = ? AND p.delivered_at IS NULL)",
+            (device_id,),
+        ).fetchone()
+        return bool(row[0])
 
     def list_for_summary(
         self, device_id: str | None, asked_from: str | None, asked_to: str | None
@@ -92,4 +148,14 @@ class PostVerificationRepository:
 
         asked_from·asked_to는 UTC ISO-8601 문자열이다. 질문 시각 최신순.
         """
-        raise NotImplementedError
+        clause, params = _range_clause("o.asked_at", asked_from, asked_to)
+        conditions = [c for c in (clause, "o.device_id = ?" if device_id is not None else "") if c]
+        if device_id is not None:
+            params.append(device_id)
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        rows = self._connection.execute(
+            f"SELECT {_JOIN_COLUMNS} FROM post_verifications p JOIN offline_records o ON o.record_id = p.record_id"
+            f"{where} ORDER BY o.asked_at DESC, p.rowid DESC",
+            params,
+        )
+        return [_join_from(r) for r in rows]
