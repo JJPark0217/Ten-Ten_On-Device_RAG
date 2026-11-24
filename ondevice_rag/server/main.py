@@ -30,6 +30,7 @@ from ondevice_rag.server.query.query_job_board import DEFAULT_WORKERS, QueryJobB
 from ondevice_rag.server.query.server_query_service import ServerQueryService
 from ondevice_rag.server.storage.server_settings_repository import ServerSettingsRepository
 from ondevice_rag.server.sync.rule_bundle_service import RuleBundleService
+from ondevice_rag.server.verification.post_verification_worker import PostVerificationWorker
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,7 @@ def create_app(
     device_token_verifier=None,
     post_verification_worker=None,
     rule_bundle_service: RuleBundleService | None = None,
+    post_verification_judge=None,
 ) -> FastAPI:
     """Build the app; adapters are injected so missing team adapters fail explicitly.
 
@@ -98,6 +100,9 @@ def create_app(
     device_token_verifier는 여러 요청 스레드에서 동시에 불리므로 스레드에 안전해야 하고 다른 쓰기와 연결을 공유하면 안 된다.
     연결 하나에 묶인 DeviceTokenVerifier는 그대로 받지 않는다. app.state.db_connection으로 만든
     PerRequestDeviceTokenVerifier(호출마다 새 연결)를 쓴다.
+    사후 검증 워커(P-11): post_verification_worker를 넣으면 그것을 쓰고, 없으면 query_pipeline과 post_verification_judge
+    (AnswerAgreementJudge)가 둘 다 있을 때 PostVerificationWorker를 만든다(질의 처리 풀이 바쁘면 기다린다). 둘 중 하나라도
+    없으면 워커 없이 시작하고, 올라온 이력은 QUEUED로 쌓인다.
     """
     if isinstance(device_token_verifier, DeviceTokenVerifier):
         raise ValueError("DeviceTokenVerifier는 연결 하나에 묶여 여러 스레드에서 쓰면 결과가 어긋납니다. "
@@ -151,6 +156,14 @@ def create_app(
             query_service.answer_for_device,
             workers=DEFAULT_WORKERS if query_workers is None else query_workers,
         )
+        if post_verification_worker is None and post_verification_judge is not None:
+            board = query_jobs
+            post_verification_worker = PostVerificationWorker(
+                db_connect, query_service.answer_with_level, post_verification_judge,
+                is_busy=lambda: board.pool_count() > 0,
+            )
+    if post_verification_worker is None:
+        logger.warning("사후 검증 워커 없이 시작합니다(질의 파이프라인 또는 판정기 없음). 올라온 이력은 대기열에 쌓입니다.")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

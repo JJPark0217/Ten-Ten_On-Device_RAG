@@ -218,6 +218,18 @@ def build_runtime_app(config_dir: str | Path | None = None):
     )
     engines = [primary]
     checker = None
+    # 앙상블 검증(FR-21)과 사후 검증(FR-25, PostVerificationWorker)이 같은 판정기를 쓴다(4.9절). 서버는 시작할 때 게시한
+    # 규칙 판 하나만 쓰므로(규칙을 바꾸려면 다시 시작) 단말기처럼 규칙 판마다 새로 만들 필요가 없다.
+    agreement_config = config.get("agreement") or {}
+    judge = AnswerAgreementJudge(
+        numeric_tolerance=float(agreement_config.get("numeric_tolerance", 0.01)),
+        step_order_min=float(agreement_config.get("step_order_min", 0.8)),
+        semantic_min=float(agreement_config.get("semantic_min", 0.85)),
+        embedder=embedder,
+        equipment_dictionary=rule_bundle.get("equipment"),
+        measured_terms=rule_bundle.get("measured_terms"),
+        qualifier_groups=rule_bundle.get("numeric_qualifier_groups"),
+    )
     try:
         # The management/API server must start even when the optional local Ollama
         # daemon is unavailable. Model inference resumes when Ollama is available.
@@ -249,16 +261,6 @@ def build_runtime_app(config_dir: str | Path | None = None):
                 secondary_engines.append(engine)
                 engines.append(engine)
 
-            agreement_config = config.get("agreement") or {}
-            judge = AnswerAgreementJudge(
-                numeric_tolerance=float(agreement_config.get("numeric_tolerance", 0.01)),
-                step_order_min=float(agreement_config.get("step_order_min", 0.8)),
-                semantic_min=float(agreement_config.get("semantic_min", 0.85)),
-                embedder=embedder,
-                equipment_dictionary=rule_bundle.get("equipment"),
-                measured_terms=rule_bundle.get("measured_terms"),
-                qualifier_groups=rule_bundle.get("numeric_qualifier_groups"),
-            )
             query_workers = int(server_config.get("query_workers", 4))
             checker = EnsembleAnswerVerifier(
                 secondary_engines,
@@ -332,6 +334,7 @@ def build_runtime_app(config_dir: str | Path | None = None):
             query_pipeline=pipeline,
             device_token_verifier=device_token_verifier,
             rule_bundle_service=rule_bundle_service,
+            post_verification_judge=judge,
         )
         app.state.runtime_engines = engines
         app.state.runtime_answer_checker = checker
