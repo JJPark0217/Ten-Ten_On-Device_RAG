@@ -129,7 +129,7 @@ def test_withheld_hides_server_answer_and_sources():
     # 수신함이 값을 들고 있어도(시험용으로 넣음) 숨김이면 보내지 않는다
     item = make(verifications=FakeInbox()).verification_item(entry(withheld=True))
     assert item["withheld"] is True
-    assert item["withheld_text"] == "권한 밖 근거라 서버 답변을 표시하지 않습니다"
+    assert item["withheld_text"] == "권한 밖이거나 삭제된 근거라 서버 답변을 표시하지 않습니다"
     assert item["server_answer"] is None and item["server_sources"] == [] and item["server_note"] is None
 
 

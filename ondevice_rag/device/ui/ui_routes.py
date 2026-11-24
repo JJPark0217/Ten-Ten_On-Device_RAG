@@ -181,7 +181,7 @@ SERVER_ABSTAINED_TEXT = {
     Verdict.SERVER_UNCONFIRMED: "서버는 이 질문에 답하지 않고 보류했습니다. 오프라인 답변을 서버 문서로 확인하지 못했습니다.",
 }
 SERVER_ANSWER_MISSING = "서버 답변이 없습니다."
-WITHHELD_TEXT = "권한 밖 근거라 서버 답변을 표시하지 않습니다"
+WITHHELD_TEXT = "권한 밖이거나 삭제된 근거라 서버 답변을 표시하지 않습니다"
 VERIFICATIONS_UNAVAILABLE = "지금은 사후 검증 결과를 볼 수 없습니다."
 MAX_VERIFICATION_ITEMS = 200     # 확인하지 않은 알림을 뺀 나머지 판정의 자리 상한(알림 대상은 이 값과 무관하게 전부 나온다)
 
