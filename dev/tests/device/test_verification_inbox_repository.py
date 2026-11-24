@@ -156,3 +156,10 @@ def test_commit은_호출_쪽이_한다(repo, connect):
         conn.rollback()
     with connect() as conn:
         assert repo.list_for_review(conn) == []
+
+
+def test_같은_질문_시각이면_record_id_순(repo, conn):
+    put_history(conn, *(history(rid, minutes=3) for rid in ("r-c", "r-a", "r-b")))
+    for rid in ("r-c", "r-a", "r-b"):            # 저장 순서와 다른 순서가 나와야 한다
+        assert repo.save(conn, verdict(rid))
+    assert [e.record_id for e in repo.list_for_review(conn)] == ["r-a", "r-b", "r-c"]

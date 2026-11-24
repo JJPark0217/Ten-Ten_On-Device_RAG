@@ -165,3 +165,18 @@ def test_저장소를_넘길_수_있다(connect, api):
 def test_인자가_잘못되면_ValueError(connect, api, kwargs):
     with pytest.raises(ValueError):
         OfflineHistoryUploader(connect, api, **kwargs)
+
+
+def test_요청_중_다른_곳이_UPLOADED로_바꾼_행은_합계에_세지_않는다(connect):
+    """돌려주는 값은 이번 호출이 실제로 바꾼 행 수다(서버가 답한 수가 아니다)."""
+    fill(connect, 2)
+    repo = OfflineHistoryRepository()
+
+    class Api(FakeUploadApi):
+        def upload_offline_records(self, records):
+            with connect() as conn:
+                repo.mark_uploaded(conn, [records[0].record_id])   # 끼어든 쓰기
+            return super().upload_offline_records(records)
+
+    assert OfflineHistoryUploader(connect, Api(), batch_size=2).upload_pending() == 1
+    assert set(statuses(connect).values()) == {"UPLOADED"}
