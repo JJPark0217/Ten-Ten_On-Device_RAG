@@ -31,7 +31,8 @@
   질문에 나온 값은 위 규칙으로 뺀다. T의 모순은 term이 빈 문자열이다.
   근거의 말로 쓴 구간('30초 이상 60초 이하', '30초에서 60초 사이')은 구간 토큰 하나로 본다(ISS-201). 근거의 한쪽 경계('최소
   30분 이상', '5분 이내')는 근거에 같은 단위의 점·구간 토큰이 하나도 없을 때만 그 경계 쪽 값을 뒷받침한다(있으면 경계가
-  다른 항목의 값까지 덮어 틀린 값을 통과시키므로 점으로만 대조한다). 열린 끝(초과·미만)도 포함으로 본다.
+  다른 항목의 값까지 덮어 틀린 값을 통과시키므로 점으로만 대조한다). 열린 끝(초과·미만)도 포함으로 본다. 항목 비교에서는
+  같은 항목의 근거 값이 모두 한쪽 경계의 끝값일 때('운전 압력은 300 kPa 이하로 유지한다') 답의 값이 그 경계 쪽이면 통과다.
 """
 from __future__ import annotations
 
@@ -160,6 +161,8 @@ class GroundingChecker:
             return [], []
         asked = [(fact.value, fact.unit) for fact in
                  extract(unicodedata.normalize("NFC", question or ""), facts.measurement_targets)] if question else []
+        bounds = [(token.unit, token.low, token.bound) for chunk in evidence
+                  for token in extract_unit_tokens(unicodedata.normalize("NFC", chunk.text or "")) if token.bound]
         found: list[NumericContradiction] = []
         passed: list[tuple[str, float]] = []
         echoed: list[tuple[object, tuple[float, ...]]] = []     # 질문 값을 되짚었지만 근거와 어긋난 것(구제 여부는 뒤에서 가린다)
@@ -173,7 +176,8 @@ class GroundingChecker:
                 if asked_it:
                     passed.append((fact.unit, fact.value))
                 continue                      # 비교할 근거 수치가 없다
-            if any(lo <= fact.value <= hi for lo, hi in _intervals(candidates)):
+            if (any(lo <= fact.value <= hi for lo, hi in _intervals(candidates))
+                    or _bound_supports(fact, candidates, bounds)):
                 passed.append((fact.unit, fact.value))
             elif asked_it:
                 echoed.append((fact, tuple(sorted({e.value for e in candidates}))))
@@ -244,6 +248,24 @@ class GroundingChecker:
             found.append(NumericContradiction(term="", unit=token.unit, answer_value=token.low,
                                               evidence_values=tuple(values)))
         return found
+
+
+def _bound_supports(fact, candidates, bounds) -> bool:
+    """항목 비교: 같은 항목의 근거 값이 모두 한쪽 경계('300 kPa 이하', '최소 10분 이상')의 끝값이고, 답의 값이 그 경계
+    쪽에 있으면 뒷받침된 것이다. 같은 항목에 점 값이 하나라도 섞여 있으면 경계로 보지 않는다(규칙 T와 같은 보수 방향)."""
+    own = [b for b in bounds if b[0] == fact.unit]
+    if not own:
+        return False
+    matched = [[b for b in own if close(e.value, b[1], _REL_TOL)] for e in candidates]
+    if not all(matched):
+        return False
+    for group in matched:
+        for _, low, kind in group:
+            if kind == "ge" and fact.value >= low - abs(low) * CONTRADICTION_TOL - 1e-9:
+                return True
+            if kind == "le" and fact.value <= low + abs(low) * CONTRADICTION_TOL + 1e-9:
+                return True
+    return False
 
 
 def _judged_near(text: str, unit: str, value: float, *, answer_tokens=None) -> bool:

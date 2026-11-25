@@ -32,6 +32,33 @@ def contradictions(evidence: str, answer: str, question: str = ""):
     return make_checker().contradictions(make_answer(answer), [make_chunk(evidence)], question)
 
 
+# ---------------------------------------------------------------- ISS-201: 항목 이름이 붙은 한쪽 경계 근거(항목 비교)
+
+@pytest.mark.parametrize(("evidence", "answer"), [
+    ("운전 압력은 300 kPa 이하로 유지한다.", "운전 압력은 250 kPa입니다 [1]."),
+    ("운전 압력은 최소 100 kPa 이상이다.", "운전 압력은 120 kPa입니다 [1]."),
+    ("대기 시간은 최소 10분 이상이다.", "대기 시간은 20분입니다 [1]."),
+    ("대기 시간은 5분 이내이다.", "대기 시간은 3분입니다 [1]."),
+])
+def test_항목_이름이_붙은_한쪽_경계_안의_값은_모순이_아니다(evidence, answer):
+    assert contradictions(evidence, answer) == ()
+
+
+@pytest.mark.parametrize(("evidence", "answer"), [
+    ("운전 압력은 300 kPa 이하로 유지한다.", "운전 압력은 400 kPa입니다 [1]."),
+    ("운전 압력은 최소 100 kPa 이상이다.", "운전 압력은 80 kPa입니다 [1]."),
+    ("대기 시간은 5분 이내이다.", "대기 시간은 10분입니다 [1]."),
+])
+def test_항목_이름이_붙은_한쪽_경계_밖의_값은_모순이다(evidence, answer):
+    assert contradictions(evidence, answer) != ()
+
+
+def test_항목에_점_값이_섞여_있으면_한쪽_경계로_보지_않는다():
+    # 같은 항목에 점 값(300 kPa)과 경계(300 kPa 이하)가 함께 있으면 경계는 인정하지 않는다
+    assert contradictions("운전 압력은 300 kPa로 유지한다. 운전 압력은 200 kPa 이하일 때 안전하다.",
+                          "운전 압력은 250 kPa입니다 [1].") != ()
+
+
 # ---------------------------------------------------------------- ISS-201: 구간·한쪽 경계 근거
 
 @pytest.mark.parametrize(("evidence", "answer"), [
