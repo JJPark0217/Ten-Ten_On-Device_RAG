@@ -98,6 +98,7 @@ from ondevice_rag.device.ui.ui_routes import QueryWorker, UiEndpoints
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database import database_connection
 from ondevice_rag.ragcore.database_initializer import initialize_database
+from ondevice_rag.ragcore.domain.api_schemas import OFFLINE_UPLOAD_MAX
 from ondevice_rag.ragcore.domain.enums import ProcessedBy
 from ondevice_rag.ragcore.domain.objects import QueryResult, ResourceSnapshot, SearchScope
 
@@ -160,6 +161,14 @@ def _positive_int(value: object, key: str, default: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise DeviceConfigError(f"{key}는 1 이상의 정수여야 합니다: {value!r}")
     return value
+
+
+def _upload_batch(value: object) -> int:
+    """sync.upload_batch. 서버가 한 번에 받는 최대치(OFFLINE_UPLOAD_MAX, 8.2절)를 넘으면 매 업로드가 422가 되므로 시작 때 막는다."""
+    size = _positive_int(value, "sync.upload_batch", OFFLINE_UPLOAD_MAX)
+    if size > OFFLINE_UPLOAD_MAX:
+        raise DeviceConfigError(f"sync.upload_batch는 {OFFLINE_UPLOAD_MAX} 이하여야 합니다: {value!r}")
+    return size
 
 
 def _text(value: object, key: str, default: str | None = None) -> str | None:
@@ -246,6 +255,7 @@ class DeviceConfig:
     heartbeat_interval_s: float = 5.0
     server_timeout_s: float = SERVER_TIMEOUT_S
     page_size: int = 200
+    upload_batch: int = OFFLINE_UPLOAD_MAX   # sync.upload_batch(7.5절). 오프라인 이력 업로드 1회 건수, 1~OFFLINE_UPLOAD_MAX
     answer_check: str = "NONE"
     recheck: RecheckConfig | None = None   # answer_check.device가 RECHECK일 때만 읽는다(V-14). NONE이면 None
     device_llm_path: Path | None = None
@@ -296,6 +306,7 @@ class DeviceConfig:
             server_timeout_s=_positive_number(device.get("server_timeout_s"), "device.server_timeout_s",
                                               SERVER_TIMEOUT_S),
             page_size=_positive_int(sync.get("page_size"), "sync.page_size", 200),
+            upload_batch=_upload_batch(sync.get("upload_batch")),
             answer_check=answer_check,
             recheck=recheck,
             device_llm_path=_path(models.get("device_llm_path"), "models.device_llm_path", base_dir),
@@ -866,7 +877,8 @@ class DeviceApp:
                 rules_dir=self.config.paths.rules, page_size=self.config.page_size, monitor=self.connection_monitor,
                 view=self.settings, settle_s=self.config.settle_s,
                 link_connect=self.monitor_connect,   # 연결 알림 안의 삭제 지시 저장은 모니터와 같은 짧은 대기 연결로(ISS-173)
-                uploader=OfflineHistoryUploader(self.connect, self.api), inbox=self.verification_inbox)
+                uploader=OfflineHistoryUploader(self.connect, self.api, batch_size=self.config.upload_batch),
+                inbox=self.verification_inbox)
         else:
             logger.warning("Vector DB가 없어 동기화 워커를 시작하지 않습니다. 이 상태에서는 동기화와 전체 삭제를 할 수 "
                            "없습니다(개발·시연용)")

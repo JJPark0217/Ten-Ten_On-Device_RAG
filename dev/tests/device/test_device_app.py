@@ -132,7 +132,7 @@ def config_for(tmp_path: Path, **device) -> DeviceConfig:
     cfg = {
         "device": {"server_url": "http://server.test", "heartbeat_interval_s": 4, "server_timeout_s": 25, **device},
         "models": {"device_llm": "qwen2.5-1.5b-instruct-q4_k_m", "embedding": "multilingual-e5-small"},
-        "sync": {"page_size": 150},
+        "sync": {"page_size": 150, "upload_batch": 30},
         "paths": {"data_root": "var"},
         "resource": {"cpu_percent": [55, 80], "ram_percent": [65, 90], "cpu_temp_c": [60, 70]},
     }
@@ -204,6 +204,7 @@ def test_config_defaults(tmp_path):
                                      "models": {"device_llm": "a", "embedding": "b"}}, base_dir=tmp_path)
     assert (cfg.ui_port, cfg.answer_check, cfg.device_llm_path, cfg.pinned_cert_path) == (None, "NONE", None, None)
     assert (cfg.heartbeat_interval_s, cfg.server_timeout_s, cfg.page_size) == (5.0, 30.0, 200)   # 7.5절 초기값
+    assert cfg.upload_batch == 50          # 7.5절 초기값(sync.upload_batch)
     assert (cfg.cpu_bounds, cfg.ram_bounds, cfg.temp_bounds) == ((60.0, 85.0), (70.0, 85.0), (65.0, 75.0))
     assert cfg.settle_s == 10.0           # DeviceSyncAgent의 기본값과 같다(5 + 2 + 3)
     assert cfg.paths.data_root == tmp_path / "var"
@@ -219,6 +220,9 @@ def test_config_defaults(tmp_path):
     ({"device": {"server_url": "http://s", "heartbeat_interval_s": True}}, "heartbeat_interval_s"),
     ({"device": {"server_url": "http://s", "server_timeout_s": float("nan")}}, "server_timeout_s"),
     ({"sync": {"page_size": 0}}, "sync.page_size"),
+    ({"sync": {"upload_batch": 0}}, "sync.upload_batch"),
+    ({"sync": {"upload_batch": 51}}, "sync.upload_batch"),
+    ({"sync": {"upload_batch": "50"}}, "sync.upload_batch"),
     ({"answer_check": {"device": "ENSEMBLE"}}, "answer_check.device"),
     ({"resource": {"ram_percent": [85, 70]}}, "resource.ram_percent"),
     ({"resource": {"cpu_temp_c": [65]}}, "resource.cpu_temp_c"),
@@ -265,6 +269,7 @@ def test_start_wires_components_as_promised(app_factory):
     assert app.sync_agent._embedding_model_id == "multilingual-e5-small"
     assert app.sync_agent._monitor is app.connection_monitor and app.sync_agent._view is app.settings
     assert app.sync_agent._page_size == 150 and app.sync_agent._rules_dir == app.config.paths.rules
+    assert app.sync_agent._uploader._batch_size == 30                # sync.upload_batch(P-01)
     assert app.connection_monitor._interval_s == 4.0                 # 같은 설정값(device.heartbeat_interval_s)
     assert (app.resource_monitor._cpu_bounds, app.resource_monitor._ram_bounds,
             app.resource_monitor._temp_bounds) == ((55.0, 80.0), (65.0, 90.0), (60.0, 70.0))
