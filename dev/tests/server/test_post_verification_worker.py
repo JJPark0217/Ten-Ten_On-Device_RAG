@@ -598,3 +598,73 @@ def test_thread_clears_queue_behind_poison_without_backoff(connect):
                            _status(connect, "r1") == "FAILED")
     finally:
         w.stop()
+
+
+# ---- DB 잠금 대기 초과는 일시적인 문제라 FAILED로 두지 않는다 ----
+def _busy_error():
+    import sqlite3
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = 5          # SQLITE_BUSY
+    return error
+
+
+def test_db_busy_requeues_without_failing_or_trying_next(connect):
+    _device(connect)
+    _record(connect, "r1")
+    _record(connect, "r2", received="t2")
+    core = FakeCore(_busy_error(), _result())
+    w = _worker(connect, core)
+    assert w.verify_next() is True
+    assert _status(connect, "r1") == "QUEUED" and _saved(connect, "r1") is None
+    assert len(core.calls) == 1                          # 다음 건으로 가르지 않는다(기반 장애처럼 본다)
+    assert w._wait_after(w._process_next()) == 0.0       # 다음 처리에서 r1이 정상 처리된다
+    assert _status(connect, "r1") == "DONE" and w._suspicion == {}
+
+
+def test_db_busy_backs_off_like_infrastructure_failure(connect):
+    _device(connect)
+    _record(connect, "r1")
+    w = _worker(connect, FakeCore(_busy_error()), failure_backoff_s=30, max_backoff_s=300)
+    assert w._wait_after(w._process_next()) == 30
+    assert w._wait_after(w._process_next()) == 60
+    assert _status(connect, "r1") == "QUEUED" and w._suspicion == {}
+
+
+def test_db_busy_on_second_record_does_not_raise_suspicion(connect):
+    _device(connect)
+    _record(connect, "r1")
+    _record(connect, "r2", received="t2")
+    w = _worker(connect, FakeCore(_result(QueryStatus.FAILED), _busy_error()))
+    w.verify_next()
+    assert _status(connect, "r1") == "QUEUED" and _status(connect, "r2") == "QUEUED"
+    assert w._suspicion == {}
+
+
+def test_non_busy_operational_error_still_marks_failed(connect):
+    import sqlite3
+    _device(connect)
+    _record(connect, "r1")
+    _worker(connect, FakeCore(sqlite3.OperationalError("no such column: x"))).verify_next()
+    assert _status(connect, "r1") == "FAILED"
+
+
+def test_requeue_retried_when_first_requeue_is_also_locked(connect, monkeypatch):
+    _device(connect)
+    _record(connect, "r1")
+    w = _worker(connect, FakeCore(_busy_error(), _result()))
+    original = OfflineRecordRepository.set_status
+    state = {"fail": True}
+
+    def flaky(self, record_id, status, *, expected=None):
+        if status == "QUEUED" and state["fail"]:
+            raise _busy_error()
+        return original(self, record_id, status, expected=expected)
+
+    monkeypatch.setattr(OfflineRecordRepository, "set_status", flaky)
+    w.verify_next()
+    assert _status(connect, "r1") == "RUNNING" and w._unrequeued == {"r1"}
+    w.verify_next()                                      # 아직 잠김: 그대로 기억한다
+    assert w._unrequeued == {"r1"}
+    state["fail"] = False
+    assert w.verify_next() is True                       # 먼저 되돌리고 다시 잡아 처리한다
+    assert w._unrequeued == set() and _status(connect, "r1") == "DONE"

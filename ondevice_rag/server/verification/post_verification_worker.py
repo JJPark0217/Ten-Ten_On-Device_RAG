@@ -29,6 +29,10 @@
   기반 장애에는 시도 상한을 두지 않는다(상한을 두면 서버가 멈춘 동안 정상 이력이 줄줄이 FAILED가 되어 잃는다).
 - 예상하지 못한 예외(빈 질문 같은 데이터 이상, 버그): FAILED로 두고 판정 행은 만들지 않으며 로그를 남긴다.
   FAILED는 다시 시도하지 않고 단말기에 전달하지 않는다. 관리 화면은 '검증 실패'로 따로 센다(일치율에서 뺀다).
+- DB 잠금 대기 초과(sqlite BUSY·LOCKED, 등록 워커 등 다른 쓰기가 잠금을 오래 쥔 경우): 일시적인 문제라 FAILED로 두지
+  않는다. 되돌려 QUEUED로 두고 기반 장애와 같이 백오프하며, 다음 건을 시도하지 않고 의심 횟수도 올리지 않는다.
+  되돌리기마저 잠금으로 실패하면 그 record_id를 기억해 두었다가 다음 처리 때 먼저 되돌린다(못 되돌린 채 서버가
+  멈추면 RUNNING으로 남아 다음 시작 때 되돌린다).
 - 질의 처리 풀이 바쁘면 busy_wait_s마다 다시 본다. 기다리는 동안에도 stop을 확인한다.
 
 post_verifications는 일반 INSERT로만 쓴다(INSERT OR REPLACE·VACUUM 금지). 전달 커서가 rowid라서다
@@ -54,6 +58,14 @@ logger = logging.getLogger(__name__)
 
 AnswerWithLevel = Callable[[str, int], QueryResult]   # ServerQueryService.answer_with_level(question, access_level)
 POISON_LIMIT = 3     # 앞 건이 이만큼 의심받으면(다음 건은 성공하는데 그 건만 서버 처리 실패) FAILED로 둔다
+_SQLITE_BUSY, _SQLITE_LOCKED = 5, 6
+
+
+def _is_db_busy(exc: BaseException) -> bool:
+    """다른 쓰기가 잠금을 쥐어 기다리다 포기한 오류인지(BUSY·LOCKED). device_routes._is_db_busy와 같은 판정."""
+    return isinstance(exc, sqlite3.OperationalError) and (
+        (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED)
+    )
 
 
 def _as_answer(text: str, model_id: str) -> GeneratedAnswer:
@@ -105,6 +117,7 @@ class _Outcome(enum.Enum):
     DONE = "DONE"              # 판정 저장
     RETRY = "RETRY"            # 서버 처리 실패로 QUEUED로 되돌림(백오프)
     FAILED = "FAILED"          # 예상 못 한 예외로 FAILED 처리
+    BUSY = "BUSY"              # DB 잠금 대기 초과로 QUEUED로 되돌림(기반 장애처럼 백오프, 다음 건 시도·의심 없음)
 
 
 class PostVerificationWorker:
@@ -141,6 +154,7 @@ class PostVerificationWorker:
         self._max_backoff_s = float(max_backoff_s)
         self._poison_limit = poison_limit
         self._suspicion: dict[str, int] = {}          # record_id → 의심 횟수(메모리만. 서버를 다시 시작하면 비어 처음부터 센다)
+        self._unrequeued: set[str] = set()            # 잠금 때문에 QUEUED로 되돌리지 못하고 RUNNING에 남은 record_id
         self._now = now if now is not None else (lambda: datetime.now(timezone.utc))
         self._backoff_s = self._failure_backoff_s     # 다음 서버 실패 때 쉴 시간
         self._failing = False                         # 연속 실패 중인지(warning을 처음 한 번만 남기려고)
@@ -172,7 +186,10 @@ class PostVerificationWorker:
         connection = self._db_connect()
         try:
             records = OfflineRecordRepository(connection)
+            self._requeue_leftovers(connection, records)
             outcome, first = self._attempt(connection, records, None)
+            if outcome is _Outcome.BUSY:
+                return _Outcome.RETRY           # 잠금은 이력 탓이 아니다. 다음 건으로 가르지 않고 백오프한다
             if outcome is not _Outcome.RETRY:
                 return outcome
             # 앞 건이 서버 처리에 실패했다. 그 건을 뺀 다음 건이 되는지 보아 앞 건의 문제인지 서버 문제인지 가른다
@@ -196,7 +213,10 @@ class PostVerificationWorker:
             return _Outcome.EMPTY, None
         try:
             outcome = self._process(connection, records, record)
-        except Exception:
+        except Exception as error:
+            if _is_db_busy(error):
+                self._requeue_busy(connection, records, record.record_id)
+                return _Outcome.BUSY, record.record_id
             logger.exception("사후 검증 중 예상하지 못한 오류로 FAILED 처리합니다: record_id=%s", record.record_id)
             self._mark_failed(connection, records, record.record_id)
             self._suspicion.pop(record.record_id, None)
@@ -261,6 +281,33 @@ class PostVerificationWorker:
             )
             return record.access_level_at_query
         return int(row[0])
+
+    def _requeue_busy(self, connection: sqlite3.Connection, records: OfflineRecordRepository, record_id: str) -> None:
+        """잠금 때문에 처리하지 못한 건을 QUEUED로 되돌린다. 이것도 실패하면 기억해 두었다가 다음 처리 때 되돌린다."""
+        logger.warning("DB 잠금 대기를 넘겨 사후 검증을 미룹니다(검증 실패로 두지 않음): record_id=%s", record_id)
+        try:
+            connection.rollback()
+            records.set_status(record_id, "QUEUED", expected="RUNNING")
+            connection.commit()
+        except Exception:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            self._unrequeued.add(record_id)
+            logger.warning("QUEUED로 되돌리지 못해 다음 처리 때 다시 되돌립니다: record_id=%s", record_id, exc_info=True)
+
+    def _requeue_leftovers(self, connection: sqlite3.Connection, records: OfflineRecordRepository) -> None:
+        """앞서 잠금 때문에 되돌리지 못한 건을 QUEUED로 되돌린다. 또 실패하면 다음에 다시 한다."""
+        for record_id in list(self._unrequeued):
+            try:
+                records.set_status(record_id, "QUEUED", expected="RUNNING")
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                logger.debug("아직 QUEUED로 되돌리지 못했습니다: record_id=%s", record_id, exc_info=True)
+                continue
+            self._unrequeued.discard(record_id)
 
     @staticmethod
     def _mark_failed(connection: sqlite3.Connection, records: OfflineRecordRepository, record_id: str) -> None:

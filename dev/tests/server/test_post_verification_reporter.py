@@ -312,13 +312,15 @@ def test_visible_sources_are_sent(conn, reporter):
     assert [s.doc_name for s in result.server_sources] == ["공개", "중간"]
 
 
-@pytest.mark.parametrize("case", ["downgraded", "deleted", "deleting"])
+@pytest.mark.parametrize("case", ["downgraded", "deleted", "deleting", "processing"])
 def test_hidden_when_source_not_visible_and_counted_delivered(conn, reporter, service, case):
     _doc(conn, "공개", level=1)
     if case == "downgraded":
         _doc(conn, "비밀", level=3)
     elif case == "deleting":
         _doc(conn, "비밀", level=1, status="DELETING")
+    elif case == "processing":     # 지웠다가 같은 이름·버전으로 다시 올리는 중
+        _doc(conn, "비밀", level=1, status="PROCESSING")
     rid, _ = _verdict(conn, Verdict.MATCH, sources=[_src("공개"), _src("비밀", no=2)])
     page = reporter.results_for(_identity(level=2), None)
     result = page.results[0]

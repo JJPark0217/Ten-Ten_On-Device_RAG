@@ -28,7 +28,7 @@ summarize의 기간(2026-11-24 결정): offline_records.asked_at(질문 시각) 
 
 권한 재확인(12장 34번, 2026-11-15 결정 ①, 세부는 2026-11-24 결정):
     전달할 때 서버 근거(server_sources)마다 (doc_name, version)으로 documents를 찾는다. 하나라도 ① 등급이 단말기의 현재
-    access_level보다 높거나 ② 문서 행이 없거나(삭제됨) ③ DELETING이면, 판정(verdict·verified_at)은 그대로 보내고
+    access_level보다 높거나 ② 문서 행이 없거나(삭제됨) ③ 등록 완료(REGISTERED)가 아니면(DELETING·PROCESSING), 판정(verdict·verified_at)은 그대로 보내고
     server_answer=None, server_sources=[]로 비운다(숨김). 숨긴 것도 전달된 것으로 센다(results_ready가 되풀이되지 않게).
     응답 필드는 더하지 않는다. 단말기는 'MATCH·MISMATCH·NEW_ANSWER인데 server_answer가 None'을 숨김으로 본다.
     하향 전에 단말기가 이미 받은 수신함·이력은 이 규칙으로 지워지지 않는다(알려진 한계).
@@ -277,4 +277,6 @@ class PostVerificationReporter:
         if row is None:                        # 삭제된 문서
             return False
         level, status = int(row[0]), str(row[1])
-        return status != "DELETING" and level <= access_level
+        # 등록 완료(REGISTERED)만 보인다. DELETING은 삭제 중, PROCESSING은 지웠다가 같은 이름·버전으로 다시 올리는
+        # 중이라 서버 답변이 가리킨 내용과 같다고 볼 수 없다(검색 범위와 같은 기준)
+        return status == "REGISTERED" and level <= access_level
