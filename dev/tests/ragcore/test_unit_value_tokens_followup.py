@@ -261,3 +261,25 @@ def test_loose_추출은_영문자_바로_뒤_값도_읽되_배터리_규격은_
     assert [(t.unit, t.low) for t in extract_unit_tokens("PLC24V", loose=True)] == [("V", 24.0)]
     assert [(t.unit, t.low) for t in extract_unit_tokens("K3A 차단기", loose=True)] == [("A", 3.0)]
     assert extract_unit_tokens("2S1P 배터리", loose=True) == ()
+
+
+@pytest.mark.parametrize("text", [
+    "300 kPa 이상이면 정지", "10 V 이하가 되면 교체", "30분 이상 지속되면", "200 V 미만일 때", "90 ℃ 초과하면",
+    "80 ℃ 이상 시 경보", "5분 이내면", "60 ℃ 이상인 경우", "20 ℃ 이하로 떨어지면", "10분 이상 경과되면",
+    "80 ℃ 이상일 시", "300 kPa 이상이 되는 경우", "80 ℃ 이상으로 상승 시", "80 ℃ 이상 상승 시", "20 ℃ 이하로 떨어질 경우",
+    "300 kPa 이상이라면", "80 ℃ 이상 도달 시", "30분 이상 유지되면", "30분 이상 지속 시", "60 ℃ 이하이면 안 된다",
+])
+def test_조건_어미가_붙은_경계_낱말은_경계가_아니다(text):
+    token = one(text)
+    assert token.bound == ""
+    assert not token.is_range
+
+
+@pytest.mark.parametrize(("text", "bound"), [
+    ("300 kPa 이하로 유지", "le"), ("최소 30분 이상 건조", "ge"), ("5분 이내에 재시작", "le"),
+    ("30분 이상이면서 조용해야 한다", "ge"), ("10분 이상 시작 전 대기", "ge"), ("100 V 이상 시험 전압", "ge"),
+    ("12 V 이상이면 정상이다", "ge"), ("0.5 MPa 이하이면 합격", "le"), ("30초 이내이면 정상", "le"),
+    ("10분 이상 하면 된다", "ge"), ("12 V 이상이면 충분하다", "ge"), ("5 V 이상이면 문제없다", "ge"),
+])
+def test_조건이_아닌_경계_낱말은_경계로_남는다(text, bound):
+    assert extract_unit_tokens(text)[0].bound == bound
