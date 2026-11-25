@@ -17,14 +17,24 @@
   같은 항목·단위의 모든 값과 비교한다. 근거에 같은 항목·단위가 없으면 비교할 수 없으므로 모순으로 보지 않는다
   (근거에 없는 항목의 수치까지 막을지는 팀이 정한다).
 - 근거의 범위('100~150 kPa', '이상…이하')는 양 끝 사이의 값이면 일치로 본다.
-- 허용 오차는 상대 1%다(4.7·4.9절의 수치 비교와 같은 기준). 질문에 나온 값은 모순에서 뺀다("350 kPa인데 괜찮나요?"에
-  "350 kPa는 한계를 넘습니다"라고 답하는 것은 정당하다).
+- 허용 오차는 상대 1%다(4.7·4.9절의 수치 비교와 같은 기준).
+- 질문에 나온 값을 되짚는 답(ISS-202): 되짚은 값이 근거로 뒷받침되면 맞는 답이다. 뒷받침되지 않는데도 질문 값을 그대로
+  받아 주는 답('근거 500시간, 질문 1000시간마다 되나요?'에 '네, 1000시간마다 됩니다')은 모순이다. 다만 ① 근거에 비교할
+  같은 단위 값이 없거나 ② 답에 근거로 뒷받침되는 같은 단위의 다른 값이 함께 있거나 ③ 되짚은 값이 있는 문장에 평가하는
+  말(넘·초과·미만·벗어·보다 높/낮/긴/짧/큰/작은·다릅·아닙니다·아니라·틀립·안 되·않·아니요·아니오)이 있으면 질문 값 되짚기로 보고
+  뺀다("350 kPa인데 괜찮나요?"에 "350 kPa는 한계를 넘습니다"라고 답하는 것은 정당하다).
 - 규칙 T(값 대조): 위 항목 비교는 이름 없는 수치('30초 기다린 뒤', '500시간마다')와 근거에 항목이 없는 수치를 보지 못한다.
   그래서 항목 비교 뒤에 '숫자+단위' 토큰(unit_value_tokens)으로 한 번 더 본다. 답변 토큰은 (i) 근거에 같은 통일 단위의 토큰이
   있고 값이 상대 1% 안이거나 근거 구간 안이면, (ii) 토큰의 원래 숫자가 근거에 단위 없이 나오면(표 머리에만 단위가 있는 경우)
   뒷받침된 것이고, 둘 다 아니면 모순이다. 항목 이름이 아니라 값으로 대조하므로 근거에 같은 단위 값이 없어도 값이 근거
   어디에도 없으면 모순이다. (ii)에서 근거의 단위 토큰에 속한 숫자는 세지 않는다('1시간 30분'의 1로 '1시간'을 통과시키지 않는다).
-  질문에 나온 값은 뺀다. T의 모순은 term이 빈 문자열이다.
+  질문에 나온 값은 위 규칙으로 뺀다. T의 모순은 term이 빈 문자열이다.
+  근거의 말로 쓴 구간('30초 이상 60초 이하', '30초에서 60초 사이')은 구간 토큰 하나로 본다(ISS-201). 근거의 한쪽 경계('최소
+  30분 이상', '5분 이내')는 근거에 같은 단위의 점·구간 토큰이 하나도 없을 때만 그 경계 쪽 값을 뒷받침한다(있으면 경계가
+  다른 항목의 값까지 덮어 틀린 값을 통과시키므로 점으로만 대조한다). 같은 단위의 경계가 여럿이면 모두 만족해야 한다('60 ℃
+  이상'·'80 ℃ 이하'에 100 ℃는 모순. 서로 다른 항목의 경계가 섞이면 맞는 답도 모순이 될 수 있는 보수 방향). 열린 끝(초과·
+  미만)도 포함으로 본다. 항목 비교에서는 같은 항목의 근거 값이 모두 한쪽 경계의 끝값일 때('운전 압력은 300 kPa 이하로
+  유지한다') 답의 값이 그 경계들 모두의 안쪽이면 통과다.
 """
 from __future__ import annotations
 
@@ -45,6 +55,9 @@ _CITATION = re.compile(r"\[(\d+)\]")
 _LIST_MARKER = re.compile(r"^\s*(?:\d{1,2}[.)]|[-*•●▪])\s+")
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
 _LEADING_CITATIONS = re.compile(r"^(?:\s*\[\d+\])+")
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+|\n")
+_JUDGING_WORDS = re.compile(
+    r"넘|초과|미만|벗어|보다\s*(?:높|낮|길|깁|긴|짧|크|큽|큰|작|적|많)|다릅|아닙니다|아니라|틀립|안\s*되|안됩|않|아니요|아니오")
 _REL_TOL = 1e-6
 CONTRADICTION_TOL = 0.01      # 수치 모순의 상대 허용 오차(4.7·4.9절과 같은 1%)
 
@@ -150,24 +163,38 @@ class GroundingChecker:
             return [], []
         asked = [(fact.value, fact.unit) for fact in
                  extract(unicodedata.normalize("NFC", question or ""), facts.measurement_targets)] if question else []
+        bounds = [(token.unit, token.low, token.bound) for chunk in evidence
+                  for token in extract_unit_tokens(unicodedata.normalize("NFC", chunk.text or "")) if token.bound]
         found: list[NumericContradiction] = []
         passed: list[tuple[str, float]] = []
+        echoed: list[tuple[object, tuple[float, ...]]] = []     # 질문 값을 되짚었지만 근거와 어긋난 것(구제 여부는 뒤에서 가린다)
         for fact in facts.numeric_facts:
-            if any(unit == fact.unit and math.isclose(value, fact.value, rel_tol=_REL_TOL, abs_tol=1e-9)
-                   for value, unit in asked):
-                passed.append((fact.unit, fact.value))
-                continue                      # 질문이 말한 값을 되짚는 답
             same = [e for e in evidence_facts if e.term == fact.term and e.unit == fact.unit]
             same_context = [e for e in same if e.context == fact.context]
             candidates = same_context or same
+            asked_it = any(unit == fact.unit and math.isclose(value, fact.value, rel_tol=_REL_TOL, abs_tol=1e-9)
+                           for value, unit in asked)
             if not candidates:
+                if asked_it:
+                    passed.append((fact.unit, fact.value))
                 continue                      # 비교할 근거 수치가 없다
-            if not any(lo <= fact.value <= hi for lo, hi in _intervals(candidates)):
+            if (any(lo <= fact.value <= hi for lo, hi in _intervals(candidates))
+                    or _bound_supports(fact, candidates, bounds)):
+                passed.append((fact.unit, fact.value))
+            elif asked_it:
+                echoed.append((fact, tuple(sorted({e.value for e in candidates}))))
+            else:
                 found.append(NumericContradiction(
                     term=fact.term, unit=fact.unit, answer_value=fact.value,
                     evidence_values=tuple(sorted({e.value for e in candidates}))))
+        for fact, values in echoed:
+            if (any(unit == fact.unit and not math.isclose(value, fact.value, rel_tol=_REL_TOL, abs_tol=1e-9)
+                    for unit, value in passed)
+                    or _judged_near(text, fact.unit, fact.value)):
+                passed.append((fact.unit, fact.value))     # 근거 값도 함께 말했거나 질문 값을 평가하는 말이 있다
             else:
-                passed.append((fact.unit, fact.value))
+                found.append(NumericContradiction(term=fact.term, unit=fact.unit, answer_value=fact.value,
+                                                  evidence_values=values))
         return found, passed
 
     @staticmethod
@@ -179,28 +206,52 @@ class GroundingChecker:
         if not answer_tokens or not any((chunk.text or "").strip() for chunk in evidence):
             return []
         evidence_tokens: list = []
+        evidence_loose: list = []          # 영문자 바로 뒤의 값('PLC24V'). 뒷받침에만 쓰고 점·경계 분류에는 넣지 않는다
         evidence_bare: list[float] = []
         for chunk in evidence:
             chunk_text = unicodedata.normalize("NFC", chunk.text or "")
             tokens = extract_unit_tokens(chunk_text)
             evidence_tokens.extend(tokens)
+            # 엄격 추출이 이미 읽은 자리와 겹치는 것은 뺀다
+            evidence_loose.extend(
+                t for t in extract_unit_tokens(chunk_text, loose=True)
+                if not any(t.start < s.end and s.start < t.end for s in tokens))
             evidence_bare.extend(bare_numbers(chunk_text, tokens))
         asked = extract_unit_tokens(unicodedata.normalize("NFC", question or "")) if question else ()
         found: list[NumericContradiction] = []
         seen = [(c.unit, c.answer_value) for c in already]
+
+        def supported(candidate, same_unit) -> bool:
+            # 근거의 점·구간과 한쪽 경계의 끝값('최대 30분'의 30분)은 값 그대로 뒷받침한다. 답이 근거의 경계 끝값을 되풀이하는
+            # 경우가 흔하다('350 kPa 이상이면 정지한다' → '350 kPa 이상이면 정지합니다')
+            # 영문자에 붙어 쓴 근거 값('PLC24V')은 답이 띄워 쓸 때 뒷받침만 하고, 아래의 점·경계 분류에는 들어가지 않는다
+            loose_same = [e for e in evidence_loose if e.unit == candidate.unit]
+            if any(covers(e, candidate, CONTRADICTION_TOL) for e in (*same_unit, *loose_same)):
+                return True
+            # 경계의 뜻은 근거에 같은 단위의 점·구간이 없을 때만 쓴다(경계가 다른 항목의 값까지 덮어 틀린 값을 통과시킨다). 점이
+            # 하나라도 있으면 모두 만족해야 하는 아래 조건이 그 점을 덮는 값만 통과시키는데, 그런 값은 위에서 이미 돌아갔다.
+            # 경계만 있으면 모두 만족해야 한다('60 ℃ 이상'·'80 ℃ 이하'에 100 ℃는 모순). 하나만 보면 범위 밖 값이 통과한다
+            return bool(same_unit) and all(covers(e, candidate, CONTRADICTION_TOL, use_bound=True) for e in same_unit)
+
         for token in answer_tokens:
-            if any(unit == token.unit and not token.is_range and close(value, token.low, _REL_TOL)
-                   for unit, value in checked):
-                continue                      # 항목 비교가 이미 맞다고 본 값(근거의 '이상…이하' 범위 등)
-            if any(asked_token.unit == token.unit and covers(asked_token, token, CONTRADICTION_TOL)
-                   and covers(token, asked_token, CONTRADICTION_TOL) for asked_token in asked):
-                continue                      # 질문이 말한 값을 되짚는 답
+            if (any(unit == token.unit and close(value, token.low, _REL_TOL) for unit, value in checked)
+                    and any(unit == token.unit and close(value, token.high, _REL_TOL) for unit, value in checked)):
+                continue                      # 항목 비교가 이미 맞다고 본 값(근거의 '이상…이하' 범위 등. 구간이면 두 끝 모두)
             same_unit = [e for e in evidence_tokens if e.unit == token.unit]
-            if any(covers(e, token, CONTRADICTION_TOL) for e in same_unit):
+            if supported(token, same_unit):
                 continue                      # (i) 근거의 같은 단위 값·구간 안
             if all(any(close(number, bare, CONTRADICTION_TOL) for bare in evidence_bare)
                    for number in token.numbers):
                 continue                      # (ii) 표 머리에만 단위가 있는 값
+            if any(asked_token.unit == token.unit and covers(asked_token, token, CONTRADICTION_TOL)
+                   and covers(token, asked_token, CONTRADICTION_TOL) for asked_token in asked):
+                # 질문 값을 그대로 받아 준 답. 비교할 근거 값이 없거나, 근거로 뒷받침되는 다른 값을 함께 말했거나,
+                # 그 문장이 값을 평가하면 되짚기로 보고 뺀다(모듈 머리말)
+                if (not same_unit
+                        or any(other is not token and other.unit == token.unit and supported(other, same_unit)
+                               for other in answer_tokens)
+                        or _judged_near(text, token.unit, token.low, answer_tokens=answer_tokens)):
+                    continue
             key = (token.unit, token.low)
             if any(unit == key[0] and close(value, key[1], CONTRADICTION_TOL) for unit, value in seen):
                 continue                      # 같은 (단위, 값)은 한 번만
@@ -209,6 +260,43 @@ class GroundingChecker:
             found.append(NumericContradiction(term="", unit=token.unit, answer_value=token.low,
                                               evidence_values=tuple(values)))
         return found
+
+
+def _bound_supports(fact, candidates, bounds) -> bool:
+    """항목 비교: 같은 항목의 근거 값이 모두 한쪽 경계('300 kPa 이하', '최소 10분 이상')의 끝값이고, 답의 값이 그 경계
+    쪽에 있으면 뒷받침된 것이다. 같은 항목에 점 값이 하나라도 섞여 있으면 경계로 보지 않는다(규칙 T와 같은 보수 방향).
+    같은 항목의 경계가 여럿이면 모두 만족해야 한다('60 ℃ 이상'·'80 ℃ 이하'에 100 ℃는 모순)."""
+    own = [b for b in bounds if b[0] == fact.unit]
+    if not own:
+        return False
+    matched = [[b for b in own if close(e.value, b[1], _REL_TOL)] for e in candidates]
+    if not all(matched):
+        return False
+
+    def inside(kind: str, low: float) -> bool:
+        if kind == "ge":
+            return fact.value >= low - abs(low) * CONTRADICTION_TOL - 1e-9
+        return fact.value <= low + abs(low) * CONTRADICTION_TOL + 1e-9
+
+    return all(any(inside(kind, low) for _, low, kind in group) for group in matched)
+
+
+def _judged_near(text: str, unit: str, value: float, *, answer_tokens=None) -> bool:
+    """답에서 (unit, value) 값이 나온 문장 가운데 하나라도 값을 평가하는 말(_JUDGING_WORDS)을 담고 있는가."""
+    tokens = answer_tokens if answer_tokens is not None else extract_unit_tokens(text)
+    for token in tokens:
+        if token.unit != unit or not close(token.low, value, _REL_TOL):
+            continue
+        lo, hi = 0, len(text)
+        for brk in _SENTENCE_BREAK.finditer(text):
+            if brk.end() <= token.start:
+                lo = brk.end()
+            elif brk.start() >= token.end:
+                hi = brk.start()
+                break
+        if _JUDGING_WORDS.search(text[lo:hi]):
+            return True
+    return False
 
 
 def _intervals(candidates) -> list[tuple[float, float]]:
