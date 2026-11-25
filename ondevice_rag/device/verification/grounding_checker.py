@@ -31,8 +31,10 @@
   질문에 나온 값은 위 규칙으로 뺀다. T의 모순은 term이 빈 문자열이다.
   근거의 말로 쓴 구간('30초 이상 60초 이하', '30초에서 60초 사이')은 구간 토큰 하나로 본다(ISS-201). 근거의 한쪽 경계('최소
   30분 이상', '5분 이내')는 근거에 같은 단위의 점·구간 토큰이 하나도 없을 때만 그 경계 쪽 값을 뒷받침한다(있으면 경계가
-  다른 항목의 값까지 덮어 틀린 값을 통과시키므로 점으로만 대조한다). 열린 끝(초과·미만)도 포함으로 본다. 항목 비교에서는
-  같은 항목의 근거 값이 모두 한쪽 경계의 끝값일 때('운전 압력은 300 kPa 이하로 유지한다') 답의 값이 그 경계 쪽이면 통과다.
+  다른 항목의 값까지 덮어 틀린 값을 통과시키므로 점으로만 대조한다). 같은 단위의 경계가 여럿이면 모두 만족해야 한다('60 ℃
+  이상'·'80 ℃ 이하'에 100 ℃는 모순. 서로 다른 항목의 경계가 섞이면 맞는 답도 모순이 될 수 있는 보수 방향). 열린 끝(초과·
+  미만)도 포함으로 본다. 항목 비교에서는 같은 항목의 근거 값이 모두 한쪽 경계의 끝값일 때('운전 압력은 300 kPa 이하로
+  유지한다') 답의 값이 그 경계들 모두의 안쪽이면 통과다.
 """
 from __future__ import annotations
 
@@ -219,7 +221,8 @@ class GroundingChecker:
             points = [e for e in same_unit if not e.bound]
             if points:
                 return any(covers(e, candidate, CONTRADICTION_TOL) for e in points)
-            return any(covers(e, candidate, CONTRADICTION_TOL, use_bound=True) for e in same_unit)
+            # 경계만 있으면 모두 만족해야 한다('60 ℃ 이상'·'80 ℃ 이하'에 100 ℃는 모순). 하나만 보면 범위 밖 값이 통과한다
+            return bool(same_unit) and all(covers(e, candidate, CONTRADICTION_TOL, use_bound=True) for e in same_unit)
 
         for token in answer_tokens:
             if (any(unit == token.unit and close(value, token.low, _REL_TOL) for unit, value in checked)
@@ -252,20 +255,21 @@ class GroundingChecker:
 
 def _bound_supports(fact, candidates, bounds) -> bool:
     """항목 비교: 같은 항목의 근거 값이 모두 한쪽 경계('300 kPa 이하', '최소 10분 이상')의 끝값이고, 답의 값이 그 경계
-    쪽에 있으면 뒷받침된 것이다. 같은 항목에 점 값이 하나라도 섞여 있으면 경계로 보지 않는다(규칙 T와 같은 보수 방향)."""
+    쪽에 있으면 뒷받침된 것이다. 같은 항목에 점 값이 하나라도 섞여 있으면 경계로 보지 않는다(규칙 T와 같은 보수 방향).
+    같은 항목의 경계가 여럿이면 모두 만족해야 한다('60 ℃ 이상'·'80 ℃ 이하'에 100 ℃는 모순)."""
     own = [b for b in bounds if b[0] == fact.unit]
     if not own:
         return False
     matched = [[b for b in own if close(e.value, b[1], _REL_TOL)] for e in candidates]
     if not all(matched):
         return False
-    for group in matched:
-        for _, low, kind in group:
-            if kind == "ge" and fact.value >= low - abs(low) * CONTRADICTION_TOL - 1e-9:
-                return True
-            if kind == "le" and fact.value <= low + abs(low) * CONTRADICTION_TOL + 1e-9:
-                return True
-    return False
+
+    def inside(kind: str, low: float) -> bool:
+        if kind == "ge":
+            return fact.value >= low - abs(low) * CONTRADICTION_TOL - 1e-9
+        return fact.value <= low + abs(low) * CONTRADICTION_TOL + 1e-9
+
+    return all(any(inside(kind, low) for _, low, kind in group) for group in matched)
 
 
 def _judged_near(text: str, unit: str, value: float, *, answer_tokens=None) -> bool:

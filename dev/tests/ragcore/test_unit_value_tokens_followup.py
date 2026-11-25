@@ -225,3 +225,21 @@ def test_단위_목록에서_초_분_항목을_못_찾으면_경고하고_규칙
         importlib.reload(uvt)
     assert uvt._RULES_DISABLED is False
     assert uvt.extract_unit_tokens("30초")
+
+
+# ---------------------------------------------------------------- 한글 바로 뒤 숫자 + 한 글자 영문 단위는 이름이다(#92 검토)
+
+@pytest.mark.parametrize("text", ["펌프1A가 정지하면", "모터2V 점검", "버전2s로 갱신", "펌프1A~2A 계열", "2호기3h 운전"])
+def test_한글_바로_뒤_숫자에_한_글자_영문_단위가_붙으면_뽑지_않는다(text):
+    assert extract_unit_tokens(text) == ()
+
+
+@pytest.mark.parametrize(("text", "unit", "value"), [
+    ("압력10kPa", "kPa", 10.0),        # 여러 글자 단위는 한글 뒤에서도 잡는다
+    ("1시간30분마다", "초", 5400.0),    # ISS-203: 붙여 쓴 복합 시간
+    ("대기10분", "초", 600.0),         # 한글 단위
+    ("펌프 1A 전류", "A", 1.0),        # 띄어 쓰면 전과 같이 단위다
+])
+def test_한글_뒤에서도_여러_글자_단위와_한글_단위는_잡는다(text, unit, value):
+    tokens = extract_unit_tokens(text)
+    assert [(t.unit, t.low) for t in tokens] == [(unit, value)]

@@ -5,6 +5,7 @@
 - 단위: 수치 추출기의 단위 전부에 시간(시간·hour·hr·h)을 더했다. 시간은 초로(×3600), 분은 초로(×60) 통일하고
   나머지 단위는 NumericFactExtractor.normalize로 통일한다(bar→kPa 등). 추출기 쪽은 건드리지 않고 호출만 한다.
 - 오탐 막기: 숫자 앞은 한글 음절을 뺀 글자·숫자·밑줄과 소수점이 아니어야 하고('압력10kPa'·'1시간30분'의 뒤 조각은 잡는다),
+  한글 바로 뒤 숫자에 한 글자 영문 단위가 붙은 것('펌프1A'·'모터2V'·'버전2s')은 장비·버전 이름이라 뽑지 않는다.
   단위 뒤 `(?![A-Za-z])`. 한글 단위는 '60 초과', '초기', '3분기', '분석', '분리',
   '분해', '5분의 1'을 단위로 보지 않는다.
 - 복합 표기: '1시간 30분'·'2분 10초'·'1시간 반'은 토큰 하나(5400초 등)로 합치고 부분 값은 따로 뽑지 않는다.
@@ -120,6 +121,17 @@ def _unify(value: float, unit: str) -> tuple[float, str]:
     return _NORMALIZER.normalize(value, unit)
 
 
+def _named_code(text: str, start: int, m: re.Match) -> bool:
+    """한글 바로 뒤의 숫자에 한 글자 영문 단위(s·h·V·A)가 붙은 것('펌프1A', '모터2V', '버전2s')은 장비·버전 이름이다.
+
+    ISS-203으로 한글 바로 뒤의 숫자도 받게 되면서('1시간30분'의 뒤 조각, '압력10kPa') 이런 이름까지 단위값으로 잡혀
+    맞는 답이 모순이 됐다. 한 글자 영문 단위만 빼므로 한글 단위('30분')와 여러 글자 단위('10kPa')는 그대로 잡는다."""
+    if start == 0 or not "가" <= text[start - 1] <= "힣":
+        return False
+    unit = next(u for u in (m.group("au1"), m.group("bu"), m.group("du"), m.group("cu")) if u is not None)
+    return len(unit) == 1 and unit.isascii() and unit.isalpha()
+
+
 def _primitives(text: str) -> list[tuple[UnitToken, str]]:
     clocks = [m.span() for m in _CLOCK.finditer(text)]
     found: list[tuple[UnitToken, str]] = []
@@ -131,6 +143,9 @@ def _primitives(text: str) -> list[tuple[UnitToken, str]]:
         start = m.start()
         if any(lo <= start < hi for lo, hi in clocks):
             pos = max(m.end(), start + 1)
+            continue
+        if _named_code(text, start, m):
+            pos = m.end()
             continue
         if m.group("a1") is not None:
             n1, u1, n2, u2 = m.group("a1"), m.group("au1"), m.group("a2"), m.group("au2")

@@ -183,3 +183,33 @@ def test_항목_비교_다른_항목의_같은_값이_통과해도_구제가_아
     evidence = "토출 압력은 500 kPa이고 흡입 압력은 300 kPa이다."
     answer = "토출 압력은 500 kPa이고 흡입 압력은 500 kPa입니다 [1]."
     assert contradictions(evidence, answer, "흡입 압력을 500 kPa로 해도 되나요?")
+
+
+# ---------------------------------------------------------------- 같은 단위의 경계가 여럿이면 모두 만족해야 한다(#92 검토)
+
+TWO_BOUNDS = "운전 온도는 60 ℃ 이상이어야 한다. 운전 온도는 80 ℃ 이하로 유지한다."
+
+
+def test_두_경계_밖의_값은_모순이다():
+    assert contradictions(TWO_BOUNDS, "운전 온도는 100 ℃입니다 [1].") != ()
+    assert contradictions(TWO_BOUNDS, "운전 온도는 40 ℃입니다 [1].") != ()
+
+
+def test_두_경계_안의_값은_모순이_아니다():
+    assert contradictions(TWO_BOUNDS, "운전 온도는 70 ℃입니다 [1].") == ()
+    assert contradictions(TWO_BOUNDS, "60 ℃에서 80 ℃ 사이로 운전합니다 [1].") == ()
+
+
+def test_이름_없는_값도_두_경계를_모두_본다():
+    evidence = "최소 10분 이상 기다린다. 전체 대기는 30분 이내로 한다."
+    assert contradictions(evidence, "40분 기다립니다 [1].") != ()
+    assert contradictions(evidence, "20분 기다립니다 [1].") == ()
+
+
+def test_알려진_한계_서로_다른_항목의_경계가_섞이면_맞는_답도_모순이다():
+    # 설계서 6.4절 한계. 틀린 값을 통과시키지 않는 쪽을 골랐다. 항목별로 경계를 나누게 되면 이 시험을 뒤집는다
+    assert contradictions("예열은 최소 10분 이상, 냉각은 5분 이내이다.", "예열은 20분입니다 [1].") != ()
+
+
+def test_한글_뒤_장비_이름은_단위값으로_대조하지_않는다():
+    assert contradictions("1번 펌프 A계열을 정지한다. 대기 시간은 10분이다.", "펌프1A를 정지하고 10분 기다립니다 [1].") == ()
