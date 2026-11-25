@@ -1,0 +1,178 @@
+"""숫자+단위 토큰 추출 후속 시험 (ISS-201~205): 말로 쓴 구간, 한쪽 경계, covers(use_bound), 붙여 쓴 복합 시간, 규칙 비활성."""
+from __future__ import annotations
+
+import importlib
+import warnings
+
+import pytest
+
+from ondevice_rag.ragcore.safe import numeric_fact_extractor
+from ondevice_rag.ragcore.verification import unit_value_tokens as uvt
+from ondevice_rag.ragcore.verification.unit_value_tokens import covers, extract_unit_tokens
+
+
+def values(text):
+    return [(t.unit, t.low, t.high) for t in extract_unit_tokens(text)]
+
+
+def one(text):
+    tokens = extract_unit_tokens(text)
+    assert len(tokens) == 1, tokens
+    return tokens[0]
+
+
+# ---------------------------------------------------------------- 말로 쓴 구간
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("대기 시간은 30초 이상 60초 이하이다.", [("초", 30, 60)]),
+    ("운전 압력은 100 kPa 이상 150 kPa 이하이다.", [("kPa", 100, 150)]),
+    ("30초에서 60초 사이", [("초", 30, 60)]),
+    ("30초부터 60초까지", [("초", 30, 60)]),
+    ("30에서 60초 사이", [("초", 30, 60)]),
+    ("30초 이상 60초 이내", [("초", 30, 60)]),
+    ("30초 이상 60초 미만", [("초", 30, 60)]),
+])
+def test_말로_쓴_구간은_구간_토큰_하나(text, expected):
+    assert values(text) == expected
+    assert one(text).bound == ""
+
+
+def test_구간_토큰은_둘째_토큰_뒤의_이하까지_위치에_포함한다():
+    text = "대기 시간은 30초 이상 60초 이하이다."
+    token = one(text)
+    assert text[token.start:token.end] == "30초 이상 60초 이하"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("단계 2에서 30초 기다린다", [("초", 30, 30)]),
+    ("30초 이상 5 kPa 이하", [("초", 30, 30), ("kPa", 5, 5)]),                  # 서로 다른 단위
+    ("30초 이상 그리고 나서 60초 이하", [("초", 30, 30), ("초", 60, 60)]),        # 사이에 다른 말
+])
+def test_합치지_않는_경우(text, expected):
+    assert values(text) == expected
+
+
+def test_단계_번호_뒤의_에서는_구간이_아니다():
+    token = one("단계 2에서 30초 기다린다")
+    assert (token.low, token.high, token.bound) == (30, 30, "")
+
+
+def test_다른_항목의_경계_둘은_구간으로_합치지_않는다():
+    tokens = extract_unit_tokens("흡입 압력 100 kPa 이상, 토출 압력 150 kPa 이하")
+    assert [(t.low, t.high, t.bound) for t in tokens] == [(100, 100, "ge"), (150, 150, "le")]
+
+
+# ---------------------------------------------------------------- 한쪽 경계
+
+def test_최소_이상은_ge_초단위():
+    token = one("최소 30분 이상")
+    assert (token.bound, token.low, token.high) == ("ge", 1800, 1800)
+
+
+def test_이내는_le():
+    token = one("5분 이내")
+    assert (token.bound, token.low, token.high) == ("le", 300, 300)
+
+
+def test_최대는_le():
+    token = one("최대 5분")
+    assert (token.bound, token.high) == ("le", 300)
+
+
+def test_이상_유무는_경계가_아니다():
+    token = one("30초 이상 유무")
+    assert token.bound == ""
+    assert token.low == 30
+
+
+def test_토큰_위치는_뒤쪽_경계_낱말을_포함한다():
+    text = "최소 30분 이상"
+    token = one(text)
+    assert text[token.start:token.end] == "30분 이상"
+    text2 = "5분 이내"
+    token2 = one(text2)
+    assert text2[token2.start:token2.end] == "5분 이내"
+
+
+def test_앞쪽_경계_낱말_최소는_위치에_포함되지_않는다():
+    # 현재 구현: 최소·최대는 bound만 정하고 start/end에는 넣지 않는다.
+    text = "최대 5분"
+    token = one(text)
+    assert text[token.start:token.end] == "5분"
+
+
+# ---------------------------------------------------------------- covers
+
+def test_covers_기본은_경계도_점으로_본다():
+    ge = one("최소 30분 이상")
+    le = one("5분 이내")
+    assert not covers(ge, one("1시간"), 0.01)
+    assert covers(ge, one("30분"), 0.01)
+    assert not covers(le, one("3분"), 0.01)
+    assert covers(le, one("5분"), 0.01)
+
+
+def test_covers_use_bound에서_ge는_큰_값을_덮는다():
+    ge = one("최소 30분 이상")
+    assert covers(ge, one("1시간"), 0.01, use_bound=True)
+    assert covers(ge, one("30분"), 0.01, use_bound=True)
+    assert not covers(ge, one("10분"), 0.01, use_bound=True)
+
+
+def test_covers_use_bound에서_le는_작은_값을_덮는다():
+    le = one("5분 이내")
+    assert covers(le, one("3분"), 0.01, use_bound=True)
+    assert covers(le, one("5분"), 0.01, use_bound=True)
+    assert not covers(le, one("10분"), 0.01, use_bound=True)
+
+
+def test_covers_구간은_use_bound와_무관하게_양끝을_본다():
+    rng = one("30초 이상 60초 이하")
+    for flag in (False, True):
+        assert covers(rng, one("45초"), 0.01, use_bound=flag)
+        assert not covers(rng, one("90초"), 0.01, use_bound=flag)
+
+
+# ---------------------------------------------------------------- 붙여 쓴 복합 시간·오탐
+
+def test_붙여_쓴_복합_시간():
+    token = one("1시간30분마다")
+    assert (token.low, token.high, token.compound) == (5400, 5400, True)
+    token = one("2분10초")
+    assert (token.low, token.compound) == (130, True)
+
+
+def test_한글_뒤_숫자는_토큰이_된다():
+    token = one("압력10kPa")
+    assert (token.unit, token.low) == ("kPa", 10)
+
+
+@pytest.mark.parametrize("text", ["3분기", "초기 설정", "1 a", "오후3시30분"])
+def test_토큰이_없어야_하는_문장(text):
+    assert extract_unit_tokens(text) == ()
+
+
+# ---------------------------------------------------------------- ISS-205
+
+def test_모듈을_다시_불러와도_경고가_없다():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        importlib.reload(uvt)
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert uvt._RULES_DISABLED is False
+
+
+def test_단위_목록_모양_가정이_유지된다():
+    unit = numeric_fact_extractor._UNIT
+    assert "|초|분|" in unit
+    assert unit.endswith("|s|V|A")
+
+
+def test_규칙이_꺼지면_추출은_빈_결과():
+    assert extract_unit_tokens("30초")                  # 정상일 때는 잡힌다
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(uvt, "_RULES_DISABLED", True)
+        assert uvt.extract_unit_tokens("30초") == ()
+    finally:
+        mp.undo()

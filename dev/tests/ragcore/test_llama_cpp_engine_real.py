@@ -10,6 +10,7 @@ llama-cpp-python이 설치돼 있고 환경 변수 ONDEVICE_RAG_TEST_GGUF가 GGU
 from __future__ import annotations
 
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -114,3 +115,26 @@ def test_real_count_tokens_matches_library_tokenizer():
         expected = len(with_bos) - (1 if with_bos and with_bos[0] == bos else 0)   # BOS만 뺀 수
         assert engine.count_tokens(text) == expected > 0
     assert engine.count_tokens("") == 0
+
+
+def test_real_logprobs_count_matches_output_tokens():
+    # V-06: want_logprobs=True면 고른 토큰마다 로그확률이 하나씩 나온다. 상한에 닿은 경우만 1개 적을 수 있다.
+    # 출력 토큰 수는 글을 다시 토큰화해서 센 값이라 라이브러리 버전에 따라 어긋나면 이 시험이 먼저 알려 준다.
+    engine = _load()
+    out = engine.generate(PROMPT, GenerationOptions(max_tokens=24, temperature=0.0, seed=42, want_logprobs=True))
+    assert out.text
+    assert out.token_logprobs is not None
+    produced = engine.count_tokens(out.text)
+    assert 0 <= produced - len(out.token_logprobs) <= 1, (produced, len(out.token_logprobs))
+    assert all(math.isfinite(value) for value in out.token_logprobs)
+
+
+def test_real_regeneration_with_prompt_cache_reuse_returns_text():
+    # V-07(ISS-197): 같은 프롬프트로 첫 생성 뒤 reuse_prompt_cache=True로 다른 시드로 다시 만들어도 예외 없이 글이 나온다.
+    # 같다/다르다는 확인하지 않는다(재생성은 일부러 시드·온도를 바꾼다)
+    engine = _load()
+    first = engine.generate(PROMPT, GenerationOptions(max_tokens=24, temperature=0.0, seed=42, want_logprobs=True))
+    assert first.text
+    again = engine.generate(PROMPT, GenerationOptions(max_tokens=24, temperature=0.7, seed=11, want_logprobs=True),
+                            reuse_prompt_cache=True)
+    assert again.text.strip()

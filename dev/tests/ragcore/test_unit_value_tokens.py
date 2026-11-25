@@ -139,4 +139,3 @@ def test_비단위_말은_토큰이_아니다(text):
 ])
 def test_한글자_영문_단위는_대소문자를_가리고_여러글자는_가리지_않는다(text, expected):
     assert values(text) == expected
-
