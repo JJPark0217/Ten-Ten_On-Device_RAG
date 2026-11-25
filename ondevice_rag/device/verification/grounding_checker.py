@@ -206,21 +206,30 @@ class GroundingChecker:
         if not answer_tokens or not any((chunk.text or "").strip() for chunk in evidence):
             return []
         evidence_tokens: list = []
+        evidence_loose: list = []          # 영문자 바로 뒤의 값('PLC24V'). 뒷받침에만 쓰고 점·경계 분류에는 넣지 않는다
         evidence_bare: list[float] = []
         for chunk in evidence:
             chunk_text = unicodedata.normalize("NFC", chunk.text or "")
             tokens = extract_unit_tokens(chunk_text)
             evidence_tokens.extend(tokens)
+            # 엄격 추출이 이미 읽은 자리와 겹치는 것은 뺀다
+            evidence_loose.extend(
+                t for t in extract_unit_tokens(chunk_text, loose=True)
+                if not any(t.start < s.end and s.start < t.end for s in tokens))
             evidence_bare.extend(bare_numbers(chunk_text, tokens))
         asked = extract_unit_tokens(unicodedata.normalize("NFC", question or "")) if question else ()
         found: list[NumericContradiction] = []
         seen = [(c.unit, c.answer_value) for c in already]
 
         def supported(candidate, same_unit) -> bool:
-            # 근거에 같은 단위의 점·구간이 있으면 그것으로만, 없을 때만 한쪽 경계('최소 30분 이상')를 뜻대로 쓴다
-            points = [e for e in same_unit if not e.bound]
-            if points:
-                return any(covers(e, candidate, CONTRADICTION_TOL) for e in points)
+            # 근거의 점·구간과 한쪽 경계의 끝값('최대 30분'의 30분)은 값 그대로 뒷받침한다. 답이 근거의 경계 끝값을 되풀이하는
+            # 경우가 흔하다('350 kPa 이상이면 정지한다' → '350 kPa 이상이면 정지합니다')
+            # 영문자에 붙어 쓴 근거 값('PLC24V')은 답이 띄워 쓸 때 뒷받침만 하고, 아래의 점·경계 분류에는 들어가지 않는다
+            loose_same = [e for e in evidence_loose if e.unit == candidate.unit]
+            if any(covers(e, candidate, CONTRADICTION_TOL) for e in (*same_unit, *loose_same)):
+                return True
+            # 경계의 뜻은 근거에 같은 단위의 점·구간이 없을 때만 쓴다(경계가 다른 항목의 값까지 덮어 틀린 값을 통과시킨다). 점이
+            # 하나라도 있으면 모두 만족해야 하는 아래 조건이 그 점을 덮는 값만 통과시키는데, 그런 값은 위에서 이미 돌아갔다.
             # 경계만 있으면 모두 만족해야 한다('60 ℃ 이상'·'80 ℃ 이하'에 100 ℃는 모순). 하나만 보면 범위 밖 값이 통과한다
             return bool(same_unit) and all(covers(e, candidate, CONTRADICTION_TOL, use_bound=True) for e in same_unit)
 

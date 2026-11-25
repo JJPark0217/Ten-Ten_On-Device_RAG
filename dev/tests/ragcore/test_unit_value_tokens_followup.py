@@ -243,3 +243,21 @@ def test_한글_바로_뒤_숫자에_한_글자_영문_단위가_붙으면_뽑�
 def test_한글_뒤에서도_여러_글자_단위와_한글_단위는_잡는다(text, unit, value):
     tokens = extract_unit_tokens(text)
     assert [(t.unit, t.low) for t in tokens] == [(unit, value)]
+
+
+# ---------------------------------------------------------------- AC·DC 접두와 근거 쪽 loose 추출(#92 검토 2차)
+
+@pytest.mark.parametrize("text", ["AC220V", "DC24V", "정격 ac220V", "(AC24V)"])
+def test_AC_DC_접두가_붙은_전압은_값으로_뽑는다(text):
+    assert [t.unit for t in extract_unit_tokens(text)] == ["V"]
+
+
+@pytest.mark.parametrize("text", ["K3A 차단기", "PLC24V", "ABAC3s", "XDC5V", "2S1P 배터리"])
+def test_그_밖의_영문자_바로_뒤_숫자는_엄격_추출에서_뽑지_않는다(text):
+    assert extract_unit_tokens(text) == ()
+
+
+def test_loose_추출은_영문자_바로_뒤_값도_읽되_배터리_규격은_읽지_않는다():
+    assert [(t.unit, t.low) for t in extract_unit_tokens("PLC24V", loose=True)] == [("V", 24.0)]
+    assert [(t.unit, t.low) for t in extract_unit_tokens("K3A 차단기", loose=True)] == [("A", 3.0)]
+    assert extract_unit_tokens("2S1P 배터리", loose=True) == ()

@@ -6,6 +6,8 @@
   나머지 단위는 NumericFactExtractor.normalize로 통일한다(bar→kPa 등). 추출기 쪽은 건드리지 않고 호출만 한다.
 - 오탐 막기: 숫자 앞은 한글 음절을 뺀 글자·숫자·밑줄과 소수점이 아니어야 하고('압력10kPa'·'1시간30분'의 뒤 조각은 잡는다),
   한글 바로 뒤 숫자에 한 글자 영문 단위가 붙은 것('펌프1A'·'모터2V'·'버전2s')은 장비·버전 이름이라 뽑지 않는다.
+  영문자 바로 뒤 숫자는 전기 매뉴얼에서 흔한 'AC220V'·'DC24V'의 AC·DC 접두만 값으로 읽는다('K3A' 같은 부품 이름이 잡히지 않게).
+  근거 쪽에는 `loose=True` 보조 추출이 있어 그 밖의 영문자 바로 뒤 값('PLC24V')도 읽지만, 답의 값을 뒷받침하는 데만 쓴다.
   단위 뒤 `(?![A-Za-z])`. 한글 단위는 '60 초과', '초기', '3분기', '분석', '분리',
   '분해', '5분의 1'을 단위로 보지 않는다.
 - 복합 표기: '1시간 30분'·'2분 10초'·'1시간 반'은 토큰 하나(5400초 등)로 합치고 부분 값은 따로 뽑지 않는다.
@@ -52,14 +54,20 @@ if "(?-i:s)" not in _UNIT_BODY:
 # 영문자로 끝나는 단위 바로 뒤에 숫자가 오면 단위가 아니다('2S1P', '3s1p').
 _ALL_UNIT = rf"(?:{_UNIT_BODY}|{_HOUR})(?![A-Za-z]|(?<=[A-Za-z])\d)"
 
-_PRIMITIVE = re.compile(
-    rf"(?<![^\W가-힣])(?<!\.)(?:"
+_PRIMITIVE_BODY = (
+    rf"(?:"
     rf"(?P<a1>{_NUMBER})\s*(?P<au1>{_ALL_UNIT})\s*[~∼～–—-]\s*(?P<a2>{_UNSIGNED})\s*(?P<au2>{_ALL_UNIT})"
     rf"|(?P<b1>{_NUMBER})\s*[~∼～–—-]\s*(?P<b2>{_UNSIGNED})\s*(?P<bu>{_ALL_UNIT})"
     rf"|(?P<d1>{_NUMBER})\s*(?:에서|부터)\s*(?P<d2>{_UNSIGNED})\s*(?P<du>{_ALL_UNIT})(?=\s*(?:사이|까지))"
     rf"|(?P<c1>{_NUMBER})\s*(?P<cu>{_ALL_UNIT})"
-    rf")",
-    re.IGNORECASE)
+    rf")"
+)
+# 숫자 앞: 한글 음절을 뺀 글자·숫자·밑줄이 아니어야 한다. 단 전기 매뉴얼에서 흔한 'AC220V'·'DC24V'의 AC·DC 접두는 허용한다
+# (영문자 일반을 허용하면 'K3A' 같은 부품 이름이 값으로 잡힌다)
+_PRIMITIVE = re.compile(rf"(?:(?<![^\W가-힣])|(?<=(?<![A-Za-z])[AD]C))(?<!\.){_PRIMITIVE_BODY}", re.IGNORECASE)
+# 근거 쪽 보조 추출(loose): 영문자 바로 뒤의 숫자('AC220V', 'DC24V')도 읽는다. 값을 새로 만드는 데는 쓰지 않고 근거 값으로
+# 답의 값을 뒷받침하는 데만 쓰므로, 느슨해져도 놓치는 쪽으로만 달라진다(모순 오탐을 줄인다).
+_PRIMITIVE_LOOSE = re.compile(rf"(?<![\d.]){_PRIMITIVE_BODY}", re.IGNORECASE)
 _CLOCK = re.compile(r"\d{1,2}시\s*\d{1,2}분(?:\s*\d{1,2}초)?")
 _HALF = re.compile(r"\s*반(?![가-힣])|\s*반(?=마다|에|이|을|를|은|는|의|으로|정도|가)")
 _HOUR_UNIT = re.compile(rf"^(?:{_HOUR})$", re.IGNORECASE)
@@ -132,19 +140,20 @@ def _named_code(text: str, start: int, m: re.Match) -> bool:
     return len(unit) == 1 and unit.isascii() and unit.isalpha()
 
 
-def _primitives(text: str) -> list[tuple[UnitToken, str]]:
+def _primitives(text: str, loose: bool = False) -> list[tuple[UnitToken, str]]:
     clocks = [m.span() for m in _CLOCK.finditer(text)]
     found: list[tuple[UnitToken, str]] = []
     pos = 0
+    pattern = _PRIMITIVE_LOOSE if loose else _PRIMITIVE
     while True:
-        m = _PRIMITIVE.search(text, pos)
+        m = pattern.search(text, pos)
         if m is None:
             break
         start = m.start()
         if any(lo <= start < hi for lo, hi in clocks):
             pos = max(m.end(), start + 1)
             continue
-        if _named_code(text, start, m):
+        if not loose and _named_code(text, start, m):
             pos = m.end()
             continue
         if m.group("a1") is not None:
@@ -186,12 +195,14 @@ def _primitives(text: str) -> list[tuple[UnitToken, str]]:
     return found
 
 
-def extract_unit_tokens(text: str) -> tuple[UnitToken, ...]:
-    """텍스트의 숫자+단위 토큰을 나온 순서대로 돌려준다. 시간 조각을 합치고, 말로 쓴 구간을 합친 뒤, 한쪽 경계를 단다."""
+def extract_unit_tokens(text: str, *, loose: bool = False) -> tuple[UnitToken, ...]:
+    """텍스트의 숫자+단위 토큰을 나온 순서대로 돌려준다. 시간 조각을 합치고, 말로 쓴 구간을 합친 뒤, 한쪽 경계를 단다.
+
+    loose가 참이면 영문자 바로 뒤의 숫자('AC220V')도 읽는다. 근거 값으로 답의 값을 뒷받침할 때만 쓴다(답 쪽에는 쓰지 않는다)."""
     if _RULES_DISABLED:
         return ()
     text = text or ""
-    return _bounds(text, _spoken_ranges(text, _merge_time(text)))
+    return _bounds(text, _spoken_ranges(text, _merge_time(text, loose)))
 
 
 def _spoken_ranges(text: str, tokens: tuple[UnitToken, ...]) -> tuple[UnitToken, ...]:
@@ -243,9 +254,9 @@ def _bounds(text: str, tokens: tuple[UnitToken, ...]) -> tuple[UnitToken, ...]:
     return tuple(out)
 
 
-def _merge_time(text: str) -> tuple[UnitToken, ...]:
+def _merge_time(text: str, loose: bool = False) -> tuple[UnitToken, ...]:
     """원시 토큰을 뽑고 시간 조각(시간·분·초)을 한 토큰으로 합친다."""
-    prims = _primitives(text)
+    prims = _primitives(text, loose)
     merged: list[UnitToken] = []
     i = 0
     while i < len(prims):
