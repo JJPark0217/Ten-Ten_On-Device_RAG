@@ -257,6 +257,8 @@ class OfflineHistoryRepository:
         if risk_level is not None and not isinstance(risk_level, RiskLevel):
             raise TypeError(f"risk_level은 RiskLevel이어야 합니다: {risk_level!r}")
         access_level = _require_int("access_level_at_query", access_level_at_query)
+        if not 1 <= access_level <= 3:      # 서버 접수 검사와 같은 범위(5.8절). 밖이면 서버가 묶음을 422로 거절한다
+            raise ValueError(f"access_level_at_query는 1~3이어야 합니다: {access_level}")
         db_version = _require_int("db_version", result.db_version)
         check = result.answer_check
         regenerations = _require_int("regenerations", check.regenerations) if check is not None else 0
