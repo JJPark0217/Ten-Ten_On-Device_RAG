@@ -117,3 +117,42 @@ def test_붙여_쓴_복합_시간이_같으면_모순이_아니다():
 
 def test_붙여_쓴_복합_시간의_앞_조각만_쓰면_모순():
     assert contradictions("1시간30분마다 점검한다.", "1시간마다 점검합니다 [1].")
+
+
+# ---------------------------------------------------------------- 변이 시험으로 보강한 시험 (mut_x9)
+
+def test_구간의_한_끝만_항목_비교를_통과하면_건너뛰지_않는다():
+    # 100 kPa는 항목 비교가 통과시켰지만 구간 100~200 kPa의 높은 끝은 근거에 없다
+    found = contradictions("토출 압력은 100 kPa이다.", "토출 압력은 100 kPa이고 허용은 100~200 kPa입니다 [1].")
+    assert any(c.term == "" for c in found)       # 규칙 T의 모순(구간 토큰)도 있어야 한다
+
+
+def test_근거로_뒷받침되는_다른_값을_함께_말하면_질문_값_되짚기가_아니다():
+    answer = "500시간마다 교체합니다. 1000시간마다는 해당 사항이 없습니다 [1]."
+    assert contradictions(FILTER, answer, Q1000) == ()
+
+
+def test_않이_들어간_문장은_질문_값을_평가하는_것():
+    assert contradictions(FILTER, "1000시간마다 교체하지 않습니다 [1].", Q1000) == ()
+
+
+def test_아니오가_들어간_문장은_질문_값을_평가하는_것():
+    assert contradictions(FILTER, "아니오, 1000시간마다는 해당 없음 [1].", Q1000) == ()
+
+
+def test_앞_문장의_않은_다음_문장의_값을_구제하지_못한다():
+    assert contradictions(FILTER, "가혹하지 않은 환경입니다. 네, 1000시간마다 교체합니다 [1].", Q1000)
+
+
+def test_뒤_문장의_않은_앞_문장의_값을_구제하지_못한다():
+    assert contradictions(FILTER, "네, 1000시간마다 교체합니다. 사용 환경은 가혹하지 않습니다 [1].", Q1000)
+
+
+def test_항목_비교_질문_값을_평가하는_말만_있으면_구제한다():
+    assert contradictions(PRESSURE, "토출 압력 500 kPa는 한계를 넘습니다 [1].", QPRESSURE) == ()
+
+
+def test_항목_비교_다른_항목의_같은_값이_통과해도_구제가_아니다():
+    evidence = "토출 압력은 500 kPa이고 흡입 압력은 300 kPa이다."
+    answer = "토출 압력은 500 kPa이고 흡입 압력은 500 kPa입니다 [1]."
+    assert contradictions(evidence, answer, "흡입 압력을 500 kPa로 해도 되나요?")

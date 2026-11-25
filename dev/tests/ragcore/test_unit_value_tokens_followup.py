@@ -176,3 +176,52 @@ def test_규칙이_꺼지면_추출은_빈_결과():
         assert uvt.extract_unit_tokens("30초") == ()
     finally:
         mp.undo()
+
+
+# ---------------------------------------------------------------- 변이 시험으로 보강한 시험 (mut_x9)
+
+@pytest.mark.parametrize("text", [
+    "30초에서 60초 기다린다",                 # 사이·까지가 없으면 구간이 아니다
+    "30초에서 그리고 60초 사이",              # 연결어 뒤에 다른 말이 끼면(fullmatch) 합치지 않는다
+])
+def test_에서_계열은_사이_까지가_있고_연결어만_있어야_합친다(text):
+    assert values(text) == [("초", 30, 30), ("초", 60, 60)]
+
+
+def test_와도_사이가_있으면_구간():
+    assert values("30초와 60초 사이") == [("초", 30, 60)]
+
+
+def test_앞_토큰이_이미_구간이면_다시_합치지_않는다():
+    assert values("30~60초 이상 90초 이하") == [("초", 30, 60), ("초", 90, 90)]
+
+
+def test_이상_있으면_이상_없으면_경계가_아니다():
+    assert one("10 kPa 이상 있으면 점검").bound == ""
+    assert one("10 kPa 이상 없음").bound == ""
+
+
+def test_covers_use_bound_ge는_구간의_낮은_끝을_본다():
+    ge = one("최소 30분 이상")
+    assert not covers(ge, one("20~40분"), 0.01, use_bound=True)
+
+
+def test_covers_use_bound_le는_구간의_높은_끝을_본다():
+    le = one("5분 이내")
+    assert not covers(le, one("3~7분"), 0.01, use_bound=True)
+
+
+def test_단위_목록에서_초_분_항목을_못_찾으면_경고하고_규칙을_끈다():
+    original = numeric_fact_extractor._UNIT
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(numeric_fact_extractor, "_UNIT", original.replace("|초|분|", "|"))
+        with pytest.warns(RuntimeWarning):
+            importlib.reload(uvt)
+        assert uvt._RULES_DISABLED is True
+        assert uvt.extract_unit_tokens("30초") == ()
+    finally:
+        mp.undo()
+        importlib.reload(uvt)
+    assert uvt._RULES_DISABLED is False
+    assert uvt.extract_unit_tokens("30초")
