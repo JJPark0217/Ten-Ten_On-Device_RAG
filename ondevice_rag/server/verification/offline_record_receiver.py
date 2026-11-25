@@ -112,6 +112,9 @@ def _check_record(index: int, record: OfflineRecord) -> None:
     level = record.access_level_at_query
     if isinstance(level, bool) or not isinstance(level, int) or not 1 <= level <= 3:
         raise ValueError(f"{where}: access_level_at_query는 1~3이어야 합니다: {level!r}")
+    if record.answer_text is not None and (not isinstance(record.answer_text, str) or not record.answer_text.strip()):
+        # 단말기도 빈 답변은 기록하지 않는다(offline_history_repository). 서버가 빈 답변을 받으면 판정 대상이 없는 건이 쌓인다
+        raise ValueError(f"{where}: 답변 이력의 answer_text가 비었습니다.")
     if record.answer_text is not None and record.abstain_reason is not None:
         raise ValueError(f"{where}: 답변 이력에는 abstain_reason을 넣지 않습니다.")
     if record.answer_text is None and record.abstain_reason is None:

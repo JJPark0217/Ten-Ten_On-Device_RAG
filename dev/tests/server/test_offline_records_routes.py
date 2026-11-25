@@ -116,6 +116,8 @@ def test_receive_batch_default_now_is_utc(db):
         dict(access_level_at_query=4),
         dict(question="   "),
         dict(question=""),
+        dict(answer=""),                                       # 답변인데 본문이 비었다
+        dict(answer="  	 "),
     ],
 )
 def test_receive_batch_rejects_whole_batch(db, bad):
@@ -333,6 +335,8 @@ def test_upload_over_max_is_422(env):
         dict(answer=None, abstain_reason=None),
         dict(access_level_at_query=5),
         dict(question=" "),
+        dict(answer=""),
+        dict(answer="   "),
     ],
 )
 def test_upload_rule_violation_is_422_and_stores_nothing(env, bad):

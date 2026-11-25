@@ -179,10 +179,10 @@ def create_app(
             yield
         finally:
             worker.stop()
+            if post_verification_worker is not None:
+                post_verification_worker.stop()    # 워커는 질의 풀·엔진을 쓰므로 그것들보다 먼저 멈춘다
             if query_jobs is not None:
                 query_jobs.shutdown()
-            if post_verification_worker is not None:
-                post_verification_worker.stop()
             for engine in getattr(app.state, "runtime_engines", []):
                 close = getattr(engine, "close", None)
                 if callable(close):

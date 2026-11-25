@@ -668,3 +668,36 @@ def test_requeue_retried_when_first_requeue_is_also_locked(connect, monkeypatch)
     state["fail"] = False
     assert w.verify_next() is True                       # 먼저 되돌리고 다시 잡아 처리한다
     assert w._unrequeued == set() and _status(connect, "r1") == "DONE"
+
+
+def test_exception_while_stopping_requeues_instead_of_failed(connect, caplog):
+    """종료 중(stop 요청 뒤)에 엔진이 닫혀 생긴 예외는 그 건의 문제가 아니므로 FAILED로 두지 않는다."""
+    _device(connect)
+    _record(connect, "r1")
+    w = _worker(connect, FakeCore(RuntimeError("엔진이 닫혔다")))
+    w._stop.set()
+    assert w.verify_next() is True
+    assert _status(connect, "r1") == "QUEUED" and _saved(connect, "r1") is None
+    assert "종료 중" in caplog.text and "FAILED로 둡니다" not in caplog.text
+
+
+def test_exception_while_stopping_does_not_suspect_or_skip_to_next(connect):
+    _device(connect)
+    _record(connect, "r1")
+    _record(connect, "r2", received="t2")
+    core = FakeCore(RuntimeError("엔진이 닫혔다"))
+    w = _worker(connect, core)
+    w._stop.set()
+    w.verify_next()
+    assert len(core.calls) == 1                           # 다음 건을 시도하지 않는다
+    assert _status(connect, "r1") == "QUEUED" and _status(connect, "r2") == "QUEUED"
+    assert not w._suspicion
+
+
+def test_exception_before_stop_still_marks_failed(connect):
+    _device(connect)
+    _record(connect, "r1")
+    w = _worker(connect, FakeCore(RuntimeError("버그")))
+    assert not w._stop.is_set()
+    w.verify_next()
+    assert _status(connect, "r1") == "FAILED"

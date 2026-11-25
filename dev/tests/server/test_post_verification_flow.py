@@ -58,7 +58,7 @@ class FakePipeline:
                            answer=text, sources=())
 
 
-def _app(tmp_path, pipeline, judge):
+def _app(tmp_path, pipeline, judge, **extra):
     cfg = tmp_path / "config"
     cfg.mkdir(parents=True)
     (cfg / "config.yaml").write_text(
@@ -66,7 +66,7 @@ def _app(tmp_path, pipeline, judge):
         encoding="utf-8",
     )
     return create_app(config_dir=cfg, database_path=tmp_path / "var" / "db" / "server.sqlite3",
-                      data_root=tmp_path / "var", query_pipeline=pipeline, post_verification_judge=judge)
+                      data_root=tmp_path / "var", query_pipeline=pipeline, post_verification_judge=judge, **extra)
 
 
 def _record(record_id, question, answer, abstain_reason=None):
@@ -184,3 +184,30 @@ def test_pool_count_counts_only_queued_and_running_jobs():
     finally:
         release.set()
         board.shutdown()
+
+
+def test_shutdown_stops_worker_before_query_pool_and_engines(tmp_path, monkeypatch):
+    """워커는 질의 풀·엔진을 쓰므로 종료 때 그것들보다 먼저 멈춘다(처리 중인 건이 엔진 종료 예외로 끊기지 않게)."""
+    order: list[str] = []
+
+    class RecordingWorker:
+        def start(self):
+            order.append("worker.start")
+
+        def stop(self, timeout=5.0):
+            order.append("worker.stop")
+
+        def notify(self):
+            pass
+
+    class Engine:
+        def close(self):
+            order.append("engine.close")
+
+    monkeypatch.setattr(QueryJobBoard, "shutdown", lambda self, wait=False: order.append("jobs.shutdown"))
+    app = _app(tmp_path, FakePipeline({}), None, post_verification_worker=RecordingWorker())
+    app.state.runtime_engines = [Engine()]
+    with TestClient(app):
+        pass
+    assert order[0] == "worker.start"
+    assert order[1:] == ["worker.stop", "jobs.shutdown", "engine.close"]

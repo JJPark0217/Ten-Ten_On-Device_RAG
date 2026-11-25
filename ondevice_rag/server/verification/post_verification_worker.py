@@ -33,6 +33,8 @@
   않는다. 되돌려 QUEUED로 두고 기반 장애와 같이 백오프하며, 다음 건을 시도하지 않고 의심 횟수도 올리지 않는다.
   되돌리기마저 잠금으로 실패하면 그 record_id를 기억해 두었다가 다음 처리 때 먼저 되돌린다(못 되돌린 채 서버가
   멈추면 RUNNING으로 남아 다음 시작 때 되돌린다).
+- 종료 중(stop 요청 뒤)에 처리 중이던 건이 예외로 끝나면(엔진이 닫혀 생기는 예외 등) FAILED로 두지 않고 QUEUED로 되돌린다.
+  종료 때문에 끊긴 것이지 그 건의 문제가 아니다. 종료 중이 아닌 예외는 위 규칙대로 FAILED다.
 - 질의 처리 풀이 바쁘면 busy_wait_s마다 다시 본다. 기다리는 동안에도 stop을 확인한다.
 
 post_verifications는 일반 INSERT로만 쓴다(INSERT OR REPLACE·VACUUM 금지). 전달 커서가 rowid라서다
@@ -217,6 +219,11 @@ class PostVerificationWorker:
             if _is_db_busy(error):
                 self._requeue_busy(connection, records, record.record_id)
                 return _Outcome.BUSY, record.record_id
+            if self._stop.is_set():
+                logger.warning("종료 중에 사후 검증이 끊겨 QUEUED로 되돌립니다(검증 실패로 두지 않음): record_id=%s",
+                               record.record_id, exc_info=True)
+                self._requeue_busy(connection, records, record.record_id, log=False)
+                return _Outcome.BUSY, record.record_id
             logger.exception("사후 검증 중 예상하지 못한 오류로 FAILED 처리합니다: record_id=%s", record.record_id)
             self._mark_failed(connection, records, record.record_id)
             self._suspicion.pop(record.record_id, None)
@@ -282,9 +289,11 @@ class PostVerificationWorker:
             return record.access_level_at_query
         return int(row[0])
 
-    def _requeue_busy(self, connection: sqlite3.Connection, records: OfflineRecordRepository, record_id: str) -> None:
-        """잠금 때문에 처리하지 못한 건을 QUEUED로 되돌린다. 이것도 실패하면 기억해 두었다가 다음 처리 때 되돌린다."""
-        logger.warning("DB 잠금 대기를 넘겨 사후 검증을 미룹니다(검증 실패로 두지 않음): record_id=%s", record_id)
+    def _requeue_busy(self, connection: sqlite3.Connection, records: OfflineRecordRepository, record_id: str,
+                      log: bool = True) -> None:
+        """처리하지 못한 건(DB 잠금·종료 중 끊김)을 QUEUED로 되돌린다. 이것도 실패하면 기억해 두었다가 다음 처리 때 되돌린다."""
+        if log:
+            logger.warning("DB 잠금 대기를 넘겨 사후 검증을 미룹니다(검증 실패로 두지 않음): record_id=%s", record_id)
         try:
             connection.rollback()
             records.set_status(record_id, "QUEUED", expected="RUNNING")
