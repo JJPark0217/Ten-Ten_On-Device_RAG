@@ -85,11 +85,17 @@ class QueryProgress:
             self._stage = stage
             self._updated_at = self._clock()
 
-    def notify(self, message: str) -> None:
-        """전환 안내 같은 알림 문구를 남긴다(다음 reset까지 유지)."""
+    def notify(self, message: str, *, replace: bool = True) -> None:
+        """전환 안내 같은 알림 문구를 남긴다(다음 reset까지 유지).
+
+        replace=False면 이미 남은 안내가 있을 때 그것을 지키고 새 문구는 버린다. 오프라인 재확인의 "다시 확인"
+        안내(6.4절)가 "서버 연결이 끊겨 단말기에서 답변합니다"(6.3절) 같은 전환 안내를 덮어쓰지 않게 하려는 것이다.
+        재확인 중임은 단계 문구('다시 확인 중')로도 보인다."""
         if not isinstance(message, str) or not message:
             raise ValueError(f"알림 문구가 비었습니다: {message!r}")
         with self._lock:
+            if not replace and self._notice is not None:
+                return
             self._notice = message
             self._updated_at = self._clock()
 

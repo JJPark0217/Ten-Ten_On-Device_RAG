@@ -1,0 +1,193 @@
+"""텍스트에서 '숫자+단위' 토큰을 뽑는다 (수치 대조 규칙 T와 답변 일치 판정기 규칙 2-1이 함께 쓴다).
+
+측정 항목 이름 없이 값과 단위만 본다. '30초 기다린 뒤', '500시간마다'처럼 항목 이름이 없는 수치도 뽑는다.
+
+- 단위: 수치 추출기의 단위 전부에 시간(시간·hour·hr·h)을 더했다. 시간은 초로(×3600), 분은 초로(×60) 통일하고
+  나머지 단위는 NumericFactExtractor.normalize로 통일한다(bar→kPa 등). 추출기 쪽은 건드리지 않고 호출만 한다.
+- 오탐 막기: 숫자 앞 `(?<![\\w.])`, 단위 뒤 `(?![A-Za-z])`. 한글 단위는 '60 초과', '초기', '3분기', '분석', '분리',
+  '분해', '5분의 1'을 단위로 보지 않는다.
+- 복합 표기: '1시간 30분'·'2분 10초'·'1시간 반'은 토큰 하나(5400초 등)로 합치고 부분 값은 따로 뽑지 않는다.
+- 시각 제외: '3시 30분'은 시각이므로 뽑지 않는다.
+- 범위: '30~60초', '30초~60초'는 구간 토큰(하한·상한)이다.
+- 대상 아님: 일(日)·월 단위, 단위 없는 수.
+- 한 글자 영문 단위(h·s·V·A)는 대소문자를 구분하고, 영문자로 끝나는 단위 바로 뒤의 숫자('2S1P')는 단위로 보지 않는다.
+- 입력은 NFC여야 한다(NFD 한글은 단위로 인식되지 않고, 위치 start/end도 호출한 문자열 기준이다).
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from ondevice_rag.ragcore.safe.numeric_fact_extractor import _UNIT, NumericFactExtractor
+
+_NORMALIZER = NumericFactExtractor()
+
+_NUMBER = r"[-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+_UNSIGNED = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+_HOUR = r"시간|hours?|hrs?|(?-i:h)"
+_SEC_KO = r"초(?!과|기)"
+_MIN_KO = r"분(?!기|의\s*\d|해|리|석|할|류|위|면|배|산|포)"
+_UNIT_BODY = _UNIT.replace("|초|분|", f"|{_SEC_KO}|{_MIN_KO}|")
+if _UNIT_BODY == _UNIT:                      # 추출기 단위 목록이 바뀌어 치환이 안 되면 조용히 오탐이 늘지 않게 알린다
+    raise RuntimeError("수치 추출기 단위 목록에서 초·분 항목을 찾지 못했다")
+# 한 글자 영문 단위는 대소문자를 구분한다(s·h는 소문자만, V·A는 대문자만: '3H' 연필, '1 a' 관사 제외).
+_UNIT_BODY = re.sub(r"\|s\|V\|A$", "|(?-i:s)|(?-i:V)|(?-i:A)", _UNIT_BODY)
+if "(?-i:s)" not in _UNIT_BODY:
+    raise RuntimeError("수치 추출기 단위 목록 끝이 s|V|A가 아니다")
+# 영문자로 끝나는 단위 바로 뒤에 숫자가 오면 단위가 아니다('2S1P', '3s1p').
+_ALL_UNIT = rf"(?:{_UNIT_BODY}|{_HOUR})(?![A-Za-z]|(?<=[A-Za-z])\d)"
+
+_PRIMITIVE = re.compile(
+    rf"(?<![\w.])(?:"
+    rf"(?P<a1>{_NUMBER})\s*(?P<au1>{_ALL_UNIT})\s*[~∼～–—-]\s*(?P<a2>{_UNSIGNED})\s*(?P<au2>{_ALL_UNIT})"
+    rf"|(?P<b1>{_NUMBER})\s*[~∼～–—-]\s*(?P<b2>{_UNSIGNED})\s*(?P<bu>{_ALL_UNIT})"
+    rf"|(?P<c1>{_NUMBER})\s*(?P<cu>{_ALL_UNIT})"
+    rf")",
+    re.IGNORECASE)
+_CLOCK = re.compile(r"\d{1,2}시\s*\d{1,2}분(?:\s*\d{1,2}초)?")
+_HALF = re.compile(r"\s*반(?![가-힣])|\s*반(?=마다|에|이|을|를|은|는|의|으로|정도|가)")
+_HOUR_UNIT = re.compile(rf"^(?:{_HOUR})$", re.IGNORECASE)
+_MIN_UNIT = re.compile(r"^(?:분|min)$", re.IGNORECASE)
+_SEC_UNIT = re.compile(r"^(?:초|sec|s)$", re.IGNORECASE)
+_BARE_NUMBER = re.compile(rf"(?<![\w.])({_NUMBER})(?!\w|\.\d|[.)]\s|\s*[A-Za-z°℃℉%])")
+_RANK = {"h": 3, "m": 2, "s": 1}
+
+
+@dataclass(frozen=True)
+class UnitToken:
+    """숫자+단위 토큰 하나. 값은 통일 단위로 환산한 것이고, 구간이면 low != high다."""
+
+    unit: str                      # 통일 단위('초', 'kPa' …)
+    low: float
+    high: float
+    start: int                     # 원문에서 토큰이 차지하는 구간
+    end: int
+    numbers: tuple[float, ...]     # 원문에 적힌 숫자들(환산 전)
+    compound: bool = False         # '1시간 30분'처럼 여러 조각을 합친 토큰
+
+    @property
+    def is_range(self) -> bool:
+        return self.low != self.high
+
+    @property
+    def value(self) -> float:
+        return self.low
+
+
+def _to_float(raw: str) -> float:
+    return float(raw.replace(",", ""))
+
+
+def _kind(unit: str) -> str:
+    if _HOUR_UNIT.match(unit):
+        return "h"
+    if _MIN_UNIT.match(unit):
+        return "m"
+    if _SEC_UNIT.match(unit):
+        return "s"
+    return ""
+
+
+def _unify(value: float, unit: str) -> tuple[float, str]:
+    kind = _kind(unit)
+    if kind == "h":
+        return value * 3600, "초"
+    if kind in ("m", "s"):
+        return _NORMALIZER.normalize(value, "분" if kind == "m" else "초")
+    return _NORMALIZER.normalize(value, unit)
+
+
+def _primitives(text: str) -> list[tuple[UnitToken, str]]:
+    clocks = [m.span() for m in _CLOCK.finditer(text)]
+    found: list[tuple[UnitToken, str]] = []
+    pos = 0
+    while True:
+        m = _PRIMITIVE.search(text, pos)
+        if m is None:
+            break
+        start = m.start()
+        if any(lo <= start < hi for lo, hi in clocks):
+            pos = max(m.end(), start + 1)
+            continue
+        if m.group("a1") is not None:
+            n1, u1, n2, u2 = m.group("a1"), m.group("au1"), m.group("a2"), m.group("au2")
+            low, unit1 = _unify(_to_float(n1), u1)
+            high, unit2 = _unify(_to_float(n2), u2)
+            if unit1 == unit2:
+                lo, hi = sorted((low, high))
+                found.append((UnitToken(unit1, lo, hi, start, m.end(), (_to_float(n1), _to_float(n2))), ""))
+                pos = m.end()
+                continue
+            # 단위가 다른 짝('1분~30V')은 구간이 아니다. 앞 조각만 따로 본다
+            value, unit = low, unit1
+            end = m.start("au1") + len(u1)
+            found.append((UnitToken(unit, value, value, start, end, (_to_float(n1),)), _kind(u1)))
+            pos = end
+            continue
+        if m.group("b1") is not None:
+            n1, n2, unit_raw = m.group("b1"), m.group("b2"), m.group("bu")
+            low, unit = _unify(_to_float(n1), unit_raw)
+            high, _ = _unify(_to_float(n2), unit_raw)
+            lo, hi = sorted((low, high))
+            found.append((UnitToken(unit, lo, hi, start, m.end(), (_to_float(n1), _to_float(n2))), ""))
+            pos = m.end()
+            continue
+        number, unit_raw = m.group("c1"), m.group("cu")
+        value, unit = _unify(_to_float(number), unit_raw)
+        found.append((UnitToken(unit, value, value, start, m.end(), (_to_float(number),)), _kind(unit_raw)))
+        pos = m.end()
+    return found
+
+
+def extract_unit_tokens(text: str) -> tuple[UnitToken, ...]:
+    """텍스트의 숫자+단위 토큰을 나온 순서대로 돌려준다. 시간 조각은 합친다."""
+    prims = _primitives(text or "")
+    merged: list[UnitToken] = []
+    i = 0
+    while i < len(prims):
+        token, kind = prims[i]
+        if kind in _RANK and not token.is_range:
+            total, end, numbers, rank = token.low, token.end, list(token.numbers), _RANK[kind]
+            parts = 1
+            if kind == "h":
+                half = _HALF.match(text, end)
+                if half:
+                    total, end, parts = total + 1800, half.end(), parts + 1
+            j = i + 1
+            while j < len(prims):
+                nxt, nkind = prims[j]
+                if (nkind in _RANK and not nxt.is_range and _RANK[nkind] < rank
+                        and not text[end:nxt.start].strip()):
+                    total, end, rank = total + nxt.low, nxt.end, _RANK[nkind]
+                    numbers.extend(nxt.numbers)
+                    parts += 1
+                    j += 1
+                else:
+                    break
+            token = UnitToken("초", total, total, token.start, end, tuple(numbers), compound=parts > 1)
+            i = j
+        else:
+            i += 1
+        merged.append(token)
+    return tuple(merged)
+
+
+def bare_numbers(text: str, tokens: tuple[UnitToken, ...] = ()) -> tuple[float, ...]:
+    """단위 없이 적힌 숫자(표 칸 값 등). 단위 토큰 안의 숫자와 글자·한글에 바로 붙은 숫자는 뺀다."""
+    out: list[float] = []
+    for m in _BARE_NUMBER.finditer(text or ""):
+        if any(t.start <= m.start() < t.end for t in tokens):
+            continue
+        out.append(_to_float(m.group(1)))
+    return tuple(out)
+
+
+def close(a: float, b: float, tol: float) -> bool:
+    """상대 허용 오차 안에서 같은 값인가."""
+    return abs(a - b) <= tol * max(abs(a), abs(b)) + 1e-9
+
+
+def covers(outer: UnitToken, inner: UnitToken, tol: float) -> bool:
+    """inner(값 또는 구간)가 outer(값 또는 구간) 안에 허용 오차까지 포함되는가."""
+    return (inner.low >= outer.low - abs(outer.low) * tol - 1e-9
+            and inner.high <= outer.high + abs(outer.high) * tol + 1e-9)

@@ -100,3 +100,37 @@ def test_여러_스레드에서_써도_스냅샷은_한_시점_값이다():
     finally:
         stop.set()
         t.join(5)
+
+
+def test_replace_False는_남은_안내를_지킨다():
+    p = QueryProgress(clock=Clock())
+    p.notify("서버 연결이 끊겨 단말기에서 답변합니다")
+    before = p.snapshot()
+    p.notify("답변을 다시 확인하고 있습니다", replace=False)
+    assert p.snapshot() == before   # 문구도 갱신 시각도 그대로
+
+
+def test_replace_False도_안내가_없으면_남긴다():
+    p = QueryProgress()
+    p.notify("답변을 다시 확인하고 있습니다", replace=False)
+    assert p.snapshot().notice == "답변을 다시 확인하고 있습니다"
+
+
+def test_기본은_덮어쓴다():
+    p = QueryProgress()
+    p.notify("첫 안내")
+    p.notify("둘째 안내")
+    assert p.snapshot().notice == "둘째 안내"
+
+
+def test_reset_뒤에는_replace_False로_다시_남길_수_있다():
+    p = QueryProgress()
+    p.notify("앞 질문의 안내")
+    p.reset()
+    p.notify("새 안내", replace=False)
+    assert p.snapshot().notice == "새 안내"
+
+
+def test_replace_False도_빈_문구는_ValueError():
+    with pytest.raises(ValueError):
+        QueryProgress().notify("", replace=False)

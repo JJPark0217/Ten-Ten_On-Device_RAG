@@ -92,7 +92,7 @@ def test_generate_joins_streamed_tokens():
     output = _engine().generate("질문 프롬프트", OPTIONS)
     assert isinstance(output, LlmOutput)
     assert output.text == "1. 주 차단기를 내린다 [1]"
-    assert output.token_logprobs is None  # 검증 확장(V-06)에서 채운다
+    assert output.token_logprobs is None  # want_logprobs를 요청하지 않았다
     assert output.elapsed_ms >= 0
 
 
@@ -161,14 +161,11 @@ def test_already_cancelled_does_not_start_generation():
     assert ended == []  # 생성하지 않았으므로 '생성 끝'도 알리지 않는다(D-02가 괜히 기다리지 않게)
 
 
-def test_logprobs_request_fails_loudly_until_v06():
+def test_logprobs_not_requested_gives_none_and_no_processor():
     llama = _FakeLlama()
-    ended = []
-    engine = _engine(llama, on_generation_end=lambda: ended.append(1))
-    with pytest.raises(NotImplementedError):
-        engine.generate("p", GenerationOptions(max_tokens=10, want_logprobs=True))
-    assert llama.calls == []
-    assert ended == []
+    output = _engine(llama).generate("p", OPTIONS)
+    assert output.token_logprobs is None
+    assert "logits_processor" not in llama.calls[0]
 
 
 # ---------------------------------------------------------------- 생성 종료 알림 (D-02와 연결)

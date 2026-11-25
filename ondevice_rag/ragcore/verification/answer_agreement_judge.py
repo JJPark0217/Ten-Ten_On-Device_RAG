@@ -6,9 +6,48 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import combinations
 import math
+import re
+import unicodedata
 
 from ondevice_rag.ragcore.domain.objects import GeneratedAnswer
 from ondevice_rag.ragcore.verification.key_fact_extractor import KeyFactExtractor
+from ondevice_rag.ragcore.verification.unit_value_tokens import covers, extract_unit_tokens
+
+_MARKER_BOUNDARY = re.compile(r"[,，·;；:\n()\[\]/]|(?<!\d)\.|\.(?!\d)")
+_MARKER_WORD = re.compile(r"[가-힣A-Za-z]+")
+_MARKER_JOSA = tuple(sorted(
+    "에서는|에서|으로|마다|까지|부터|은|는|이|가|을|를|의|에|로|와|과|도|만".split("|"), key=len, reverse=True))
+_MARKER_STOPWORDS = frozenset(
+    "약 매 뒤 후 이후 다음 정도 동안 각각 그리고 또는 및 경우 때 최소 적어도".split())
+
+
+def unit_token_markers(text: str, tokens) -> tuple[frozenset[str], ...]:
+    """Item markers for each unit token: content words between the previous token (or the start) and this one.
+
+    Only the part after the last boundary symbol (comma, middle dot, semicolon, colon, newline, brackets, slash,
+    sentence-ending period) is used. A trailing particle is removed once; words under two letters and stopwords
+    are dropped. `text` must be NFC (token positions refer to it). A marker may be empty.
+    """
+    markers = []
+    previous_end = 0
+    for token in tokens:
+        span = text[previous_end:token.start]
+        previous_end = token.end
+        boundaries = list(_MARKER_BOUNDARY.finditer(span))
+        if boundaries:
+            span = span[boundaries[-1].end():]
+        words = set()
+        for word in _MARKER_WORD.findall(span):
+            if word in _MARKER_STOPWORDS:
+                continue
+            for josa in _MARKER_JOSA:
+                if word.endswith(josa) and len(word) > len(josa):
+                    word = word[: -len(josa)]
+                    break
+            if len(word) >= 2 and word not in _MARKER_STOPWORDS:
+                words.add(word)
+        markers.append(frozenset(words))
+    return tuple(markers)
 
 
 @dataclass(frozen=True)
@@ -118,6 +157,34 @@ class AnswerAgreementJudge:
             comparable = False
         return False, comparable
 
+    def _unit_value_conflict(self, left_text: str, right_text: str) -> bool:
+        """Rule 2-1: unnamed number+unit values (e.g. '30초', '500시간') that the other answer lacks.
+
+        Tokens are grouped by unified unit; only units present in both answers are compared. A leftover token is
+        one that no token of the other answer covers (within tolerance). No leftover on either side: no conflict.
+        Exactly one token per side: conflict. Otherwise a conflict needs a leftover pair whose item markers
+        overlap or where either marker is empty; leftovers with distinct non-empty markers are details of
+        different items and the comparison continues with the later rules. Texts must be NFC.
+        """
+        groups = {}
+        for side, text in enumerate((left_text, right_text)):
+            tokens = extract_unit_tokens(text or "")
+            for token, marker in zip(tokens, unit_token_markers(text or "", tokens)):
+                groups.setdefault(token.unit, ([], []))[side].append((token, marker))
+        tol = self.numeric_tolerance
+        for left_items, right_items in groups.values():
+            if not left_items or not right_items:
+                continue
+            left_extra = [m for t, m in left_items if not any(covers(o, t, tol) for o, _ in right_items)]
+            right_extra = [m for t, m in right_items if not any(covers(o, t, tol) for o, _ in left_items)]
+            if not left_extra or not right_extra:
+                continue
+            if len(left_items) == 1 and len(right_items) == 1:
+                return True
+            if any(not lm or not rm or lm & rm for lm in left_extra for rm in right_extra):
+                return True
+        return False
+
     def agrees(self, left: GeneratedAnswer, right: GeneratedAnswer) -> bool:
         left_facts = self.extractor.extract(left.text)
         right_facts = self.extractor.extract(right.text)
@@ -131,6 +198,11 @@ class AnswerAgreementJudge:
         if numeric_conflict:
             return False
         has_comparable_fact = numeric_comparable
+
+        # Rule 2-1: number+unit values without a measurement name must not conflict either.
+        if self._unit_value_conflict(unicodedata.normalize("NFC", left.text or ""),
+                                     unicodedata.normalize("NFC", right.text or "")):
+            return False
 
         # Rule 3: if both answers identify equipment, their official-name sets must match.
         left_equipment = set(left_facts.equipment_names)

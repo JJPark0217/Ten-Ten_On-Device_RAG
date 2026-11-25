@@ -252,7 +252,16 @@ class AnswerCheck:
     chosen_answer: str | None = None
     chosen_model_id: str | None = None
     chosen_token_logprobs: tuple[float, ...] | None = None
+    chosen_seed: int | None = None      # 대표 답변을 만든 시드. None이면 파이프라인이 첫 답변의 시드를 그대로 둔다(NFR-10)
     fail_reason: AbstainReason | None = None
+
+    @classmethod
+    def recheck_passed(cls, answer_confidence: float, chosen_answer: GeneratedAnswer) -> AnswerCheck:
+        """재확인 없이 통과(답변 신뢰도가 기준 이상). 대표 답변은 첫 답변 그대로다(6.4절)."""
+        return cls(method=AnswerCheckMethod.RECHECK, passed=True, agreeing=1, total=1,
+                   answer_confidence=answer_confidence, regenerations=0,
+                   chosen_answer=chosen_answer.text, chosen_model_id=chosen_answer.model_id,
+                   chosen_token_logprobs=chosen_answer.token_logprobs, chosen_seed=chosen_answer.seed)
 
 
 @dataclass(frozen=True)
@@ -309,6 +318,8 @@ class QueryContext:
     evidence: tuple[RetrievedChunk, ...] = ()        # 프롬프트에 실제로 넣은 k개
     answer: GeneratedAnswer | None = None
     answer_check: AnswerCheck | None = None
+    # 오프라인 재확인(6.4절)이 시도한 재생성 시드. 처리 로그 answer_check.seeds로 남는다(NFR-10). 재생성이 없으면 None
+    recheck_seeds: tuple[int, ...] | None = None
     abstain: AbstainNotice | None = None
     timing_ms: dict[str, float] = field(default_factory=dict)
     peak_rss_mb: float | None = None
