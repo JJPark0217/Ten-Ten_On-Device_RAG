@@ -118,6 +118,7 @@ def test_receive_batch_default_now_is_utc(db):
         dict(question=""),
         dict(answer=""),                                       # 답변인데 본문이 비었다
         dict(answer="  	 "),
+        dict(regenerations=-1),                                # ISS-219: CHECK 위반이 중복으로 숨지 않게
     ],
 )
 def test_receive_batch_rejects_whole_batch(db, bad):
@@ -337,6 +338,7 @@ def test_upload_over_max_is_422(env):
         dict(question=" "),
         dict(answer=""),
         dict(answer="   "),
+        dict(regenerations=-1),
     ],
 )
 def test_upload_rule_violation_is_422_and_stores_nothing(env, bad):
