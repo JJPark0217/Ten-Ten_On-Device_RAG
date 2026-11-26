@@ -113,27 +113,40 @@ class OfflineRecordRepository:
     def insert_ignore(
         self, device_id: str, records: Sequence[OfflineRecord], received_at: datetime
     ) -> tuple[list[str], list[str]]:
-        """records를 record_id 기준 INSERT OR IGNORE로 QUEUED 저장한다. (새로 넣은 id, 이미 있던 id)를 돌려준다.
+        """records를 QUEUED로 저장한다. (새로 넣은 id, 이미 있던 id)를 돌려준다.
 
         두 목록은 records 순서를 따른다. 같은 묶음 안에서 같은 record_id가 또 나오면 뒤의 것은 duplicates다.
         이미 있던 행이 다른 단말기의 것이어도 덮어쓰지 않고 duplicates로 센다(record_id는 단말기가 만든 UUID).
+
+        INSERT OR IGNORE는 쓰지 않는다. OR IGNORE는 기본 키 충돌뿐 아니라 CHECK·NOT NULL 위반도 조용히 건너뛰어,
+        규칙을 어긴 건이 저장 없이 duplicates로 답해지고 단말기에서 UPLOADED로 사라진다(ISS-219).
+        일반 INSERT가 IntegrityError를 내면 그 record_id 행이 이미 있을 때만 duplicates로 세고, 아니면 오류를 그대로 올린다.
         """
         received = utc_text(received_at)
         accepted: list[str] = []
         duplicates: list[str] = []
         for r in records:
-            cursor = self._connection.execute(
-                f"INSERT OR IGNORE INTO offline_records ({_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED')",
-                (
-                    r.record_id, device_id, utc_text(r.asked_at), r.question, r.risk_level,
-                    str(getattr(r.processing_mode, "value", r.processing_mode)), r.answer_text,
-                    None if r.abstain_reason is None else str(getattr(r.abstain_reason, "value", r.abstain_reason)),
-                    sources_json(r.evidence), r.answer_confidence, r.regenerations, r.db_version,
-                    r.access_level_at_query, received,
-                ),
-            )
-            (accepted if cursor.rowcount == 1 else duplicates).append(r.record_id)
+            try:
+                self._connection.execute(
+                    f"INSERT INTO offline_records ({_COLUMNS}) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED')",
+                    (
+                        r.record_id, device_id, utc_text(r.asked_at), r.question, r.risk_level,
+                        str(getattr(r.processing_mode, "value", r.processing_mode)), r.answer_text,
+                        None if r.abstain_reason is None else str(getattr(r.abstain_reason, "value", r.abstain_reason)),
+                        sources_json(r.evidence), r.answer_confidence, r.regenerations, r.db_version,
+                        r.access_level_at_query, received,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                # 실패한 문장만 되돌려지고 트랜잭션은 남는다. 기본 키 충돌(이미 있는 행)만 중복으로 센다
+                if self._connection.execute(
+                    "SELECT 1 FROM offline_records WHERE record_id = ?", (r.record_id,)
+                ).fetchone() is None:
+                    raise
+                duplicates.append(r.record_id)
+                continue
+            accepted.append(r.record_id)
         return accepted, duplicates
 
     def owners_of(self, record_ids: Collection[str]) -> dict[str, str]:

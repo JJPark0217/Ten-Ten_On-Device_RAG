@@ -96,6 +96,23 @@ def test_insert_ignore_unknown_device_violates_fk(db):
         OfflineRecordRepository(db).insert_ignore("없는-단말기", [rec("r1")], T0)
 
 
+def test_insert_check_violation_raises_instead_of_duplicate(db):
+    """ISS-219: CHECK(regenerations >= 0) 위반은 OR IGNORE처럼 중복으로 숨지 않고 오류로 올라간다."""
+    repo = OfflineRecordRepository(db)
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.insert_ignore(DEV_A, [rec("r1", regenerations=-1)], T0)
+    assert repo.get("r1") is None
+
+
+def test_insert_keeps_earlier_rows_in_transaction_after_duplicate(db):
+    """기본 키 충돌은 그 문장만 되돌린다. 같은 트랜잭션의 앞뒤 건은 남는다."""
+    repo = OfflineRecordRepository(db)
+    repo.insert_ignore(DEV_A, [rec("r1")], T0)
+    assert repo.insert_ignore(DEV_A, [rec("r2"), rec("r1"), rec("r3")], T0) == (["r2", "r3"], ["r1"])
+    db.commit()
+    assert repo.get("r2") is not None and repo.get("r3") is not None
+
+
 def test_claim_next_oldest_received_then_rowid(db):
     repo = OfflineRecordRepository(db)
     repo.insert_ignore(DEV_A, [rec("late")], T0 + timedelta(minutes=5))

@@ -16,16 +16,25 @@
 서버 시작 때 RUNNING 건을 QUEUED로 되돌리는 일은 create_app의 lifespan이 워커 시작 전에 한다(R-03).
 
 실패 처리(2026-11-24 결정):
-- 서버 결과가 FAILED이거나 처리 모드가 ERROR: 그 건을 QUEUED로 되돌리고, 같은 호출 안에서 그 건을 뺀 다음 QUEUED 건을
-  한 번 더 시도한다(한 호출이 최대 두 건).
-  - 다음 건이 성공(DONE)하면 서버 기반 문제가 아니라 앞 건의 문제로 보고 앞 건의 의심 횟수(메모리, record_id별)를 1
-    올리고 백오프는 초기화한다. 의심이 poison_limit(기본 POISON_LIMIT=3)에 닿으면 그 건을 FAILED로 두고 경고를 남기며
-    의심 기록을 지운다. 늘 ERROR가 나는 이력 하나가 뒤의 모든 단말기 이력을 막지 않게 하려는 것이다.
-  - 다음 건도 FAILED/ERROR이거나 다음 건이 없으면 서버 쪽 기반 장애로 보고 지수 백오프(failure_backoff_s에서 시작해
-    두 배씩, 최대 max_backoff_s)로 쉰다. 의심 횟수는 올리지 않는다. warning 로그는 연속 실패의 처음 한 번만 남긴다.
+- 서버 결과가 FAILED이거나 처리 모드가 ERROR: 그 건을 QUEUED로 되돌리고, 같은 호출 안에서 지금까지 실패한 건들을 뺀
+  다음 QUEUED 건을 이어서 시도한다. 한 호출에서 서버 처리 실패는 probe_limit(기본 PROBE_LIMIT=3)건까지 본다(ISS-218).
+  - 'LLM까지 거친 성공'만 서버가 멀쩡하다는 증거로 센다(ISS-217). 서버 결과가 ANSWERED이거나 answer_check가 있으면
+    답변 생성까지 간 것이다. 검색 단계에서 끝난 보류(NO_RESULT·LOW_CONFIDENCE, SAFE 경로의 장비 모호·수치 충돌)는
+    LLM을 부르지 않으므로 LLM이 죽어 있어도 DONE이 된다. 이런 건은 판정을 저장하고 대기열에서 빼되 증거로 세지 않는다.
+  - 뒤 건이 LLM까지 거쳐 성공하면 서버 기반 문제가 아니라 앞 건들의 문제로 보고, 이 호출에서 실패한 건마다 의심
+    횟수(메모리, record_id별)를 1 올리고 백오프는 초기화한다. 의심이 poison_limit(기본 POISON_LIMIT=3)에 닿으면 그 건을
+    FAILED로 두고 경고를 남기며 의심 기록을 지운다. 늘 ERROR가 나는 이력이 뒤의 모든 단말기 이력을 막지 않게 하려는 것이다.
+  - 실패가 probe_limit건에 닿거나, 더 시도할 건이 없는데 LLM을 거친 성공이 없으면 서버 쪽 기반 장애로 보고 지수
+    백오프(failure_backoff_s에서 시작해 두 배씩, 최대 max_backoff_s)로 쉰다. 의심 횟수는 올리지 않는다. warning 로그는
+    연속 실패의 처음 한 번만 남긴다.
+  - 탐색 중(앞 건이 실패한 뒤 다음 건으로 넘어가기 전)에는 질의 처리 풀을 다시 본다. 바쁘면 이 호출에서 실패한 건은
+    의심 없이 QUEUED로 두고 백오프 없이 멈춘다(YIELDED). 사용자 질의와 겹쳐 생긴 LLM 시간 초과는 이력 탓이 아니고,
+    사용자 질의를 먼저 처리해야 해서다. 겹친 질의가 실패 확인 전에 이미 끝났으면 가려내지 못한다(남는 한계).
+  - 한계: 늘 실패하는 이력이 대기열 맨 앞에 probe_limit건 이상 연속으로 있으면 기반 장애와 구별하지 못해 계속 백오프하고
+    뒤 이력이 막힌다. 근본 해결(실패 건을 DB에 다음 시도 시각과 함께 남겨 뒤로 보내기)은 스키마 변경이라 미뤘다(ISS-218).
   - 성공(DONE)한 건의 의심 기록은 지운다. 서버를 다시 시작하면 메모리가 비므로 처음부터 센다.
-  - 다음 건이 예상 못 한 예외로 FAILED가 된 경우는 서버 상태를 알 수 없으므로 앞 건은 의심 없이 QUEUED로 두고
-    백오프 없이 바로 다음 건을 본다(그 건은 이미 끝났으니 대기열이 줄어든다).
+  - 뒤 건이 예상 못 한 예외로 FAILED가 된 경우는 서버 상태를 알 수 없으므로 앞 건들은 의심 없이 QUEUED로 두고
+    백오프 없이 바로 다음 처리로 간다(그 건은 이미 끝났으니 대기열이 줄어든다).
   기반 장애에는 시도 상한을 두지 않는다(상한을 두면 서버가 멈춘 동안 정상 이력이 줄줄이 FAILED가 되어 잃는다).
 - 예상하지 못한 예외(빈 질문 같은 데이터 이상, 버그): FAILED로 두고 판정 행은 만들지 않으며 로그를 남긴다.
   FAILED는 다시 시도하지 않고 단말기에 전달하지 않는다. 관리 화면은 '검증 실패'로 따로 센다(일치율에서 뺀다).
@@ -59,7 +68,8 @@ from ondevice_rag.server.storage.post_verification_repository import PostVerific
 logger = logging.getLogger(__name__)
 
 AnswerWithLevel = Callable[[str, int], QueryResult]   # ServerQueryService.answer_with_level(question, access_level)
-POISON_LIMIT = 3     # 앞 건이 이만큼 의심받으면(다음 건은 성공하는데 그 건만 서버 처리 실패) FAILED로 둔다
+POISON_LIMIT = 3     # 앞 건이 이만큼 의심받으면(뒤 건은 LLM까지 거쳐 성공하는데 그 건만 서버 처리 실패) FAILED로 둔다
+PROBE_LIMIT = 3      # 한 호출에서 서버 처리 실패를 이만큼 보면 기반 장애로 보고 백오프한다(ISS-218). 2 이상
 _SQLITE_BUSY, _SQLITE_LOCKED = 5, 6
 
 
@@ -116,9 +126,11 @@ class _Outcome(enum.Enum):
     """한 번 처리한 결과. 스레드 루프가 다음에 얼마나 쉴지 정하는 데 쓴다."""
 
     EMPTY = "EMPTY"            # 처리할 건 없음
-    DONE = "DONE"              # 판정 저장
+    DONE = "DONE"              # 판정 저장(LLM까지 거친 성공. 서버가 멀쩡하다는 증거)
+    DONE_NO_LLM = "DONE_NO_LLM"  # 판정 저장했지만 LLM 전에 끝난 보류(서버 상태의 증거가 아님, ISS-217)
     RETRY = "RETRY"            # 서버 처리 실패로 QUEUED로 되돌림(백오프)
     FAILED = "FAILED"          # 예상 못 한 예외로 FAILED 처리
+    YIELDED = "YIELDED"        # 탐색 중 질의 처리 풀이 바빠 멈춤(실패 건은 의심 없이 QUEUED, 백오프 없음)
     BUSY = "BUSY"              # DB 잠금 대기 초과로 QUEUED로 되돌림(기반 장애처럼 백오프, 다음 건 시도·의심 없음)
 
 
@@ -135,6 +147,7 @@ class PostVerificationWorker:
         failure_backoff_s: float = 30.0,
         max_backoff_s: float = 300.0,
         poison_limit: int = POISON_LIMIT,
+        probe_limit: int = PROBE_LIMIT,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         """db_connect는 호출마다 새 연결을 돌려준다(워커 스레드 전용). is_busy는 QueryJobBoard.pool_count() > 0(결과 보관 중인 작업은 세지 않는다)."""
@@ -144,6 +157,9 @@ class PostVerificationWorker:
                 raise ValueError(f"{name}은 0 이상의 수여야 합니다: {value!r}")
         if isinstance(poison_limit, bool) or not isinstance(poison_limit, int) or poison_limit < 1:
             raise ValueError(f"poison_limit은 1 이상 정수여야 합니다: {poison_limit!r}")
+        if isinstance(probe_limit, bool) or not isinstance(probe_limit, int) or probe_limit < 2:
+            # 1이면 첫 실패에서 바로 백오프해 뒤 건을 시도하지 않으므로 의심이 쌓이지 않고 독 건 하나가 대기열을 막는다
+            raise ValueError(f"probe_limit은 2 이상 정수여야 합니다: {probe_limit!r}")
         if max_backoff_s < failure_backoff_s:
             raise ValueError("max_backoff_s는 failure_backoff_s보다 작을 수 없습니다")
         self._db_connect = db_connect
@@ -155,6 +171,7 @@ class PostVerificationWorker:
         self._failure_backoff_s = float(failure_backoff_s)
         self._max_backoff_s = float(max_backoff_s)
         self._poison_limit = poison_limit
+        self._probe_limit = probe_limit
         self._suspicion: dict[str, int] = {}          # record_id → 의심 횟수(메모리만. 서버를 다시 시작하면 비어 처음부터 센다)
         self._unrequeued: set[str] = set()            # 잠금 때문에 QUEUED로 되돌리지 못하고 RUNNING에 남은 record_id
         self._now = now if now is not None else (lambda: datetime.now(timezone.utc))
@@ -172,9 +189,9 @@ class PostVerificationWorker:
         return decide_verdict(record.answer_text, server_result, self._judge)
 
     def verify_next(self) -> bool:
-        """P-04. QUEUED 건을 처리했으면 True, 처리할 건이 없으면 False. 한 호출이 최대 두 건을 시도한다.
+        """P-04. QUEUED 건을 처리했으면 True, 처리할 건이 없으면 False.
 
-        앞 건이 서버 처리 실패(FAILED·ERROR)면 그 건을 뺀 다음 건을 한 번 더 시도한다(모듈 머리말의 실패 처리).
+        앞 건이 서버 처리 실패(FAILED·ERROR)면 실패한 건들을 뺀 다음 건을 이어서 시도한다(모듈 머리말의 실패 처리).
         한 건의 흐름: claim_next(RUNNING, commit) → 단말기의 현재 access_level 읽기 → 등급 = min(등급들) →
         answer_with_level → judge → post_verifications 저장과 DONE을 한 트랜잭션으로 commit.
         실패 처리는 모듈 머리말을 따른다.
@@ -189,19 +206,35 @@ class PostVerificationWorker:
         try:
             records = OfflineRecordRepository(connection)
             self._requeue_leftovers(connection, records)
-            outcome, first = self._attempt(connection, records, None)
-            if outcome is _Outcome.BUSY:
-                return _Outcome.RETRY           # 잠금은 이력 탓이 아니다. 다음 건으로 가르지 않고 백오프한다
-            if outcome is not _Outcome.RETRY:
-                return outcome
-            # 앞 건이 서버 처리에 실패했다. 그 건을 뺀 다음 건이 되는지 보아 앞 건의 문제인지 서버 문제인지 가른다
-            outcome, _second = self._attempt(connection, records, {first})
-            if outcome is _Outcome.DONE:
-                self._suspect(connection, records, first)
-                return _Outcome.DONE
-            if outcome is _Outcome.FAILED:
-                return _Outcome.FAILED          # 다음 건이 예외로 끝났다. 서버 상태는 모르므로 의심 없이 둔다
-            return _Outcome.RETRY               # 다음 건이 없거나 그 건도 서버 처리 실패 → 기반 장애
+            failed: list[str] = []              # 이 호출에서 서버 처리에 실패해 QUEUED로 되돌린 건
+            while True:
+                outcome, record_id = self._attempt(connection, records, failed)
+                if outcome is _Outcome.BUSY:
+                    return _Outcome.RETRY       # 잠금은 이력 탓이 아니다. 다음 건으로 가르지 않고 백오프한다
+                if outcome is _Outcome.FAILED:
+                    return _Outcome.FAILED      # 예외로 끝났다. 서버 상태는 모르므로 앞 건들은 의심 없이 둔다
+                if outcome is _Outcome.EMPTY:
+                    return _Outcome.RETRY if failed else _Outcome.EMPTY   # 실패만 있고 성공 증거 없음 → 기반 장애
+                if outcome is _Outcome.DONE:
+                    for failed_id in failed:    # LLM까지 거쳐 성공했으니 서버는 멀쩡하다 → 앞 건들 탓
+                        self._suspect(connection, records, failed_id)
+                    return _Outcome.DONE
+                if outcome is _Outcome.DONE_NO_LLM:
+                    if not failed:
+                        return _Outcome.DONE_NO_LLM
+                    if self._stop.is_set():
+                        return _Outcome.RETRY
+                    if self._pool_busy():
+                        return _Outcome.YIELDED # 사용자 질의가 먼저다. 실패 건은 의심 없이 둔다
+                    continue                    # 증거가 아니다. 실패 횟수에 넣지 않고 다음 건을 본다
+                # RETRY: 서버 처리 실패
+                if self._stop.is_set():
+                    return _Outcome.RETRY
+                if self._pool_busy():
+                    return _Outcome.YIELDED     # 사용자 질의와 겹친 실패일 수 있다. 이력 탓으로 세지 않는다
+                failed.append(record_id)
+                if len(failed) >= self._probe_limit:
+                    return _Outcome.RETRY       # 실패만 이어진다 → 기반 장애로 보고 백오프
         finally:
             connection.close()
 
@@ -228,12 +261,12 @@ class PostVerificationWorker:
             self._mark_failed(connection, records, record.record_id)
             self._suspicion.pop(record.record_id, None)
             return _Outcome.FAILED, record.record_id
-        if outcome is _Outcome.DONE:
+        if outcome in (_Outcome.DONE, _Outcome.DONE_NO_LLM):
             self._suspicion.pop(record.record_id, None)
         return outcome, record.record_id
 
     def _suspect(self, connection: sqlite3.Connection, records: OfflineRecordRepository, record_id: str) -> None:
-        """다음 건은 성공했는데 이 건만 서버 처리에 실패했다. 의심 횟수를 올리고 한도에 닿으면 FAILED로 둔다."""
+        """뒤 건은 LLM까지 거쳐 성공했는데 이 건은 서버 처리에 실패했다. 의심 횟수를 올리고 한도에 닿으면 FAILED로 둔다."""
         count = self._suspicion.get(record_id, 0) + 1
         if count < self._poison_limit:
             self._suspicion[record_id] = count
@@ -247,7 +280,7 @@ class PostVerificationWorker:
             logger.exception("의심이 쌓인 건을 FAILED로 바꾸지 못했습니다: record_id=%s", record_id)
             return
         if changed:
-            logger.warning("다른 건은 성공하는데 이 건만 서버 처리에 %d번 실패해 FAILED로 둡니다: record_id=%s",
+            logger.warning("다른 건은 성공하는데 이 건은 서버 처리에 %d번 실패해 FAILED로 둡니다: record_id=%s",
                            self._poison_limit, record_id)
 
     def _process(
@@ -273,7 +306,10 @@ class PostVerificationWorker:
         if not records.set_status(record.record_id, "DONE", expected="RUNNING"):
             raise RuntimeError(f"RUNNING이 아니어서 DONE으로 바꾸지 못했습니다: {record.record_id}")
         connection.commit()
-        return _Outcome.DONE
+        # ANSWERED이거나 answer_check가 있으면 답변 생성(LLM)까지 갔다. 검색 단계 보류는 둘 다 없다(ISS-217)
+        if answered or result.answer_check is not None:
+            return _Outcome.DONE
+        return _Outcome.DONE_NO_LLM
 
     @staticmethod
     def _current_level(connection: sqlite3.Connection, record: StoredOfflineRecord) -> int:
@@ -334,7 +370,9 @@ class PostVerificationWorker:
         """처리 결과에 따라 다음 건까지 쉴 시간(초)을 정하고 백오프 상태를 고친다.
 
         EMPTY는 idle_wait_s(notify로 깬다). RETRY는 지금 백오프 값을 쓰고 두 배로 늘린다(max_backoff_s까지).
-        DONE은 백오프를 처음 값으로 되돌리고 바로 다음 건을 본다. FAILED는 백오프를 건드리지 않고 바로 다음 건을 본다.
+        DONE은 백오프를 처음 값으로 되돌리고 바로 다음 건을 본다. FAILED·DONE_NO_LLM·YIELDED는 백오프를 건드리지 않고
+        바로 다음 건을 본다(DONE_NO_LLM은 LLM을 거치지 않아 서버가 회복했다는 증거가 아니다, ISS-217. YIELDED 뒤에는
+        스레드 루프가 질의 처리 풀이 한가해질 때까지 기다린다).
         """
         if outcome is _Outcome.EMPTY:
             return self._idle_wait_s
@@ -355,17 +393,21 @@ class PostVerificationWorker:
 
     # ------------------------------------------------------------ 스레드
 
+    def _pool_busy(self) -> bool:
+        """질의 처리 풀이 바쁜지. is_busy가 없으면 False, 읽다 예외가 나면 바쁜 것으로 본다."""
+        if self._is_busy is None:
+            return False
+        try:
+            return bool(self._is_busy())
+        except Exception:
+            logger.exception("질의 처리 풀 상태를 읽지 못했습니다. 바쁜 것으로 봅니다")
+            return True
+
     def _run(self) -> None:
         while not self._stop.is_set():
-            if self._is_busy is not None:
-                try:
-                    busy = bool(self._is_busy())
-                except Exception:
-                    logger.exception("질의 처리 풀 상태를 읽지 못했습니다. 바쁜 것으로 봅니다")
-                    busy = True
-                if busy:
-                    self._stop.wait(self._busy_wait_s)
-                    continue
+            if self._pool_busy():
+                self._stop.wait(self._busy_wait_s)
+                continue
             self._wake.clear()          # 처리하는 동안 온 notify는 남겨 두어 다음 대기를 바로 끝낸다
             try:
                 outcome = self._process_next()
