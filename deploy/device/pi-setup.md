@@ -44,8 +44,23 @@
     # 폐쇄망 Pi
     PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install --no-index --find-links <wheel 폴더> llama-cpp-python==0.3.36
     ```
-    새 가상 환경에서 이 순서로 설치해 `DOTPROD = 1`과 모델 적재·생성이 되는 것을 확인했습니다. 네트워크를 실제로 끊지는 않았고 `--no-index`로 색인을 쓰지 않게만 했습니다. 나머지 패키지(`requirements.txt`의 chromadb·sentence-transformers·PyTorch 등) 묶음은 ISS-166에서 확인합니다.
-- ☐ Python 가상 환경을 만들고 위 wheel을 먼저 설치한 뒤 `deploy/device/requirements.txt`를 설치합니다. 기존 `/opt/ondevice-rag/.venv`의 wheel을 바꿀 때는 서비스를 멈추고 `sudo /opt/ondevice-rag/.venv/bin/python -m pip install --no-deps --force-reinstall <wheel>`로 설치합니다. 그 venv의 `pip` 스크립트는 첫 줄이 다른 venv를 가리킬 수 있어 `.venv/bin/pip`을 직접 부르지 않습니다. 되돌릴 이전 wheel도 보관합니다.
+    새 가상 환경에서 이 순서로 설치해 `DOTPROD = 1`과 모델 적재·생성이 되는 것을 확인했습니다. 네트워크를 실제로 끊지는 않았고 `--no-index`로 색인을 쓰지 않게만 했습니다. 나머지 패키지까지 한 번에 묶는 법은 아래 항목에 있습니다.
+- ☑ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 `deploy/device/constraints-pi5.txt`(Pi 5에서 확인한 버전) 범위로 설치합니다(11-27, ISS-166). 폐쇄망이면 인터넷이 되는 aarch64·Python 3.11 쪽(다른 Pi 5 등)에서 wheel을 모두 받아 옮깁니다.
+  ```sh
+  # 인터넷이 되는 쪽: 고정 버전 wheel 받기(torch +cpu 판은 PyTorch CPU 색인에만 있음)
+  python -m pip download -d <wheel 폴더> --no-deps -r deploy/device/constraints-pi5.txt \
+    --extra-index-url https://download.pytorch.org/whl/cpu
+  cp <llama-cpp-python 소스 빌드 wheel> <wheel 폴더>/
+  # 폐쇄망 Pi: 색인 없이 설치
+  python3 -m venv .venv
+  PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install --no-index --find-links <wheel 폴더> \
+    -r deploy/device/requirements.txt -c deploy/device/constraints-pi5.txt
+  .venv/bin/python -m pip check
+  ```
+  - 묶음은 wheel 98개, 약 350MB입니다(torch 163MB, scipy 32MB, onnxruntime 23MB, chromadb 22MB, llama-cpp-python 21MB 순). 모두 aarch64 wheel이 있어 Pi에서 빌드할 것은 llama-cpp-python 하나뿐입니다. 설치는 약 100초, venv는 약 1.7GB입니다.
+  - `pip freeze`는 기본으로 setuptools를 빼는데 torch가 `setuptools>=77.0.3`을 실행 의존성으로 요구합니다. 버전을 다시 뽑을 때는 `pip freeze --all`을 씁니다(빠뜨리면 폐쇄망 설치가 `No matching distribution found for setuptools`로 멈춥니다).
+  - 새 venv에서 torch·chromadb·sentence-transformers 가져오기, e5-small 적재·임베딩, chromadb 추가·검색, sLLM 적재·생성까지 확인했습니다. 첫 실행 기준 가져오기 약 8초, e5-small 적재 약 16초(두 번째부터 약 3초), 최대 RSS 약 3.0GB입니다. 서비스는 부팅 뒤 약 50초에 화면 응답을 시작했고(sLLM 적재 17.7초 포함) 서비스 프로세스 RSS는 약 3.2GB(모델 파일 매핑 포함), 시스템 전체 사용은 약 3.1GB/8GB입니다.
+  - 기존 `/opt/ondevice-rag/.venv`의 wheel을 바꿀 때는 서비스를 멈추고 `sudo /opt/ondevice-rag/.venv/bin/python -m pip install --no-deps --force-reinstall <wheel>`로 설치합니다. 그 venv의 `pip` 스크립트는 첫 줄이 다른 venv를 가리킬 수 있어 `.venv/bin/pip`을 직접 부르지 않습니다. 되돌릴 이전 wheel도 보관합니다.
 - ☐ 모델 파일을 `models/` 아래에 둡니다(아래 1-2).
 - ☐ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다).
   ```sh
