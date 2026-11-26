@@ -263,7 +263,8 @@ def test_suspend_after_reset_credential_still_requires_wipe(repo, record):
     assert rec.wipe_required is True and rec.wipe_seq == 1 and rec.device_token_hash is None
 
 
-def test_suspend_reset_after_wipe_report_does_not_require_wipe_again(repo):
+def test_suspend_reset_after_wipe_report_without_heartbeat_does_not_require_wipe_again(repo):
+    """삭제 완료 뒤 heartbeat 기록이 한 번도 없으면(토큰만 받은 채 연결 확인 전) 재설정→사용 중지에서 새 지시가 없다."""
     _active(repo)
     repo.claim_credential("d1", "tok")
     repo.record_sync_complete("d1", 2, 5, wiped=False)
@@ -274,6 +275,46 @@ def test_suspend_reset_after_wipe_report_does_not_require_wipe_again(repo):
     assert repo.suspend("d1") is True
     rec = repo.get("d1")
     assert rec.wipe_required is False and rec.wipe_seq == 1
+
+
+def test_suspend_reset_after_wipe_report_with_heartbeat_requires_wipe_again(repo):
+    """삭제 보고 뒤 heartbeat가 있었으면 재승인→재설정→사용 중지에서 다시 지시한다(토큰을 그대로 둔 재승인과 같은 동작)."""
+    _active(repo)
+    repo.claim_credential("d1", "tok")
+    repo.touch_last_seen("d1", "2026-11-26T00:00:00Z")
+    repo.record_sync_complete("d1", 2, 5, wiped=False)
+    repo.suspend("d1")
+    assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1, now="2026-11-26T00:00:10Z") is True
+    repo.touch_last_seen("d1", "2026-11-26T00:00:15Z")         # 사용 중지 중에도 heartbeat는 온다
+    repo.approve("d1", "n", 2)
+    repo.reset_credential("d1")
+    assert repo.suspend("d1") is True
+    rec = repo.get("d1")
+    assert rec.wipe_required is True and rec.wipe_seq == 2 and rec.device_token_hash is None
+    assert rec.credential_pickup_pending is True                # 사용 중지 상태에서도 토큰을 한 번 받아 지시를 받는다
+
+
+def test_suspend_after_reset_with_heartbeat_but_lost_sync_report_requires_wipe(repo):
+    """ISS-154 ①: 동기화는 마쳤지만 완료 보고가 닿기 전(서버 동기화 기록 NULL)에 재설정→사용 중지해도 지시한다."""
+    _active(repo)
+    repo.claim_credential("d1", "tok")
+    repo.touch_last_seen("d1", "2026-11-26T00:00:00Z")         # 동기화 전 heartbeat(동기화는 연결 확인 뒤에만 시작)
+    rec = repo.get("d1")
+    assert rec.applied_level is None and rec.synced_db_version is None
+    assert repo.reset_credential("d1") is True
+    assert repo.suspend("d1") is True
+    rec = repo.get("d1")
+    assert rec.wipe_required is True and rec.wipe_seq == 1
+    assert rec.device_token_hash is None and rec.credential_pickup_pending is True
+
+
+def test_suspend_with_only_heartbeat_record_requires_wipe(repo):
+    """토큰·동기화 기록 없이 heartbeat 기록만 남은 ACTIVE 단말기도 지시한다(각 조건이 단독으로 충분한지)."""
+    _active(repo)
+    repo.touch_last_seen("d1", "2026-11-26T00:00:00Z")
+    assert repo.suspend("d1") is True
+    rec = repo.get("d1")
+    assert rec.wipe_required is True and rec.wipe_seq == 1
 
 
 def test_suspend_only_active(repo):

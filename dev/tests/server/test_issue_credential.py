@@ -188,6 +188,35 @@ def test_token_from_suspended_pickup_works_for_heartbeat_and_wipe_report_only(se
     assert repo.get(DID).wipe_required is False
 
 
+def test_lost_sync_report_then_reset_and_suspend_still_delivers_wipe(service, conn, repo):
+    """ISS-154 ①: 수령 → heartbeat(실제 record_heartbeat) → 단말기 동기화(완료 보고 유실) → 재설정 → 사용 중지.
+    서버 동기화 기록은 NULL이지만 heartbeat 기록으로 지시가 걸리고, 단말기는 토큰을 받아 삭제까지 간다."""
+    from ondevice_rag.ragcore.domain.api_schemas import HeartbeatQuery
+    from ondevice_rag.server.devices.device_token_verifier import DeviceEndpoint, DeviceTokenVerifier
+
+    _register(service, conn, approve=True)
+    old = service.issue_credential(DID, SECRET).device_token
+    verifier = DeviceTokenVerifier(conn)
+    first = service.record_heartbeat(verifier.authenticate(old, DeviceEndpoint.HEARTBEAT), HeartbeatQuery(db_version=0))
+    assert first.sync_required                                          # 이 응답으로 동기화를 시작한다(보고는 유실)
+    rec = repo.get(DID)
+    assert rec.last_seen_at is not None and rec.applied_level is None and rec.synced_db_version is None
+    assert repo.reset_credential(DID) and repo.suspend(DID)
+    conn.commit()
+    rec = repo.get(DID)
+    assert rec.status == "SUSPENDED" and rec.wipe_required and rec.wipe_seq == 1
+
+    token = service.issue_credential(DID, SECRET).device_token          # 사용 중지 상태에서 한 번 받는다
+    assert token
+    reply = service.record_heartbeat(verifier.authenticate(token, DeviceEndpoint.HEARTBEAT),
+                                     HeartbeatQuery(db_version=5, applied_level=2))
+    assert reply.wipe_required and reply.wipe_seq == 1 and not reply.sync_required
+    verifier.authenticate(token, DeviceEndpoint.WIPE_REPORT)
+    assert repo.record_sync_complete(DID, None, None, True, wipe_seq=reply.wipe_seq)
+    conn.commit()
+    assert repo.get(DID).wipe_required is False
+
+
 def test_reapproval_after_suspended_pickup_keeps_the_token(service, conn, repo):
     _reset_then_suspend(service, conn, repo)
     token = service.issue_credential(DID, SECRET).device_token
