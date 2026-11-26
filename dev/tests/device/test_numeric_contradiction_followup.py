@@ -377,3 +377,34 @@ def test_하이픈으로_이은_AC_DC_접두_값은_띄어_쓴_값과_같다(evi
 
 def test_하이픈으로_이은_접두_값도_틀리면_모순이다():
     assert contradictions("전원은 DC-24V를 쓴다.", "전원은 DC 12V입니다 [1].")
+
+
+# ---------------------------------------------------------------- 변이 시험으로 보강한 시험 (ISS-207·208)
+
+@pytest.mark.parametrize("answer", ["350 kPa는 안 돼요 [1].", "350 kPa는 안 된다 [1]."])
+def test_안_돼_안_된다도_질문_값을_평가하는_말(answer):
+    assert contradictions("운전 압력은 300 kPa이다.", answer, "350 kPa로 해도 되나요?") == ()
+
+
+def test_항목_비교의_구제는_같은_맥락이라도_항목이_다르면_세지_않는다():
+    evidence = "모터 회전수는 1500 rpm이다. 모터 속도는 1800 rpm이다."
+    answer = "네, 모터 회전수는 2000 rpm으로 하고 모터 속도는 1800 rpm입니다 [1]."
+    found = contradictions(evidence, answer, "모터 회전수를 2000 rpm으로 하면 되나요?")
+    assert any(c.answer_value == 2000.0 for c in found)
+
+
+def test_다른_단위의_문턱_구간은_항목_비교의_범위를_바꾸지_않는다():
+    evidence = "운전 압력은 100~150 kPa이다. 냉각수가 100~150 ℃이면 경보한다."
+    assert contradictions(evidence, "운전 압력은 120 kPa입니다 [1].") == ()
+
+
+def test_문턱_구간은_두_끝이_모두_같아야_항목_비교에서_점이_된다():
+    evidence = "운전 압력은 100~150 kPa이다. 120~150 kPa이면 경보한다."
+    assert contradictions(evidence, "운전 압력은 110 kPa입니다 [1].") == ()
+
+
+def test_가장_가까운_근거_값은_구간의_높은_끝까지_본다():
+    # 1100시간과 가장 가까운 근거 값은 교체 주기 구간의 높은 끝(1000시간)이다. 1500시간 점검은 구제하지 못한다
+    evidence = "교체 주기는 500~1000시간이다. 점검 주기는 1500시간이다."
+    answer = "네, 1100시간마다 교체하고 1500시간마다 점검합니다 [1]."
+    assert contradictions(evidence, answer, "1100시간마다 교체하면 되나요?")
