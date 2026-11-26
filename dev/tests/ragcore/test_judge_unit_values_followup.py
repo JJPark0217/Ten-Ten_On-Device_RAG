@@ -48,3 +48,10 @@ def test_알려진_한계_값의_짝이_바뀐_답은_현재_일치로_본다():
 def test_AC_접두가_붙은_전압은_띄어_써도_일치하고_값이_다르면_불일치():
     assert agrees("정격 전압은 AC220V입니다.", "정격 전압은 AC 220V입니다.")
     assert not agrees("정격 전압은 AC220V입니다.", "정격 전압은 AC380V입니다.")
+
+
+def test_AC_DC_접두_뒤_하이픈은_음수가_아니다():
+    # ISS-209: 'DC-24V'를 -24 V로 읽어 'DC 24V'와 불일치가 되던 경우
+    assert agrees("전원은 DC-24V입니다.", "전원은 DC 24V입니다.")
+    assert agrees("정격 전압은 AC-220V입니다.", "정격 전압은 AC220V입니다.")
+    assert not agrees("전원은 DC-24V입니다.", "전원은 DC 12V입니다.")
