@@ -23,6 +23,7 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     ApproveDeviceRequest,
     ChangeAccessLevelRequest,
     SuspendDeviceRequest,
+    ResetCredentialRequest,
 )
 from ondevice_rag.ragcore.domain.enums import ErrorCode
 from ondevice_rag.server.documents.document_catalog_service import DocumentCatalogService
@@ -458,6 +459,25 @@ def suspend_device(device_id: str, payload: SuspendDeviceRequest, request: Reque
     if not _is_admin(request):
         return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
     return _run_device_admin_action(request, lambda service: service.suspend(
+        device_id,
+        payload.admin_password,
+    ))
+
+
+@router.post(api_paths.ADMIN_DEVICE_RESET_CREDENTIAL, status_code=204)
+def reset_device_credential(
+    device_id: str,
+    payload: ResetCredentialRequest,
+    request: Request,
+) -> Response:
+    """토큰 재설정(I-45, 5.5절 8번). 응답 유실로 토큰을 잃은 ACTIVE 단말기가 /credential로 새 토큰을 한 번 받게 한다.
+
+    동기 def다(관리자 암호 PBKDF2 확인이 느려 async면 이벤트 루프가 막힌다). 오류 변환은 _device_action_error:
+    암호 불일치 403, 없는 단말기 404, ACTIVE가 아니거나 형식 오류 422. 로그는 서비스가 남긴다.
+    """
+    if not _is_admin(request):
+        return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
+    return _run_device_admin_action(request, lambda service: service.reset_credential(
         device_id,
         payload.admin_password,
     ))
