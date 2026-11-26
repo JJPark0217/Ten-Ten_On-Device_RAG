@@ -240,6 +240,18 @@ def test_numpy_bool과_numpy_출처_값은_TypeError(repo, conn):
     assert repo.count_pending(conn) == 0
 
 
+@pytest.mark.parametrize("level", [0, 4, -1])
+def test_등급이_1에서_3_밖이면_기록하지_않는다(repo, conn, level):
+    with pytest.raises(ValueError, match="1~3"):        # 서버가 묶음을 422로 거절할 이력을 처음부터 남기지 않는다
+        record(repo, conn, access_level_at_query=level)
+    assert repo.count_pending(conn) == 0
+
+
+@pytest.mark.parametrize("level", [1, 3])
+def test_등급_경계_1과_3은_기록한다(repo, conn, level):
+    assert record(repo, conn, access_level_at_query=level).access_level_at_query == level
+
+
 def test_정수_신뢰도는_float로_저장한다(repo, conn):
     rec = record(repo, conn, answered(answer_check=check_of(confidence=1)))
     assert type(rec.answer_confidence) is float

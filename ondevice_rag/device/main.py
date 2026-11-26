@@ -41,7 +41,7 @@
 공통 코어 연결 (D-40, 11-16 PR #31·#42 머지 뒤):
     QueryPipeline(C-20)에 임베딩·Vector DB·sLLM·답변 검증기·위험도 분류기를 넣고, 처리 주체 DEVICE·설정 원본·데이터 기준
     폴더(처리 로그 logs/query-YYYYMMDD.jsonl, C-24·D-39)를 넘긴다. 이 파이프라인을 규칙 적재 포장 RuleAwarePipeline(D-21)으로
-    감싸, 데이터 폴더의 동기화 규칙(var/rules/<버전>.json) → 프로그램 폴더에 함께 설치된 rules/v3.json → 내장 기본 키워드
+    감싸, 데이터 폴더의 동기화 규칙(var/rules/<버전>.json) → 프로그램 폴더에 함께 설치된 가장 큰 번호의 rules/v<N>.json → 내장 기본 키워드
     순으로 쓴다. 운용 모드·전환 여부·질문 시각·진행 단계·취소·device_id는 질문마다 coordinator가 run()에 넘긴다
     (ISS-125, ISS-162).
     부품 모듈이 없거나 D-40이 가정한 생성 방법과 다르면 MissingComponent를 낸다. 기본은 그때 시작을 멈춘다. 개발·시연용으로
@@ -87,6 +87,8 @@ from ondevice_rag.device.runtime.resource_monitor import ResourceMonitor
 from ondevice_rag.device.runtime.system_sensor import SystemSensor
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsView
 from ondevice_rag.device.storage.offline_history_repository import OfflineHistoryRepository
+from ondevice_rag.device.sync.offline_history_uploader import OfflineHistoryUploader
+from ondevice_rag.device.sync.post_verification_inbox import PostVerificationInbox
 from ondevice_rag.device.sync.device_rule_store import DeviceRuleStore
 from ondevice_rag.device.sync.device_sync_agent import DeviceSyncAgent
 from ondevice_rag.device.sync.index_lock import IndexLock
@@ -96,6 +98,7 @@ from ondevice_rag.device.ui.ui_routes import QueryWorker, UiEndpoints
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database import database_connection
 from ondevice_rag.ragcore.database_initializer import initialize_database
+from ondevice_rag.ragcore.domain.api_schemas import OFFLINE_UPLOAD_MAX
 from ondevice_rag.ragcore.domain.enums import ProcessedBy
 from ondevice_rag.ragcore.domain.objects import QueryResult, ResourceSnapshot, SearchScope
 
@@ -158,6 +161,14 @@ def _positive_int(value: object, key: str, default: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise DeviceConfigError(f"{key}는 1 이상의 정수여야 합니다: {value!r}")
     return value
+
+
+def _upload_batch(value: object) -> int:
+    """sync.upload_batch. 서버가 한 번에 받는 최대치(OFFLINE_UPLOAD_MAX, 8.2절)를 넘으면 매 업로드가 422가 되므로 시작 때 막는다."""
+    size = _positive_int(value, "sync.upload_batch", OFFLINE_UPLOAD_MAX)
+    if size > OFFLINE_UPLOAD_MAX:
+        raise DeviceConfigError(f"sync.upload_batch는 {OFFLINE_UPLOAD_MAX} 이하여야 합니다: {value!r}")
+    return size
 
 
 def _text(value: object, key: str, default: str | None = None) -> str | None:
@@ -244,6 +255,7 @@ class DeviceConfig:
     heartbeat_interval_s: float = 5.0
     server_timeout_s: float = SERVER_TIMEOUT_S
     page_size: int = 200
+    upload_batch: int = OFFLINE_UPLOAD_MAX   # sync.upload_batch(7.5절). 오프라인 이력 업로드 1회 건수, 1~OFFLINE_UPLOAD_MAX
     answer_check: str = "NONE"
     recheck: RecheckConfig | None = None   # answer_check.device가 RECHECK일 때만 읽는다(V-14). NONE이면 None
     device_llm_path: Path | None = None
@@ -294,6 +306,7 @@ class DeviceConfig:
             server_timeout_s=_positive_number(device.get("server_timeout_s"), "device.server_timeout_s",
                                               SERVER_TIMEOUT_S),
             page_size=_positive_int(sync.get("page_size"), "sync.page_size", 200),
+            upload_batch=_upload_batch(sync.get("upload_batch")),
             answer_check=answer_check,
             recheck=recheck,
             device_llm_path=_path(models.get("device_llm_path"), "models.device_llm_path", base_dir),
@@ -547,10 +560,10 @@ class DefaultDeviceCore:
         - config: 설정 원본(confidence·mode 등 7.5절 키). data_root: 처리 로그를 단말기 데이터 폴더 logs/에 쓴다.
           내부망 질의 요약 줄(QuerySummaryLog, D-39)과 같은 파일이다
         - 규칙: 데이터 폴더의 동기화 규칙 var/rules/<버전>.json(device_settings.rules_version) → 프로그램 폴더에 함께
-          설치된 rules/v3.json → 내장 기본 키워드 순. 규칙 파일이 깨져도 질문과 시작은 멈추지 않는다(RuleAwarePipeline
-          문서). 마지막 후보(내장 기본 키워드)는 QueryPipeline이 rules/v3.json을 다시 읽지 않도록 내장 키워드로 만든
+          설치된 가장 큰 번호의 rules/v<N>.json → 내장 기본 키워드 순. 규칙 파일이 깨져도 질문과 시작은 멈추지 않는다(RuleAwarePipeline
+          문서). 마지막 후보(내장 기본 키워드)는 QueryPipeline이 가장 큰 번호의 rules/v<N>.json을 다시 읽지 않도록 내장 키워드로 만든
           규칙을 넘긴다(rule_bundle=None이면 QueryPipeline이 그 파일을 읽어, 그 파일이 깨졌을 때 시작이 멈춘다).
-          DB 연결이 없으면(시험용 부품) 포장 없이 QueryPipeline의 기본 규칙(rules/v3.json)으로 만든다"""
+          DB 연결이 없으면(시험용 부품) 포장 없이 QueryPipeline의 기본 규칙(가장 큰 번호의 rules/v<N>.json)으로 만든다"""
         cls = _load_class("ondevice_rag.ragcore.pipeline.query_pipeline", "QueryPipeline", "QueryPipeline(C-20)")
         config = parts.config
         kwargs: dict[str, Any] = dict(
@@ -856,12 +869,16 @@ class DeviceApp:
         Vector DB 없이 시작했으면 동기화 워커를 만들지 않는다. 동기화·전체 삭제(NFR-12)가 매번 실패하며 30초마다 오류를
         남기기 때문이다. 화면의 '지금 동기화'는 '지금은 동기화를 할 수 없습니다'(503)로 답한다."""
         self.sync_agent: DeviceSyncAgent | None = None
+        # 사후 검증(P-01·P-09): 이력 업로드(3단계)와 결과 수신(10단계). 수신함은 화면(SCR-D05·배지)도 같이 쓴다
+        self.verification_inbox = PostVerificationInbox(self.connect, self.api)
         if self.vector_store is not None:
             self.sync_agent = DeviceSyncAgent(
                 self.connect, self.switcher, self.api, embedding_model_id=self.embedding_model_id,
                 rules_dir=self.config.paths.rules, page_size=self.config.page_size, monitor=self.connection_monitor,
                 view=self.settings, settle_s=self.config.settle_s,
-                link_connect=self.monitor_connect)   # 연결 알림 안의 삭제 지시 저장은 모니터와 같은 짧은 대기 연결로(ISS-173)
+                link_connect=self.monitor_connect,   # 연결 알림 안의 삭제 지시 저장은 모니터와 같은 짧은 대기 연결로(ISS-173)
+                uploader=OfflineHistoryUploader(self.connect, self.api, batch_size=self.config.upload_batch),
+                inbox=self.verification_inbox)
         else:
             logger.warning("Vector DB가 없어 동기화 워커를 시작하지 않습니다. 이 상태에서는 동기화와 전체 삭제를 할 수 "
                            "없습니다(개발·시연용)")
@@ -871,7 +888,7 @@ class DeviceApp:
         self.endpoints = UiEndpoints(worker=self.worker, presenter=self.presenter, connect=self.connect,
                                      monitor=self.connection_monitor, sync=self.sync_agent,
                                      source_text=None,       # VectorStore에 본문 조회가 생기면 넘긴다(ISS-133)
-                                     unread_count=None)      # 사후 검증(P-10)이 들어오면 넘긴다
+                                     verifications=self.verification_inbox)   # 사후 검증 결과 패널·알림 배지(P-10·P-19)
         if self.sync_agent is not None:
             self.sync_agent.start()
             self._stoppers.append(("동기화 워커", self.sync_agent.stop))

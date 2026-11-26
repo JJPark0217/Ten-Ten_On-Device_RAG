@@ -95,7 +95,7 @@ class DeviceRuleStore:
             raise RuleFileInvalid(f"규칙 파일 {path.name}이 규칙 형식에 맞지 않습니다: {error}") from None
 
     def load_packaged(self) -> dict | None:
-        """저장소(또는 설치 폴더)에 같이 들어 있는 기본 규칙 파일(rules/v3.json)을 읽는다. 파일이 없으면 None, 있는데 깨졌으면 RuleFileInvalid.
+        """저장소(또는 설치 폴더)에 같이 들어 있는 기본 규칙 파일(가장 큰 번호의 rules/v<N>.json)을 읽는다. 파일이 없으면 None, 있는데 깨졌으면 RuleFileInvalid.
 
         동기화로 받은 규칙이 없거나 쓸 수 없을 때의 대체다. QueryPipeline에 이 판단을 맡기지 않는 까닭: 파일이 없을 때 경고 없이 내장 키워드로 돌고,
         깨졌을 때는 생성자가 예외를 내기 때문이다."""

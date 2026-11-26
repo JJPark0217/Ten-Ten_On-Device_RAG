@@ -232,8 +232,9 @@ def test_reply_follows_current_record_not_identity_snapshot(service):
 
 
 # ---- 8. results_ready ----
-def test_results_ready_is_false_until_p08(service, conn):
+def test_results_ready_follows_undelivered_and_is_false_when_suspended(service, conn):
     _active(service)
+    assert _hb(service, 0, 2).results_ready is False          # 판정 없음
     conn.execute(
         """INSERT INTO offline_records(record_id, device_id, asked_at, question, processing_mode, evidence_json,
                db_version, access_level_at_query, received_at, verify_status)
@@ -242,9 +243,13 @@ def test_results_ready_is_false_until_p08(service, conn):
     )
     conn.execute("INSERT INTO post_verifications(record_id, verdict, verified_at) VALUES ('r1', 'MATCH', 't')")
     conn.commit()
-    assert _hb(service, 0, 2).results_ready is False
-    service.suspend(DID, "pw")
+    assert _hb(service, 0, 2).results_ready is True           # 전달하지 않은 판정이 있다
+    service.suspend(DID, "pw")                                # 사용 중지는 판정 결과 API를 못 쓰므로 거짓
     assert _hb(service, 0, None, identity=_identity(status=DeviceStatus.SUSPENDED)).results_ready is False
+    service.approve(DID, "승인", 2, "pw")
+    conn.execute("UPDATE post_verifications SET delivered_at = 't2' WHERE record_id = 'r1'")
+    conn.commit()
+    assert _hb(service, 0, 2).results_ready is False          # 전달 확인 뒤 거짓
 
 
 # ---- 9. stale_warning_days ----

@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{#
+  사후 검증 결과 독립 화면 SCR-D05(P-19). 대화 화면의 종 버튼은 이 화면으로 옮기지 않고 같은 목록을 패널로 연다
+  (main.html의 #verify-panel, 대화 기록을 지우지 않으려고). 이 화면은 주소로 직접 열 때 쓴다.
+  목록 부분은 verifications_panel.html을 패널과 함께 쓰고, static/verifications.js가 채운다. 문구는 /ui/verifications가
+  만들어 보내고 스크립트는 textContent로 넣기만 한다. 버튼은 48px 이상이다(style.css의 .btn 52px).
+  autostart가 거짓이면 verifications.js가 스스로 시작하지 않는다(화면 시험이 가짜 API로 시작한다).
+#}
+{% block title %}사후 검증 결과 · On-Device RAG{% endblock %}
+{% block content %}
+<div id="verify-app" class="app" data-api-base="/ui" data-autostart="{{ '1' if autostart | default(true) else '0' }}">
+  <header class="head">
+    <div class="row">
+      <a class="btn" id="verify-back" href="/">대화로 돌아가기</a>
+      <span class="grow"></span>
+      <span class="chip" id="verify-unread" hidden></span>
+    </div>
+    <h1 class="verify-title">사후 검증 결과</h1>
+    <div class="meta" id="verify-meta">오프라인으로 답한 질문을 서버가 다시 확인한 결과입니다</div>
+  </header>
+
+  <main class="verify-main" id="verify-main">
+    {% include "verifications_panel.html" %}
+  </main>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', path='/verifications.js') }}"></script>
+{% endblock %}
