@@ -360,3 +360,38 @@ def test_영문자_뒤가_아닌_음수는_그대로(text):
 ])
 def test_문턱_판단_경계_사례(text, bound):
     assert extract_unit_tokens(text)[0].bound == bound
+
+
+# ---------------------------------------------------------------- ISS-210 ③: '사이클'·'분전반' 등
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("10초에서 20초 사이클로 반복", [("초", 10, 10), ("초", 20, 20)]),
+    ("30에서 60초 사이즈", [("초", 60, 60)]),
+    ("30초에서 60초 사이에", [("초", 30, 60)]),
+    ("30초에서 60초 사이로", [("초", 30, 60)]),
+    ("제2분전반 점검", []),
+    ("2분사 노즐", []),
+    ("분진 3분진 측정", []),
+    ("5분 전에 확인", [("초", 300, 300)]),
+])
+def test_사이와_분_뒤_글자를_본다(text, expected):
+    assert values(text) == expected
+
+
+# ---------------------------------------------------------------- ISS-211 M23: 단위 목록 끝 모양이 바뀐 경로
+
+def test_단위_목록_끝이_s_V_A가_아니면_경고하고_규칙을_끈다():
+    original = numeric_fact_extractor._UNIT
+    assert original.endswith("|s|V|A")
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(numeric_fact_extractor, "_UNIT", original[: -len("|s|V|A")] + "|V|A|s")
+        with pytest.warns(RuntimeWarning, match=r"s\|V\|A"):
+            importlib.reload(uvt)
+        assert uvt._RULES_DISABLED is True
+        assert uvt.rules_enabled() is False
+        assert uvt.extract_unit_tokens("30초") == ()
+    finally:
+        mp.undo()
+        importlib.reload(uvt)
+    assert uvt.rules_enabled() is True

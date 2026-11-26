@@ -49,7 +49,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from ondevice_rag.ragcore.verification.key_fact_extractor import KeyFactExtractor
-from ondevice_rag.ragcore.verification.unit_value_tokens import bare_numbers, close, covers, extract_unit_tokens
+from ondevice_rag.ragcore.verification.unit_value_tokens import (bare_numbers, close, covers, extract_unit_tokens,
+                                                                   rules_enabled)
 
 if TYPE_CHECKING:
     from ondevice_rag.ragcore.domain.objects import GeneratedAnswer, RetrievedChunk
@@ -60,7 +61,8 @@ _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
 _LEADING_CITATIONS = re.compile(r"^(?:\s*\[\d+\])+")
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+|\n")
 _JUDGING_WORDS = re.compile(
-    r"넘|초과|미만|벗어|보다\s*(?:높|낮|길|깁|긴|짧|크|큽|큰|작|적|많)|다릅|아닙니다|아니라|틀립|안\s*(?:되|됩|돼|된)|않|아니요|아니오")
+    r"넘|초과|미만|벗어|보다\s*(?:높|낮|길|깁|긴|짧|크|큽|큰|작|적|많)|다릅|아닙니다|아니라|틀립|안\s*(?:되|됩|돼|된)|않|아니요|아니오"
+    r"|너무\s*(?:길|깁|긴|짧|높|낮|크|큽|큰|작|적|많)|부족|모자라|모자랍|위험|금지|불가")
 # 값을 한계로 쓰는 말('350 kPa를 넘지 않게', '초과하지 말 것', '넘으면 안 됩니다')은 질문 값을 평가하는 말이 아니라 그 값을
 # 받아들이는 말이다(ISS-208). 평가 낱말을 찾기 전에 지운다
 _LIMIT_PHRASE = re.compile(r"(?:넘(?:기|으)?|초과하|벗어나)(?:지\s*(?:않|말|마)|면\s*안\s*(?:되|됩|돼))")
@@ -148,7 +150,8 @@ class GroundingChecker:
     def contradictions(self, answer: GeneratedAnswer, evidence: Sequence[RetrievedChunk],
                        question: str = "") -> tuple[NumericContradiction, ...]:
         """답변의 수치 가운데 근거의 같은 항목·단위 값과 어긋나는 것(모듈 머리말의 규칙). 없으면 빈 튜플."""
-        if not evidence:
+        if not evidence or not rules_enabled():
+            # 숫자+단위 대조가 꺼지면(ISS-205) 항목 비교도 그 토큰(경계·문턱)에 기대므로 반쪽만 돌리지 않고 통째로 끈다(ISS-210 ④)
             return ()
         text = unicodedata.normalize("NFC", answer.text or "")
         found, checked = self._named_contradictions(text, evidence, question)
@@ -172,6 +175,7 @@ class GroundingChecker:
         evidence_tokens = [token for chunk in evidence
                            for token in extract_unit_tokens(unicodedata.normalize("NFC", chunk.text or ""))]
         bounds = [(token.unit, token.low, token.bound) for token in evidence_tokens if token.bound]
+        points = [(token.unit, value) for token in evidence_tokens if not token.bound for value in (token.low, token.high)]
         thresholds = [(token.unit, token.low, token.high) for token in evidence_tokens if token.threshold]
         found: list[NumericContradiction] = []
         passed: list[tuple[str, float]] = []
@@ -189,7 +193,7 @@ class GroundingChecker:
                 continue                      # 비교할 근거 수치가 없다
             if (any(lo <= fact.value <= hi for lo, hi in _intervals(
                     candidates, [(lo, hi) for unit, lo, hi in thresholds if unit == fact.unit]))
-                    or _bound_supports(fact, candidates, bounds)):
+                    or _bound_supports(fact, candidates, bounds, points)):
                 passed.append((fact.unit, fact.value))
                 passed_items.append((fact.term, fact.context, fact.unit, fact.value))
             elif asked_it:
@@ -274,12 +278,18 @@ class GroundingChecker:
         return found
 
 
-def _bound_supports(fact, candidates, bounds) -> bool:
+def _bound_supports(fact, candidates, bounds, points=()) -> bool:
     """항목 비교: 같은 항목의 근거 값이 모두 한쪽 경계('300 kPa 이하', '최소 10분 이상')의 끝값이고, 답의 값이 그 경계
     쪽에 있으면 뒷받침된 것이다. 같은 항목에 점 값이 하나라도 섞여 있으면 경계로 보지 않는다(규칙 T와 같은 보수 방향).
-    같은 항목의 경계가 여럿이면 모두 만족해야 한다('60 ℃ 이상'·'80 ℃ 이하'에 100 ℃는 모순)."""
+    같은 항목의 경계가 여럿이면 모두 만족해야 한다('60 ℃ 이상'·'80 ℃ 이하'에 100 ℃는 모순).
+
+    항목 값과 경계 토큰은 값으로 짝짓는다(수치 추출기가 위치를 주지 않는다). 그래서 근거에 같은 단위·같은 값의 점·구간
+    토큰(points)도 있으면 그 항목 값이 경계인지 알 수 없어 경계로 보지 않는다('토출 압력은 300 kPa로 유지한다. 흡입 압력은
+    300 kPa 이하로 한다'의 토출 300, ISS-210 ②)."""
     own = [b for b in bounds if b[0] == fact.unit]
     if not own:
+        return False
+    if any(unit == fact.unit and close(e.value, value, _REL_TOL) for e in candidates for unit, value in points):
         return False
     matched = [[b for b in own if close(e.value, b[1], _REL_TOL)] for e in candidates]
     if not all(matched):

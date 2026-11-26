@@ -132,9 +132,22 @@ def test_real_logprobs_count_matches_output_tokens():
 def test_real_regeneration_with_prompt_cache_reuse_returns_text():
     # V-07(ISS-197): 같은 프롬프트로 첫 생성 뒤 reuse_prompt_cache=True로 다른 시드로 다시 만들어도 예외 없이 글이 나온다.
     # 같다/다르다는 확인하지 않는다(재생성은 일부러 시드·온도를 바꾼다)
+    # ISS-211: 글이 나오는지만 보지 않고, 재사용 때 실제로 캐시를 비우지 않았는지와 로그확률 수도 본다
     engine = _load()
+    resets = []
+    real_reset = engine._llama.reset
+    engine._llama.reset = lambda: (resets.append(1), real_reset())[1]
     first = engine.generate(PROMPT, GenerationOptions(max_tokens=24, temperature=0.0, seed=42, want_logprobs=True))
     assert first.text
+    assert len(resets) == 1                                   # 첫 생성은 항상 비운다
     again = engine.generate(PROMPT, GenerationOptions(max_tokens=24, temperature=0.7, seed=11, want_logprobs=True),
                             reuse_prompt_cache=True)
     assert again.text.strip()
+    assert len(resets) == 1                                   # 같은 프롬프트 재생성은 비우지 않고 이어 쓴다
+    assert again.token_logprobs is not None
+    assert 0 <= engine.count_tokens(again.text) - len(again.token_logprobs) <= 1
+    assert all(math.isfinite(value) for value in again.token_logprobs)
+    other = engine.generate(PROMPT + " Again.", GenerationOptions(max_tokens=8, temperature=0.0, seed=42),
+                            reuse_prompt_cache=True)
+    assert other.text
+    assert len(resets) == 2                                   # 다른 프롬프트면 켜 둬도 비운다

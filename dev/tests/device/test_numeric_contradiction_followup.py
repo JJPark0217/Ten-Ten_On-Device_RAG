@@ -408,3 +408,61 @@ def test_가장_가까운_근거_값은_구간의_높은_끝까지_본다():
     evidence = "교체 주기는 500~1000시간이다. 점검 주기는 1500시간이다."
     answer = "네, 1100시간마다 교체하고 1500시간마다 점검합니다 [1]."
     assert contradictions(evidence, answer, "1100시간마다 교체하면 되나요?")
+
+
+# ---------------------------------------------------------------- ISS-210 ①: 거절하는 맞는 답
+
+@pytest.mark.parametrize(("answer", "question"), [
+    ("1000시간은 너무 깁니다 [1].", Q1000),
+    ("10초는 너무 짧습니다 [1].", "10초 기다리면 되나요?"),
+    ("10분으로는 부족합니다 [1].", "10분 기다리면 되나요?"),
+    ("350 kPa는 위험합니다 [1].", Q350),
+    ("350 kPa 운전은 금지됩니다 [1].", Q350),
+    ("350 kPa는 사용 불가입니다 [1].", Q350),
+])
+def test_질문_값을_거절하는_답은_모순이_아니다(answer, question):
+    evidence = "필터는 500시간마다 교체한다. 정지 후 30분 기다린다. 압력은 300 kPa 이하로 유지한다."
+    assert contradictions(evidence, answer, question) == ()
+
+
+def test_너무만으로는_평가하는_말이_아니다():
+    assert contradictions(FILTER, "너무 걱정하지 마세요. 네, 1000시간마다 교체하면 됩니다 [1].", Q1000)
+
+
+# ---------------------------------------------------------------- ISS-210 ②: 경계를 값으로만 짝짓지 않는다
+
+def test_같은_값의_점이_있으면_항목_값을_경계로_보지_않는다():
+    evidence = "토출 압력은 300 kPa로 유지한다. 흡입 압력은 300 kPa 이하로 한다."
+    found = contradictions(evidence, "토출 압력은 250 kPa입니다 [1].")
+    assert [c.answer_value for c in found] == [250.0]
+
+
+def test_같은_값의_점이_없으면_항목의_경계는_그대로_쓴다():
+    evidence = "토출 압력은 300 kPa 이하로 유지한다. 흡입 압력은 100 kPa이다."
+    assert contradictions(evidence, "토출 압력은 250 kPa입니다 [1].") == ()
+
+
+# ---------------------------------------------------------------- ISS-210 ④: 규칙이 꺼지면 모순 검사 전체가 빈 결과
+
+def test_숫자_단위_대조가_꺼지면_항목_비교도_하지_않고_로그를_남긴다(monkeypatch, caplog):
+    from ondevice_rag.ragcore.verification import unit_value_tokens as uvt
+    monkeypatch.setattr(uvt, "_RULES_DISABLED", True)
+    monkeypatch.setattr(uvt, "_DISABLED_REASON", "시험: 규칙 꺼짐")
+    monkeypatch.setattr(uvt, "_disabled_logged", False)
+    with caplog.at_level("ERROR", logger=uvt.__name__):
+        assert contradictions(PRESSURE, "토출 압력은 500 kPa입니다 [1].") == ()
+        assert contradictions(PRESSURE, "토출 압력은 500 kPa입니다 [1].") == ()
+    assert [r.getMessage() for r in caplog.records if r.name == uvt.__name__] == ["시험: 규칙 꺼짐"]   # 한 번만
+
+
+# ---------------------------------------------------------------- ISS-211: #92 변이 생존(M7·M22)
+
+def test_항목_비교_구제_2만으로_되짚기가_빠진다():
+    # 평가 낱말 없이, 같은 항목·맥락의 근거 값(300 kPa)을 함께 말한 답. 규칙 T는 이 값을 항목 비교가 본 것으로 넘긴다
+    answer = "토출 압력은 300 kPa로 하고 토출 압력 500 kPa는 해당 사항이 없습니다 [1]."
+    assert contradictions(PRESSURE, answer, QPRESSURE) == ()
+
+
+def test_줄바꿈도_문장을_나눈다():
+    # 다음 줄의 '않'은 앞 줄의 맞장구 값을 구제하지 못한다(문장 부호 없이 줄만 바뀐 경우)
+    assert contradictions(FILTER, "네, 1000시간마다 교체합니다\n사용 환경은 가혹하지 않습니다 [1].", Q1000)

@@ -32,6 +32,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 import warnings
 from dataclasses import dataclass, replace
@@ -45,28 +46,33 @@ _NUMBER = r"(?:(?<![A-Za-z])[-+])?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
 _UNSIGNED = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
 _HOUR = r"시간|hours?|hrs?|(?-i:h)"
 _SEC_KO = r"초(?!과|기)"
-_MIN_KO = r"분(?!기|의\s*\d|해|리|석|할|류|위|면|배|산|포)"
+# '분' 뒤가 이런 글자면 단위가 아니다('3분기', '분석', '분사', '분진', '분당', '제2분전반' 등, ISS-210 ③)
+_MIN_KO = r"분(?!기|의\s*\d|해|리|석|할|류|위|면|배|산|포|사|진|당|전반)"
 _UNIT_BODY = _UNIT.replace("|초|분|", f"|{_SEC_KO}|{_MIN_KO}|")
 # 추출기 단위 목록의 모양이 바뀌어 아래 치환이 안 되면, 서버가 못 뜨게 하지 않고(ISS-205) 경고를 내며 이 모듈의 값 대조를
 # 끈다(추출이 빈 결과 = 모순 없음, 보수 방향). 오탐을 조용히 늘리지 않으려는 것이다. 모양은 시험이 지킨다.
 _RULES_DISABLED = False
+_DISABLED_REASON = ""
 if _UNIT_BODY == _UNIT:
     _RULES_DISABLED = True
-    warnings.warn("수치 추출기 단위 목록에서 초·분 항목을 찾지 못해 숫자+단위 값 대조(규칙 T·2-1)를 끈다", RuntimeWarning,
-                  stacklevel=2)
+    _DISABLED_REASON = "수치 추출기 단위 목록에서 초·분 항목을 찾지 못해 숫자+단위 값 대조(규칙 T·2-1)를 끈다"
+    warnings.warn(_DISABLED_REASON, RuntimeWarning, stacklevel=2)
 # 한 글자 영문 단위는 대소문자를 구분한다(s·h는 소문자만, V·A는 대문자만: '3H' 연필, '1 a' 관사 제외).
 _UNIT_BODY = re.sub(r"\|s\|V\|A$", "|(?-i:s)|(?-i:V)|(?-i:A)", _UNIT_BODY)
 if "(?-i:s)" not in _UNIT_BODY:
     _RULES_DISABLED = True
-    warnings.warn("수치 추출기 단위 목록 끝이 s|V|A가 아니라 숫자+단위 값 대조(규칙 T·2-1)를 끈다", RuntimeWarning, stacklevel=2)
+    _DISABLED_REASON = "수치 추출기 단위 목록 끝이 s|V|A가 아니라 숫자+단위 값 대조(규칙 T·2-1)를 끈다"
+    warnings.warn(_DISABLED_REASON, RuntimeWarning, stacklevel=2)
 # 영문자로 끝나는 단위 바로 뒤에 숫자가 오면 단위가 아니다('2S1P', '3s1p').
 _ALL_UNIT = rf"(?:{_UNIT_BODY}|{_HOUR})(?![A-Za-z]|(?<=[A-Za-z])\d)"
 
+# 구간 뒤의 '사이·까지'. '사이' 뒤에는 조사만 받는다('사이클'·'사이즈'는 아니다, ISS-210 ③)
+_BETWEEN = r"(?:사이(?:[에의로는가를도]|(?![가-힣A-Za-z]))|까지)"
 _PRIMITIVE_BODY = (
     rf"(?:"
     rf"(?P<a1>{_NUMBER})\s*(?P<au1>{_ALL_UNIT})\s*[~∼～–—-]\s*(?P<a2>{_UNSIGNED})\s*(?P<au2>{_ALL_UNIT})"
     rf"|(?P<b1>{_NUMBER})\s*[~∼～–—-]\s*(?P<b2>{_UNSIGNED})\s*(?P<bu>{_ALL_UNIT})"
-    rf"|(?P<d1>{_NUMBER})\s*(?:에서|부터)\s*(?P<d2>{_UNSIGNED})\s*(?P<du>{_ALL_UNIT})(?=\s*(?:사이|까지))"
+    rf"|(?P<d1>{_NUMBER})\s*(?:에서|부터)\s*(?P<d2>{_UNSIGNED})\s*(?P<du>{_ALL_UNIT})(?=\s*{_BETWEEN})"
     rf"|(?P<c1>{_NUMBER})\s*(?P<cu>{_ALL_UNIT})"
     rf")"
 )
@@ -86,7 +92,7 @@ _RANK = {"h": 3, "m": 2, "s": 1}
 _SPOKEN_LOW = re.compile(r"\s*(?:이상|초과)\s*(?:[,，]|이고|이며|이면서)?\s*(?:[~∼～-]\s*)?")
 _SPOKEN_LOW_TAIL = re.compile(r"\s*(?:이하|이내|미만)")
 _SPOKEN_FROM = re.compile(r"\s*(?:에서|부터|와|과)\s*")
-_SPOKEN_FROM_TAIL = re.compile(r"\s*(?:사이|까지)")
+_SPOKEN_FROM_TAIL = re.compile(rf"\s*{_BETWEEN}")
 _BOUND_GE = re.compile(r"\s*(?:이상|초과)(?!\s*(?:유무|여부|발생|소음|징후|감지|없|있))")
 _BOUND_LE = re.compile(r"\s*(?:이하|이내|미만)")
 _PREFIX_BOUND = re.compile(r"(최소|최대)\s*$")
@@ -234,6 +240,20 @@ def _primitives(text: str, loose: bool = False) -> list[tuple[UnitToken, str]]:
         found.append((UnitToken(unit, value, value, start, m.end(), (_to_float(number),)), _kind(unit_raw)))
         pos = m.end()
     return found
+
+
+_disabled_logged = False
+
+
+def rules_enabled() -> bool:
+    """숫자+단위 값 대조(규칙 T·2-1)가 켜져 있는가. 꺼져 있으면 처음 물을 때 한 번 App 로그에 오류로 남긴다.
+
+    import 때의 RuntimeWarning은 stderr(journald)에만 가고, 그때는 App 로그 설정 전일 수 있어(ISS-210 ④) 쓰는 때에 남긴다."""
+    global _disabled_logged
+    if _RULES_DISABLED and not _disabled_logged:
+        _disabled_logged = True
+        logging.getLogger(__name__).error(_DISABLED_REASON)
+    return not _RULES_DISABLED
 
 
 def extract_unit_tokens(text: str, *, loose: bool = False) -> tuple[UnitToken, ...]:
