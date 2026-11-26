@@ -37,7 +37,14 @@
   - `GGML_NATIVE=ON`은 빌드한 CPU(Cortex-A76)에 맞춘 명령을 씁니다. Pi 5 말고 다른 보드에서는 돌지 않을 수 있습니다. 대상 CPU를 직접 적는 빌드(`-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16`)는 프롬프트 처리가 약 12% 느렸습니다.
   - wheel은 시스템 `libgomp1`을 씁니다. `build-essential`을 지우고 `apt autoremove`를 하면 함께 지워질 수 있습니다.
   - 빌드가 바뀌면 같은 입력의 출력이 일부 달라지므로 재현성(NFR-10)과 정확도 평가 기준선을 다시 잡습니다.
-  - 폐쇄망 설치(`pip install --no-index --find-links <폴더>`)는 아직 확인하지 않았습니다(ISS-100).
+  - 폐쇄망 설치(ISS-100, 11-27 Pi 5에서 확인): 인터넷이 되는 쪽에서 위 wheel과 의존성 wheel을 한 폴더에 모아 옮기고, 색인 없이 설치합니다. 의존성은 `typing-extensions`, `numpy`, `diskcache`, `jinja2`, `MarkupSafe` 다섯 개로 모두 약 37MB입니다. Raspberry Pi OS는 `/etc/pip.conf`에 piwheels가 들어 있으므로, 받을 때 `--only-binary=:all:`을 붙이고 설치할 때는 `PIP_CONFIG_FILE=/dev/null`로 설정을 끕니다.
+    ```sh
+    # 인터넷이 되는 aarch64·Python 3.11 쪽
+    python -m pip download -d <wheel 폴더> --only-binary=:all: "typing-extensions>=4.5.0" "numpy>=1.20.0" "diskcache>=5.6.1" "jinja2>=2.11.3"
+    # 폐쇄망 Pi
+    PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install --no-index --find-links <wheel 폴더> llama-cpp-python==0.3.36
+    ```
+    새 가상 환경에서 이 순서로 설치해 `DOTPROD = 1`과 모델 적재·생성이 되는 것을 확인했습니다. 네트워크를 실제로 끊지는 않았고 `--no-index`로 색인을 쓰지 않게만 했습니다. 나머지 패키지(`requirements.txt`의 chromadb·sentence-transformers·PyTorch 등) 묶음은 ISS-166에서 확인합니다.
 - ☐ Python 가상 환경을 만들고 위 wheel을 먼저 설치한 뒤 `deploy/device/requirements.txt`를 설치합니다. 기존 `/opt/ondevice-rag/.venv`의 wheel을 바꿀 때는 서비스를 멈추고 `sudo /opt/ondevice-rag/.venv/bin/python -m pip install --no-deps --force-reinstall <wheel>`로 설치합니다. 그 venv의 `pip` 스크립트는 첫 줄이 다른 venv를 가리킬 수 있어 `.venv/bin/pip`을 직접 부르지 않습니다. 되돌릴 이전 wheel도 보관합니다.
 - ☐ 모델 파일을 `models/` 아래에 둡니다(아래 1-2).
 - ☐ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다).

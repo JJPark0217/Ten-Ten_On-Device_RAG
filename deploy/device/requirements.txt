@@ -15,5 +15,5 @@ sentence-transformers>=3,<6
 # 단말기 sLLM(C-30). 시험한 버전으로 고정한다. PyPI에는 소스(약 77MB)만 있다.
 # Pi 5에서는 dotprod를 켠 소스 빌드 wheel을 먼저 설치하고 이 파일을 설치한다(만드는 법은 pi-setup.md 1절, ISS-198).
 # 미리 빌드된 CPU wheel(abetlen, manylinux aarch64)은 dotprod를 쓰지 않아 프롬프트 처리가 약 4배 느리므로
-# (12.4 대 53토큰/초) 쓰지 않는다. 폐쇄망 설치(pip install --no-index --find-links)는 아직 확인하지 않았다(ISS-100).
+# (12.4 대 53토큰/초) 쓰지 않는다. 이 wheel의 폐쇄망 설치(pip install --no-index --find-links)는 pi-setup.md 1절대로 확인했다(ISS-100).
 llama-cpp-python==0.3.36
