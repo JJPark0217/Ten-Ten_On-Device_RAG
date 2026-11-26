@@ -257,6 +257,8 @@ class OfflineHistoryRepository:
         if risk_level is not None and not isinstance(risk_level, RiskLevel):
             raise TypeError(f"risk_level은 RiskLevel이어야 합니다: {risk_level!r}")
         access_level = _require_int("access_level_at_query", access_level_at_query)
+        if not 1 <= access_level <= 3:      # 서버 접수 검사와 같은 범위(5.8절). 밖이면 서버가 묶음을 422로 거절한다
+            raise ValueError(f"access_level_at_query는 1~3이어야 합니다: {access_level}")
         db_version = _require_int("db_version", result.db_version)
         check = result.answer_check
         regenerations = _require_int("regenerations", check.regenerations) if check is not None else 0
@@ -340,10 +342,12 @@ class OfflineHistoryRepository:
         if limit <= 0:
             raise ValueError(f"limit은 1 이상이어야 합니다: {limit}")
         records: list[OfflineHistoryRecord] = []
+        # 다 읽어 둔다. 읽는 중인 문장을 남긴 채 경고 로그가 예외(→ 이 프레임)를 붙잡으면, 연결을 닫아도 읽기 잠금이
+        # 남아 다른 연결의 쓰기가 막힌다(verification_inbox_repository.list_for_review와 같은 이유)
         rows = conn.execute(
             f"SELECT {_COLUMNS} FROM offline_history WHERE upload_status = ? ORDER BY asked_at, record_id",
             (UploadStatus.PENDING.value,),
-        )
+        ).fetchall()
         for row in rows:
             try:
                 record = _to_record(tuple(row))

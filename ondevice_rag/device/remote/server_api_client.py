@@ -52,6 +52,10 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     ErrorResponse,
     HeartbeatQuery,
     HeartbeatReply,
+    OfflineRecord,
+    OfflineRecordsRequest,
+    OfflineRecordsResponse,
+    PostVerificationPage,
     QueryJobResponse,
     QuerySubmitRequest,
     QuerySubmitResponse,
@@ -291,7 +295,7 @@ class ServerApiClient:
     # ------------------------------------------------------------ 서버 API (D-11~D-14)
     #
     # 모두 경로를 채워 _call을 한 번 부르는 얇은 메서드다. 발생하는 예외는 _call/_request와 같다.
-    # upload_offline_records, fetch_verification_results(P-02)는 같은 방식으로 이후에 추가한다.
+    # upload_offline_records, fetch_verification_results(P-02)는 맨 아래 사후 검증 확장에 있다.
 
     # D-11 등록·토큰 수령. 토큰이 생기기 전에 부르므로 토큰 헤더를 붙이지 않는다(auth=False).
 
@@ -368,3 +372,24 @@ class ServerApiClient:
     def report_sync_complete(self, request: SyncCompleteRequest) -> None:
         """POST /sync/complete. 동기화 완료(또는 전체 삭제 완료 wiped=true)를 보고한다(204)."""
         self._call("POST", api_paths.SYNC_COMPLETE, None, body=request, retry=RETRY_IDEMPOTENT)
+
+    # P-02 사후 검증 확장
+
+    def upload_offline_records(self, records: list[OfflineRecord]) -> OfflineRecordsResponse:
+        """POST /offline-records. 오프라인 이력을 한 묶음(최대 OFFLINE_UPLOAD_MAX건) 올린다.
+
+        서버가 record_id로 중복을 걸러내므로(duplicates) 다시 보내도 안전해 RETRY_UPLOAD로 재시도한다.
+        50건을 넘기면 요청 모델 검증에서 ValidationError가 난다(보내기 전)."""
+        return self._call(
+            "POST", api_paths.OFFLINE_RECORDS, OfflineRecordsResponse,
+            body=OfflineRecordsRequest(records=records), retry=RETRY_UPLOAD,
+        )
+
+    def fetch_verification_results(self, cursor: str | None) -> PostVerificationPage:
+        """GET /post-verifications. 사후 검증 판정 한 페이지를 받는다. cursor가 None이면 처음부터.
+
+        서버는 다음 요청에 실린 커서로 앞 페이지를 전달됨으로 찍으므로, 같은 요청을 다시 보내도 안전하다(RETRY_IDEMPOTENT)."""
+        return self._call(
+            "GET", api_paths.POST_VERIFICATIONS, PostVerificationPage,
+            params={"cursor": cursor}, retry=RETRY_IDEMPOTENT,
+        )

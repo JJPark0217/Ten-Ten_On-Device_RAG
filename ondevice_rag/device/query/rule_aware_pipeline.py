@@ -3,7 +3,7 @@
 DeviceQueryCoordinator가 쓰는 파이프라인(run(question, scope, resource, **선택 인자))을 그대로 만족한다. 선택 인자는 안쪽
 파이프라인에 그대로 넘긴다. 규칙을 고르는 우선순위:
     ① device_settings.rules_version이 정상이고 그 파일(rules/<버전>.json)이 정상 → 동기화로 받은 규칙(source "synced")
-    ② 그 밖(없음·깨짐·파일 없음·검증 실패) → 같이 설치된 기본 규칙 파일(rules/v3.json, "packaged")
+    ② 그 밖(없음·깨짐·파일 없음·검증 실패) → 같이 설치된 기본 규칙 파일(가장 큰 번호의 rules/v<N>.json, "packaged")
     ③ 그것도 없거나 깨졌으면 build(None) = QueryPipeline의 내장 기본 키워드("builtin", warning)
 질문과 시작은 규칙 오류로 멈추지 않는다. 같은 rules_version 값에서 한 번 실패하면 그 값을 기억해 질문마다 다시 읽거나 경고하지 않고, 값이 바뀌면(새 동기화) 다시 시도한다.
 규칙이 바뀌어도 진행 중이던 질문은 옛 규칙으로 끝난다(다음 질문부터 새 규칙). 로그에는 사전 내용이 없다.

@@ -274,6 +274,11 @@ class QueryJobBoard:
             self._expire()
             return len(self._jobs)
 
+    def pool_count(self) -> int:
+        """풀에서 기다리거나 실행 중인 작업 수(결과 보관 중인 것은 빼고). 사후 검증 워커가 '질의 처리 풀이 바쁜가'로 본다(P-11)."""
+        with self._lock:
+            return sum(self._in_pool.values())
+
     def shutdown(self, wait: bool = False) -> None:
         """서버를 끌 때 부른다. 기다리던 작업은 버리고, 실행 중인 작업에는 중단을 요청한다. 다시 열 수 없다."""
         with self._lock:

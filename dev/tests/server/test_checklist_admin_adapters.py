@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from types import SimpleNamespace
 
@@ -489,3 +490,80 @@ def test_https_port_validation_rejects_privileged_ports():
         _validated_https_port(443)
     with pytest.raises(ValueError):
         _validated_https_port("not-a-port")
+
+
+# ---------------------------------------------------------------- 서버 시작: 사후 검증 판정기 생성(run.build_runtime_app)
+
+class _FakeEngine:
+    instances: list = []
+
+    def __init__(self, **kwargs):
+        self.model_id = kwargs.get("model_id")
+        self.closed = False
+        _FakeEngine.instances.append(self)
+
+    def close(self):
+        self.closed = True
+
+
+def _wire_runtime(monkeypatch, tmp_path, *, agreement, answer_check):
+    """build_runtime_app을 모델·DB 없이 돌리도록 바깥 의존을 가짜로 바꾼다. create_app 인자를 모아 돌려준다."""
+    from ondevice_rag.server import run as server_run
+
+    embedding_dir = tmp_path / "embedding"
+    embedding_dir.mkdir()
+    config = {
+        "paths": {"data_root": str(tmp_path / "var")},
+        "models": {"embedding_path": str(embedding_dir), "server_llm": "primary"},
+        "agreement": agreement,
+        "answer_check": {"server": answer_check},
+        "ensemble": {"primary": "primary", "models": ["primary", "second"]},
+    }
+    created: dict = {}
+    _FakeEngine.instances = []
+    stub = lambda *a, **k: None  # noqa: E731
+    monkeypatch.setattr(server_run, "load_config", lambda config_dir=None: config)
+    monkeypatch.setattr(server_run, "ensure_data_layout", stub)
+    monkeypatch.setattr(server_run, "initialize_database", stub)
+    monkeypatch.setattr(server_run, "_latest_rule_source", lambda root: "rules")
+    monkeypatch.setattr(server_run, "load_rules", lambda source: {})
+    monkeypatch.setattr(server_run, "RuleBundleService", lambda *a, **k: type("S", (), {"publish": stub})())
+    monkeypatch.setattr(server_run, "SentenceTransformerEmbedder", lambda **k: type("E", (), {"dimension": 3})())
+    monkeypatch.setattr(server_run, "_load_tokenizer", lambda root, cfg: None)
+    monkeypatch.setattr(server_run, "ChromaVectorStore", lambda *a, **k: object())
+    monkeypatch.setattr(server_run, "PyMuPdfTextExtractor", lambda: object())
+    monkeypatch.setattr(server_run, "OllamaEngine", _FakeEngine)
+    monkeypatch.setattr(server_run, "_ensure_ollama_ready", lambda *a, **k: True)
+    monkeypatch.setattr(server_run, "SklearnRiskClassifier", lambda *a, **k: object())
+    monkeypatch.setattr(server_run, "QueryPipeline", lambda **k: object())
+    monkeypatch.setattr(server_run, "PerRequestDeviceTokenVerifier", lambda factory: object())
+    monkeypatch.setattr(server_run, "_equipment_resolver", lambda equipment: None)
+    monkeypatch.setattr(server_run, "create_app",
+                        lambda **k: created.update(k) or type("A", (), {"state": type("T", (), {})()})())
+    return server_run, created
+
+
+def test_runtime_bad_agreement_with_checker_none_starts_without_judge(monkeypatch, tmp_path, caplog):
+    """answer_check.server=NONE이면 agreement 설정이 틀려도 서버는 시작하고 사후 검증 판정기만 없다(워커 없이 시작)."""
+    server_run, created = _wire_runtime(monkeypatch, tmp_path, agreement={"semantic_min": 2.0}, answer_check="NONE")
+    with caplog.at_level(logging.ERROR, logger="ondevice_rag.server.run"):
+        server_run.build_runtime_app()
+    assert created["post_verification_judge"] is None
+    assert "agreement" in caplog.text
+    assert not any(e.closed for e in _FakeEngine.instances)       # 정상 시작이라 엔진은 열려 있다
+
+
+def test_runtime_bad_agreement_with_ensemble_fails_and_closes_primary(monkeypatch, tmp_path):
+    """앙상블은 판정기를 쓰므로 agreement 설정 오류는 그대로 올라오고, 이미 만든 primary 엔진은 닫는다."""
+    server_run, created = _wire_runtime(monkeypatch, tmp_path, agreement={"semantic_min": 2.0}, answer_check="ENSEMBLE")
+    with pytest.raises(ValueError):
+        server_run.build_runtime_app()
+    assert created == {}
+    assert _FakeEngine.instances and all(e.closed for e in _FakeEngine.instances)
+
+
+def test_runtime_good_agreement_passes_judge_to_create_app(monkeypatch, tmp_path):
+    server_run, created = _wire_runtime(monkeypatch, tmp_path, agreement={"semantic_min": 0.9}, answer_check="NONE")
+    server_run.build_runtime_app()
+    judge = created["post_verification_judge"]
+    assert judge is not None and judge.semantic_min == 0.9

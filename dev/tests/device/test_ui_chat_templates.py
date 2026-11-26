@@ -20,6 +20,8 @@ REQUIRED_IDS = (
     "stale-banner", "link-banner", "chat", "chat-log", "sync-toast", "device-notice", "ask-form", "ask-input", "ask-send",
     "source-sheet", "sheet-title", "sheet-sub", "sheet-text", "sheet-close", "dialog", "dialog-title",
     "dialog-text", "dialog-acts", "tpl-loading", "tpl-answer", "tpl-abstain",
+    # 사후 검증 패널(SCR-D05). 목록 조각은 verifications.js가 채운다
+    "verify-panel", "verify-close", "verify-unread", "verify-status", "verify-list", "tpl-verify-item",
 )
 # 화면 안에 둔 아이콘. 쓰는 곳(템플릿·chat.js)의 #ic-… 가 모두 정의돼 있어야 한다
 ICON_USE = re.compile(r'#(ic-[a-z]+)')
@@ -54,7 +56,7 @@ def test_bubble_templates_are_included_once():
         end = page.index("</template>", start)
         body = page[start:end]
         assert body.count('data-role="') == 1 and f'data-role="{role}"' in body, template_id
-    assert page.count("<template") == 3
+    assert page.count("<template") == 4      # 말풍선 셋 + 사후 검증 카드(tpl-verify-item)
 
 
 def test_bubble_templates_have_slots_chat_js_fills():

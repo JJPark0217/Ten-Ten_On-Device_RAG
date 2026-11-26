@@ -1,5 +1,5 @@
 /*
- * 단말기 화면(SCR-D01~D04) 공통 CSS. 7인치 터치스크린을 세로(600×1024)로 쓴다(6.7절, 그림 2 시안).
+ * 단말기 화면(SCR-D01~D05) 공통 CSS. 7인치 터치스크린을 세로(600×1024)로 쓴다(6.7절, 그림 2 시안).
  * 버튼과 입력창은 장갑을 낀 손으로도 누를 수 있게 48px 이상이다(I-40): 위쪽 아이콘 버튼 52px, 말풍선 안 버튼 52px,
  * 출처 버튼 48px, 입력창·보내기 56px.
  * 화면 높이는 부모(.vk-page 또는 body)에 맞춘다. 가상 키보드(PR #15)가 올라오면 .vk-page가 줄어들고 화면도 함께 줄어
@@ -147,6 +147,34 @@ svg.spin { animation: spin 1s linear infinite; }
 .dialog .t { font-size: 21px; font-weight: 700; }
 .dialog .d { font-size: 18px; color: var(--sub); margin: 8px 0 18px; line-height: 1.6; }
 .dialog .acts { display: flex; gap: 10px; justify-content: flex-end; }
+
+/* ---------- 사후 검증 결과(SCR-D05, verifications.html). 카드 한 장이 판정 하나다 */
+a.btn { text-decoration: none; }
+.verify-title { font-size: 22px; margin: 8px 0 0; }
+.verify-main { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px; }
+.verify-status { font-size: 18px; color: var(--sub); text-align: center; padding: 24px 0; }
+.verify-list { display: flex; flex-direction: column; gap: 14px; }
+.vcard { border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; background: var(--bg); overflow-wrap: anywhere; }
+.vcard.unread { border-color: var(--accent); }
+.vcard.high.unread { border: 1.5px solid var(--bad-line); }
+.vhead { flex-wrap: wrap; }
+.vtag { display: inline-block; font-size: 15px; font-weight: 700; padding: 3px 10px; border-radius: 6px; background: var(--panel); color: var(--sub); }
+.vtag.ok { background: var(--ok-bg); color: var(--ok); }
+.vtag.bad, .vtag.risk { background: var(--bad-bg); color: var(--bad); }
+.vtag.warn { background: var(--warn-bg); color: var(--warn); }
+.vtag.info { background: var(--accent-bg); color: var(--accent); }
+.vq { font-size: 19px; font-weight: 700; line-height: 1.5; margin-top: 8px; white-space: pre-wrap; }
+.vside { margin-top: 10px; background: var(--panel); border-radius: 10px; padding: 10px 12px; font-size: 17px; line-height: 1.6; }
+.vlabel { margin-bottom: 4px; }
+.vnote { color: var(--sub); }
+.vnote.withheld { color: var(--warn); }
+.vsrcs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.vsrc { font-size: 14px; color: var(--sub); border: 1px solid var(--line); border-radius: 8px; padding: 2px 8px; background: var(--bg); }
+.vacts { margin-top: 10px; min-height: 52px; }
+/* 대화 화면 안의 사후 검증 패널(#verify-panel). 위쪽 상태 표시 아래를 모두 덮는다(top은 chat.js가 맞춘다) */
+.vpanel { width: 100%; height: 100%; display: flex; flex-direction: column; background: var(--bg); }
+.vpanel-head { flex: none; padding: 8px 10px 8px 16px; border-bottom: 1px solid var(--line); }
+.vpanel-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }

@@ -2,6 +2,8 @@
 {#
   대화 화면 SCR-D01(I-36). 질문·답 말풍선(SCR-D02~D04: loading.html·answer.html·abstain.html)은 이 화면의
   <template>으로 들어가고, static/chat.js가 복사해 채운다. 화면 문구는 대부분 /ui API가 만들어 보낸다(ui_routes.py).
+  사후 검증 패널(#verify-panel, SCR-D05): 종 버튼을 누르면 이 화면 안에서 열린다(페이지를 옮기면 화면에만 있는 대화 기록과
+  처리 중 질문이 사라지므로). 목록은 verifications_panel.html이고 verifications.js(chat.js보다 먼저 읽음)가 채운다.
   autostart가 거짓이면 chat.js가 스스로 시작하지 않는다(화면 시험이 가짜 API로 시작한다).
   아이콘은 폐쇄망에서도 보이게 SVG를 화면 안에 둔다. 버튼과 입력창은 48px 이상이다(I-40, style.css).
 #}
@@ -76,6 +78,18 @@
     </div>
   </div>
 
+  <div class="overlay" id="verify-panel" hidden>
+    <div class="vpanel" role="dialog" aria-modal="true" aria-labelledby="verify-panel-title">
+      <div class="row vpanel-head">
+        <b class="sheet-title" id="verify-panel-title">사후 검증 결과</b>
+        <span class="chip" id="verify-unread" hidden></span>
+        <span class="grow"></span>
+        <button type="button" class="ib" id="verify-close" aria-label="닫기"><svg class="i"><use href="#ic-x"/></svg></button>
+      </div>
+      <div class="vpanel-body" id="verify-main">{% include "verifications_panel.html" %}</div>
+    </div>
+  </div>
+
   <div class="dim" id="dialog" hidden>
     <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dialog-title" aria-describedby="dialog-text">
       <div class="t" id="dialog-title"></div>
@@ -90,5 +104,6 @@
 </div>
 {% endblock %}
 {% block scripts %}
+<script src="{{ url_for('static', path='/verifications.js') }}"></script>
 <script src="{{ url_for('static', path='/chat.js') }}"></script>
 {% endblock %}

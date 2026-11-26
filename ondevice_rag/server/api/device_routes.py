@@ -106,6 +106,9 @@ from ondevice_rag.ragcore.domain.api_schemas import (
     ErrorResponse,
     HeartbeatQuery,
     HeartbeatReply,
+    OfflineRecordsRequest,
+    OfflineRecordsResponse,
+    PostVerificationPage,
     QueryJobResponse,
     QueryResultBody,
     QuerySubmitRequest,
@@ -134,6 +137,7 @@ from ondevice_rag.server.devices.device_token_verifier import DeviceEndpoint, De
 from ondevice_rag.server.query.query_job_board import InvalidQuery, TooManyQueries
 from ondevice_rag.server.sync.chunk_package_exporter import ChunkNotAvailable, ChunkPackageExporter, encode_page_gzip
 from ondevice_rag.server.sync.sync_planner import SyncPlanner, SyncPlanUnavailable
+from ondevice_rag.server.verification.offline_record_receiver import OfflineRecordReceiver
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +155,9 @@ SYNC_REPORT_DB_WAIT_S = 5.0
 SYNC_PLAN_DB_WAIT_S = 5.0
 # chunk 내려받기(I-09)의 DB 대기. 단말기 chunk 제한 시간(30초)보다 한참 짧아야 서버의 503이 닿는다. 읽기 전용이라 실제로 기다릴 일은 드물다.
 SYNC_CHUNK_DB_WAIT_S = 5.0
+# 오프라인 이력 업로드(P-14)의 DB 대기. 단말기 기본 제한 시간(10초)보다 짧아야 서버의 503이 단말기에 닿는다. 업로드는
+# record_id로 멱등이라 503을 받은 단말기는 같은 묶음을 다시 보내면 된다.
+OFFLINE_UPLOAD_DB_WAIT_S = 5.0
 _MAX_DOC_ID = 2**63 - 1      # SQLite INTEGER 상한
 
 
@@ -702,6 +709,81 @@ def cancel_query_job(job_id: str, request: Request) -> Response:
     if not _job_board(request).cancel(job_id, device):
         return error_response(404, ErrorCode.NOT_FOUND, "질의 작업이 없거나 보관 시간이 지났습니다.")
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------- 사후 검증 (FR-25, FR-26)
+
+@_json_router.post(api_paths.OFFLINE_RECORDS, response_model=OfflineRecordsResponse)
+def upload_offline_records(request: Request) -> Any:
+    """오프라인 이력 업로드(P-14). 본문 OfflineRecordsRequest(최대 50건) → accepted, duplicates.
+
+    인증(DeviceEndpoint.OFFLINE_RECORDS) → 본문 검사(422) → OfflineRecordReceiver.receive_batch(요청마다 새 연결).
+    접수기의 ValueError는 422 INVALID_INPUT, DB 잠금 대기 초과는 503. 새 건이 있으면 app.state.post_verification_worker의
+    notify를 접수기의 on_queued로 넘긴다(워커가 없으면 넘기지 않는다).
+    """
+    device = authenticate_device(request, DeviceEndpoint.OFFLINE_RECORDS)
+    if isinstance(device, JSONResponse):
+        return device
+    try:
+        payload = OfflineRecordsRequest.model_validate(_json_body(request))
+    except ValidationError as exc:
+        return error_response(422, ErrorCode.INVALID_INPUT, _body_error(exc))
+    db_path = getattr(request.app.state, "database_path", None)
+    if db_path is None:
+        raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
+    worker = getattr(request.app.state, "post_verification_worker", None)
+    on_queued = getattr(worker, "notify", None) if worker is not None else None
+    connection = None
+    try:
+        # 연결을 여는 중의 BUSY도 아래 503 판정을 거치도록 try 안에서 연다.
+        connection = connect_database(db_path, timeout=OFFLINE_UPLOAD_DB_WAIT_S, check_same_thread=False)
+        receipt = OfflineRecordReceiver(connection, on_queued=on_queued).receive_batch(device, payload.records)
+    except ValueError as exc:          # 접수기가 만든 입력 오류 문구(ERROR 모드·답변/보류 불일치·등급 범위 등)
+        return error_response(422, ErrorCode.INVALID_INPUT, str(exc))
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.warning("오프라인 이력을 DB 잠금 때문에 받지 못했습니다: device_id=%s", device.device_id)
+        raise HTTPException(status_code=503, detail="서버가 바빠 오프라인 이력을 받지 못했습니다.") from None
+    finally:
+        if connection is not None:
+            connection.close()
+    return OfflineRecordsResponse(accepted=list(receipt.accepted), duplicates=list(receipt.duplicates))
+
+
+@router.get(api_paths.POST_VERIFICATIONS, response_model=PostVerificationPage)
+def get_post_verifications(request: Request, cursor: str | None = None) -> Any:
+    """판정 결과 수신(P-15). 쿼리 cursor(선택) → results, next_cursor.
+
+    인증(DeviceEndpoint.POST_VERIFICATIONS) → PostVerificationReporter.results_for(device, cursor)(요청마다 새 연결).
+    DB 잠금 대기 초과는 503. 응답에 Cache-Control: no-store.
+
+    커서 해석·전달 확인·권한 재확인 숨김은 모두 리포터가 한다(깨진 커서도 422가 아니라 처음부터 돌려준다).
+    전달 확인을 찍으므로 쓰기 잠금을 잡는다. DB 대기는 단말기 기본 제한 시간(10초)보다 짧은 5초다.
+    """
+    from ondevice_rag.server.verification.post_verification_reporter import PostVerificationReporter
+
+    db_wait_s = 5.0
+    device = authenticate_device(request, DeviceEndpoint.POST_VERIFICATIONS)
+    if isinstance(device, JSONResponse):
+        return device
+    db_path = getattr(request.app.state, "database_path", None)
+    if db_path is None:
+        raise HTTPException(status_code=503, detail="서버 DB가 준비되지 않았습니다.")
+    connection = None
+    try:
+        # 연결을 여는 중의 BUSY도 아래 503 판정을 거치도록 try 안에서 연다.
+        connection = connect_database(db_path, timeout=db_wait_s, check_same_thread=False)
+        page = PostVerificationReporter(connection).results_for(device, cursor)
+    except sqlite3.OperationalError as exc:
+        if not _is_db_busy(exc):
+            raise
+        logger.warning("판정 결과를 DB 잠금 때문에 보내지 못했습니다: device_id=%s", device.device_id)
+        raise HTTPException(status_code=503, detail="서버가 바빠 판정 결과를 보내지 못했습니다.") from None
+    finally:
+        if connection is not None:
+            connection.close()
+    return JSONResponse(page.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
 
 router.include_router(_open_router)
