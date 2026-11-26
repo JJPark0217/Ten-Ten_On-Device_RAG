@@ -28,8 +28,17 @@
   ```sh
   sudo apt install -y python3-venv python3-dev build-essential cmake git
   ```
-- ☐ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 설치합니다.
-- ☐ llama-cpp-python을 빌드합니다. 폐쇄망에 설치한다면 인터넷이 되는 곳에서 aarch64 wheel을 미리 만들어 옮깁니다(ISS-100).
+- ☑ llama-cpp-python wheel을 Pi 5에서 dotprod를 켜고 소스 빌드합니다(11-23, 약 24분, root 불필요). 미리 빌드된 CPU wheel(abetlen, manylinux aarch64)은 dotprod를 쓰지 않아 프롬프트 처리가 약 4배 느리므로(12.4 대 53토큰/초, NORMAL 약 3분) 쓰지 않습니다(ISS-198).
+  ```sh
+  CMAKE_ARGS="-DGGML_NATIVE=ON" CMAKE_BUILD_PARALLEL_LEVEL=4 \
+    pip wheel --no-binary llama-cpp-python --no-deps --no-cache-dir -w <wheel 폴더> llama-cpp-python==0.3.36
+  ```
+  - 결과는 `llama_cpp_python-0.3.36-py3-none-linux_aarch64.whl`이고, 설치 뒤 `python -c "import llama_cpp; print(llama_cpp.llama_print_system_info().decode())"`에 `DOTPROD = 1`이 보여야 합니다.
+  - `GGML_NATIVE=ON`은 빌드한 CPU(Cortex-A76)에 맞춘 명령을 씁니다. Pi 5 말고 다른 보드에서는 돌지 않을 수 있습니다. 대상 CPU를 직접 적는 빌드(`-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16`)는 프롬프트 처리가 약 12% 느렸습니다.
+  - wheel은 시스템 `libgomp1`을 씁니다. `build-essential`을 지우고 `apt autoremove`를 하면 함께 지워질 수 있습니다.
+  - 빌드가 바뀌면 같은 입력의 출력이 일부 달라지므로 재현성(NFR-10)과 정확도 평가 기준선을 다시 잡습니다.
+  - 폐쇄망 설치(`pip install --no-index --find-links <폴더>`)는 아직 확인하지 않았습니다(ISS-100).
+- ☐ Python 가상 환경을 만들고 위 wheel을 먼저 설치한 뒤 `deploy/device/requirements.txt`를 설치합니다. 기존 `/opt/ondevice-rag/.venv`의 wheel을 바꿀 때는 서비스를 멈추고 `sudo /opt/ondevice-rag/.venv/bin/python -m pip install --no-deps --force-reinstall <wheel>`로 설치합니다. 그 venv의 `pip` 스크립트는 첫 줄이 다른 venv를 가리킬 수 있어 `.venv/bin/pip`을 직접 부르지 않습니다. 되돌릴 이전 wheel도 보관합니다.
 - ☐ 모델 파일을 `models/` 아래에 둡니다(아래 1-2).
 - ☐ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다).
   ```sh
