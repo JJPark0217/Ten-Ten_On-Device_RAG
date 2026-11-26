@@ -18,9 +18,13 @@
 - 한쪽 경계: 합쳐지지 않은 토큰 바로 뒤의 '이상·초과'는 bound "ge", '이하·이내·미만'은 "le", 바로 앞의 '최소'는 "ge",
   '최대'는 "le"다(값은 끝값 하나, 열린 끝도 포함으로 본다). '이상 유무·여부·발생·소음·징후·감지·없·있'은 고장의 뜻일
   수 있어 경계로 보지 않는다. 경계 낱말 뒤에 조건 어미가 오면('이상이면 정지', '이하가 되면 교체', '이상 지속되면',
-  '미만일 때', '초과하면', '이상 시') 동작이 바뀌는 문턱이라 경계로 보지 않고 점으로 둔다(문턱을 넘은 값이 뒷받침되지 않게).
-  조건 뒤가 합격 기준('이상이면 정상', '이하이면 합격', '이상 하면 된다')이면 허용 범위라 경계로 둔다.
+  '미만일 때', '초과하면', '이상 시에는', '에 도달하면', '이상에서 운전하면') 동작이 바뀌는 문턱이라 경계로 보지 않고 점으로
+  둔다(문턱을 넘은 값이 뒷받침되지 않게). 조건 뒤가 합격 기준('이상이면 정상', '이하이면 합격', '이상 하면 된다')이면 허용
+  범위라 경계로 두되, 바로 부정하면('정상이 아니다') 문턱이다. 조건 어미가 없어도 그 절(문장 부호·쉼표·괄호·연결 어미까지)에
+  정지·금지·경보·차단·고장 같은 낱말이 있으면('이상에서는 운전을 정지', '이상 경보', '이내 재기동 금지') 문턱이다(ISS-207).
+  구간 토큰도 뒤가 문턱이면('100~150 kPa이면 경보') threshold 표시를 단다(구간 모양은 그대로, 뒷받침은 두 끝값만).
   경계는 covers(use_bound=True)일 때만 뜻이 있고, 기본(판정기·답 쪽)은 점으로 비교한다.
+- 부호: 영문자 바로 뒤의 '-·+'는 부호가 아니다('DC-24V'·'AC-220V'·'PLC-24V'는 양수, ISS-209).
 - 처리 순서: 원시 토큰 → 시간 조각 합치기 → 말로 쓴 구간 합치기 → 한쪽 경계.
 - 대상 아님: 일(日)·월 단위, 단위 없는 수.
 - 한 글자 영문 단위(h·s·V·A)는 대소문자를 구분하고, 영문자로 끝나는 단위 바로 뒤의 숫자('2S1P')는 단위로 보지 않는다.
@@ -30,13 +34,14 @@ from __future__ import annotations
 
 import re
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ondevice_rag.ragcore.safe.numeric_fact_extractor import _UNIT, NumericFactExtractor
 
 _NORMALIZER = NumericFactExtractor()
 
-_NUMBER = r"[-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+# 부호는 영문자 바로 뒤가 아닐 때만 받는다('DC-24V'·'AC-220V'·'PLC-24V'의 하이픈은 접두와 값을 잇는 표기라 음수가 아니다)
+_NUMBER = r"(?:(?<![A-Za-z])[-+])?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
 _UNSIGNED = r"(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
 _HOUR = r"시간|hours?|hrs?|(?-i:h)"
 _SEC_KO = r"초(?!과|기)"
@@ -87,19 +92,36 @@ _BOUND_LE = re.compile(r"\s*(?:이하|이내|미만)")
 _PREFIX_BOUND = re.compile(r"(최소|최대)\s*$")
 # 경계 낱말 뒤의 조건 어미('300 kPa 이상이면 정지', '10 V 이하가 되면 교체', '30분 이상 지속되면'). 이런 근거의 값은 허용 범위가
 # 아니라 동작이 바뀌는 문턱이라, 경계로 보면 문턱을 넘은 값('운전 압력 350 kPa')이 뒷받침된다. 경계로 보지 않고 점으로 대조한다
+# 조건 꼴은 조사 하나와 한두 어절 뒤의 '…면'·'…ㄹ/는 때·경우'·'…시(에는)'로 본다(ISS-207: '에 도달하면', '이 감지되면',
+# '으로 상승하는 경우', '이상 시에는', '이상에서 운전하면', '이상 운전 시'처럼 낱낱이 적은 목록이 놓치던 꼴). '시'는 '시험·시작'과
+# 헷갈리지 않게 띄어 쓴 어절 뒤나 정해 둔 낱말 뒤에만 받는다. 앞 어절이 연결 어미(…고·며·나·서·만)로 끝나면 다른 절이라 넘지 않는다
 _CONDITION_AFTER = re.compile(
-    r"\s*(?:"
-    r"(?:(?:이|가|으로|로)\s*)?(?:(?:지속|계속|경과|유지|도달)\s*)?(?:되면|될\s*(?:때|경우|시)|되는\s*(?:때|경우))"
-    r"|이?라?면(?![가-힣])"
-    r"|(?:일|인)\s*(?:때|경우|시(?![가-힣]))"
-    r"|하면|할\s*(?:때|경우|시(?![가-힣]))"
-    r"|(?:(?:으로|로)\s*)?(?:(?:지속|계속|경과|유지|도달|상승|하강|강하)\s*)?시(?![가-힣])"
-    r"|(?:(?:으로|로)\s*)?(?:올라가|내려가|떨어지|상승하|하강하|오르|내리)면"
-    r"|(?:(?:으로|로)\s*)?(?:올라갈|내려갈|떨어질|상승할|하강할|오를|내릴)\s*(?:때|경우|시(?![가-힣]))"
-    r")")
-# 조건 꼴이어도 뒤가 합격 기준이면('12 V 이상이면 정상이다', '0.5 MPa 이하이면 합격', '10분 이상 하면 된다') 허용 범위라 경계로 둔다
+    r"\s*(?:(?:이|가|에서|에|으로|로)\s*)?(?:[가-힣]{1,5}(?<![고며나서만])\s+)?(?:"
+    r"[가-힣]{0,5}?(?:면|\s*(?:때|경우)(?:에(?:는|도)?|는|도)?)"
+    r"|(?:(?:지속|계속|경과|유지|도달|상승|하강|강하|감지|검출|발생|일|인|할|될)\s*)?시(?:에(?:는|도)?)?"
+    r")(?![가-힣])")
+# 조건 꼴이어도 뒤가 합격 기준이면('12 V 이상이면 정상이다', '0.5 MPa 이하이면 합격', '10분 이상 하면 된다') 허용 범위라 경계로 둔다.
+# 바로 뒤에서 부정하면('12 V 이하이면 정상이 아니다', '충분하지 않다') 합격 기준이 아니다
 _ACCEPT_AFTER = re.compile(
-    r"\s*,?\s*(?:정상|양호|합격|충분|적합|된다|됩니다|문제\s*(?:가\s*)?없|사용(?:할\s*수\s*있|\s*가능))")
+    r"\s*,?\s*(?:(?:정상|양호|합격|충분|적합)(?![가-힣\s]{0,5}?(?:아니|아닌|아님|않|못|불가|안\s*(?:되|됩|돼)))|된다|됩니다|문제\s*(?:가\s*)?없"
+    r"|사용(?:할\s*수\s*있|\s*가능))")
+# 조건 어미 없이 문턱을 말하는 꼴('80 ℃ 이상에서는 운전을 정지한다', '300 kPa 이상 경보', '5분 이내 재기동 금지'). 경계 낱말 뒤부터
+# 그 절이 끝나는 곳(문장 부호·쉼표·괄호·'하고/하여/되며' 같은 연결 어미) 안에 아래 낱말이 있으면 문턱으로 보고 점으로 대조한다.
+# 절 안의 다른 값은 건너뛰고 본다('50 ℃ 이상이 3초 이상 지속되면 정지'). '경보 없이'처럼 바로 뒤에서 없다고 하면 문턱 낱말이 아니다
+_THRESHOLD_WORDS = re.compile(
+    r"(?:정지|중지|멈추|멈춤|금지|경보|경고|알람|차단|트립|비상|불가|고장|손상|파손|위험|하지\s*(?:마|말)|안\s*(?:되|됩|돼)"
+    r"|shutdown|alarm|trip)(?!\s*(?:없이|없는|없음))",
+    re.IGNORECASE)
+_CLAUSE_END = re.compile(r"[.!?。;\n,，(（]|(?:(?:하|되|이|있|없)(?:고|며|지만|으나|는데)|하여|해서|해야)(?=\s)")
+
+
+def _threshold_after(text: str, pos: int) -> bool:
+    """pos(경계 낱말·구간 뒤)부터 이어지는 말이 허용 범위가 아니라 동작이 바뀌는 문턱인가(모듈 머리말 '한쪽 경계')."""
+    condition = _CONDITION_AFTER.match(text, pos)
+    if condition:
+        return not _ACCEPT_AFTER.match(text, condition.end())
+    end = _CLAUSE_END.search(text, pos)
+    return bool(_THRESHOLD_WORDS.search(text, pos, end.start() if end else len(text)))
 
 
 @dataclass(frozen=True)
@@ -114,6 +136,7 @@ class UnitToken:
     numbers: tuple[float, ...]     # 원문에 적힌 숫자들(환산 전)
     compound: bool = False         # '1시간 30분'처럼 여러 조각을 합친 토큰
     bound: str = ""                # 한쪽 경계: "ge"(이상·초과·최소) | "le"(이하·이내·미만·최대) | ""(점·구간). 값은 끝값 하나
+    threshold: bool = False        # 구간이 조건의 문턱('100~150 kPa이면 경고')이라 허용 범위가 아니다(뒷받침은 두 끝값만)
 
     @property
     def is_range(self) -> bool:
@@ -253,22 +276,23 @@ def _bounds(text: str, tokens: tuple[UnitToken, ...]) -> tuple[UnitToken, ...]:
     out: list[UnitToken] = []
     for token in tokens:
         if token.is_range:
-            out.append(token)
+            # 구간 뒤가 문턱이면('100 kPa 이상 150 kPa 이하이면 경고') 허용 범위가 아니다. 판정기가 구간으로 비교하도록
+            # 구간 모양은 두고 표시만 단다
+            out.append(replace(token, threshold=True) if _threshold_after(text, token.end) else token)
             continue
         bound = ""
         end = token.end
         ge = _BOUND_GE.match(text, token.end)
         le = _BOUND_LE.match(text, token.end)
-        condition = _CONDITION_AFTER.match(text, (ge or le).end()) if (ge or le) else None
-        if condition and not _ACCEPT_AFTER.match(text, condition.end()):
-            pass                              # 조건의 문턱('이상이면 정지')은 경계가 아니라 점이다
+        if (ge or le) and _threshold_after(text, (ge or le).end()):
+            pass                              # 문턱('이상이면 정지', '이상에서는 정지')은 경계가 아니라 점이다
         elif ge:
             bound, end = "ge", ge.end()
         elif le:
             bound, end = "le", le.end()
         else:
             prefix = _PREFIX_BOUND.search(text[:token.start])
-            if prefix:
+            if prefix and not _threshold_after(text, token.end):
                 bound = "ge" if prefix.group(1) == "최소" else "le"
         out.append(UnitToken(token.unit, token.low, token.high, token.start, end, token.numbers,
                              compound=token.compound, bound=bound) if bound else token)

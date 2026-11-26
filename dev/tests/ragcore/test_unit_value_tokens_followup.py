@@ -283,3 +283,65 @@ def test_조건_어미가_붙은_경계_낱말은_경계가_아니다(text):
 ])
 def test_조건이_아닌_경계_낱말은_경계로_남는다(text, bound):
     assert extract_unit_tokens(text)[0].bound == bound
+
+
+# ---------------------------------------------------------------- ISS-207 문턱·금지 표현
+
+@pytest.mark.parametrize("text", [
+    "온도가 80 ℃ 이상에서는 운전을 정지한다.", "온도 80 ℃ 이상 시에는 정지한다.", "정지 후 5분 이내 재기동 금지.",
+    "토출 압력 300 kPa 이상 경보.", "80 ℃ 이상에 도달하면 정지", "300 kPa 이상이 감지되면 차단",
+    "80 ℃ 이상으로 상승하는 경우", "80 ℃ 이상 시에도", "80 ℃ 이상에서 운전하면 고장난다", "80 ℃ 이상 운전 시 수명이 단축된다",
+    "50 ℃ 이상이 3초 이상 지속되면 정지", "12 V 이하이면 정상이 아니다", "12 V 이하이면 정상 작동이 불가능하다",
+    "12 V 이상이면 정상이 아님", "12 V 이하이면 충분하지 않다", "최대 300 kPa에서 경보",
+])
+def test_문턱과_금지_표현의_경계_낱말은_경계가_아니다(text):
+    assert extract_unit_tokens(text)[0].bound == ""
+
+
+@pytest.mark.parametrize(("text", "bound"), [
+    ("300 kPa 이하로 유지(초과 시 경보 발생)", "le"), ("300 kPa 이하로 유지하여 과열 경보를 막는다", "le"),
+    ("60 ℃ 이하에서 사용하고 초과하면 정지한다", "le"), ("300 kPa 이하에서 운전하면 된다", "le"),
+    ("최소 30분 이상 건조한다", "ge"), ("100~150 kPa 범위에서 경보 없이 운전", ""),
+])
+def test_문턱_낱말이_다른_절에_있거나_없다고_하면_경계로_남는다(text, bound):
+    token = extract_unit_tokens(text)[0]
+    assert token.bound == bound
+    assert not token.threshold
+
+
+def test_알려진_한계_조건_뒤_합격_기준이_바로_오지_않으면_점이다():
+    # '경보 없이 정상 운전'처럼 합격 낱말이 조건 바로 뒤에 오지 않으면 문턱(점)으로 본다(#92 이전과 같은 보수 방향)
+    assert extract_unit_tokens("300 kPa 이상이면 경보 없이 정상 운전")[0].bound == ""
+
+
+@pytest.mark.parametrize("text", [
+    "100 kPa 이상 150 kPa 이하이면 경고를 낸다.", "압력 100~150 kPa이면 경보를 낸다.", "30초에서 60초 사이에는 재기동 금지",
+])
+def test_뒤가_문턱인_구간은_threshold_표시를_단다(text):
+    token = one(text)
+    assert token.is_range and token.threshold
+
+
+@pytest.mark.parametrize("text", [
+    "100 kPa 이상 150 kPa 이하이면 정상이다.", "운전 압력은 100~150 kPa이다.", "30초 이상 60초 이하로 유지한다.",
+])
+def test_허용_범위_구간은_threshold가_아니다(text):
+    token = one(text)
+    assert token.is_range and not token.threshold
+
+
+# ---------------------------------------------------------------- ISS-209 AC·DC 접두 뒤 하이픈
+
+@pytest.mark.parametrize(("text", "value"), [("DC-24V", 24.0), ("AC-220V", 220.0), ("dc-24V", 24.0)])
+def test_AC_DC_접두_뒤_하이픈은_부호가_아니다(text, value):
+    assert values(text) == [("V", value, value)]
+    assert [(t.unit, t.low) for t in extract_unit_tokens(text, loose=True)] == [("V", value)]
+
+
+def test_loose_추출도_영문자_뒤_하이픈을_부호로_읽지_않는다():
+    assert [(t.unit, t.low) for t in extract_unit_tokens("PLC-24V", loose=True)] == [("V", 24.0)]
+
+
+@pytest.mark.parametrize("text", ["-10 ℃", "온도 -10 ℃", "온도는 -10 ℃이다", "(-10 ℃)"])
+def test_영문자_뒤가_아닌_음수는_그대로(text):
+    assert values(text) == [("°C", -10.0, -10.0)]
