@@ -550,18 +550,129 @@ def test_single_failing_record_backs_off_without_suspicion(connect):
     assert core.calls == ["bad"]                   # 다음 건이 없으므로 더 시도하지 않는다
 
 
-def test_two_failing_records_are_infrastructure_failure(connect):
+def test_probe_limit_failures_are_infrastructure_failure(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    for i, q in enumerate(("bad", "bad2", "bad3", "질문"), start=1):
+        _record(connect, f"r{i}", question=q, received=f"t{i}")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED), bad2=_result(mode=FinalProcessingMode.ERROR),
+                        bad3=_result(QueryStatus.FAILED))
+    w = _worker(connect, core)
+    assert w._process_next() is _Outcome.RETRY
+    assert [_status(connect, f"r{i}") for i in range(1, 5)] == ["QUEUED"] * 4
+    assert w._suspicion == {} and core.calls == ["bad", "bad2", "bad3"]   # probe_limit(3)건 실패에서 멈춘다
+
+
+def test_two_poison_records_at_head_do_not_block_queue(connect):
+    """ISS-218: 늘 실패하는 두 건이 맨 앞에 붙어도 세 번째 건이 성공하면 둘 다 의심받고 결국 FAILED가 된다."""
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", question="bad", received="t2")
+    for i in range(3, 7):
+        _record(connect, f"r{i}", received=f"t{i}")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED, mode=FinalProcessingMode.ERROR))
+    w = _worker(connect, core)
+    assert w.verify_next() is True
+    assert _status(connect, "r3") == "DONE" and w._suspicion == {"r1": 1, "r2": 1}
+    w.verify_next()
+    w.verify_next()
+    assert _status(connect, "r1") == "FAILED" and _status(connect, "r2") == "FAILED"
+    assert [_status(connect, f"r{i}") for i in (4, 5)] == ["DONE", "DONE"]
+    assert w.verify_next() is True and _status(connect, "r6") == "DONE"
+    assert w.verify_next() is False
+
+
+def test_probe_limit_is_configurable(connect):
     from ondevice_rag.server.verification.post_verification_worker import _Outcome
 
     _device(connect)
     _record(connect, "r1", question="bad", received="t1")
-    _record(connect, "r2", question="bad2", received="t2")
+    _record(connect, "r2", question="bad", received="t2")
     _record(connect, "r3", received="t3")
-    core = QuestionCore(bad=_result(QueryStatus.FAILED), bad2=_result(mode=FinalProcessingMode.ERROR))
+    core = QuestionCore(bad=_result(QueryStatus.FAILED))
+    w = _worker(connect, core, probe_limit=2)
+    assert w._process_next() is _Outcome.RETRY and core.calls == ["bad", "bad"]
+    for bad in (0, 1, True, 1.5):                  # 1이면 독 건 판별이 꺼져 대기열이 막힌다
+        with pytest.raises(ValueError):
+            _worker(connect, core, probe_limit=bad)
+
+
+def _early_abstain() -> QueryResult:
+    """검색 단계에서 끝난 보류(LLM을 부르지 않음): ABSTAINED에 answer_check 없음."""
+    return _result(QueryStatus.ABSTAINED, mode=FinalProcessingMode.ABSTAIN)
+
+
+def test_early_abstain_is_not_evidence_of_healthy_server(connect):
+    """ISS-217: 앞 건 LLM 실패 + 뒤 건 검색 단계 보류(DONE)를 되풀이해도 앞 건이 의심받지 않는다."""
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="llm", received="t1")
+    for i in range(2, 6):
+        _record(connect, f"r{i}", question="early", received=f"t{i}")
+    core = QuestionCore(llm=_result(QueryStatus.FAILED, mode=FinalProcessingMode.ERROR), early=_early_abstain())
     w = _worker(connect, core)
-    assert w._process_next() is _Outcome.RETRY
-    assert [_status(connect, r) for r in ("r1", "r2", "r3")] == ["QUEUED", "QUEUED", "QUEUED"]
-    assert w._suspicion == {} and core.calls == ["bad", "bad2"]   # 세 번째 건까지 시도하지 않는다
+    for _ in range(3):
+        w.verify_next()
+    assert _status(connect, "r1") == "QUEUED" and w._suspicion == {}
+    assert w._process_next() is _Outcome.RETRY         # 보류 건이 다 끝나면 기반 장애로 백오프
+    assert [_status(connect, f"r{i}") for i in range(2, 6)] == ["DONE"] * 4   # 보류 건은 판정 저장으로 빠진다
+
+
+def test_early_abstain_after_failures_does_not_count_toward_probe_limit(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", question="early", received="t2")
+    _record(connect, "r3", question="early", received="t3")
+    _record(connect, "r4", question="bad2", received="t4")
+    _record(connect, "r5", received="t5")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED), bad2=_result(QueryStatus.FAILED), early=_early_abstain())
+    w = _worker(connect, core, probe_limit=3)
+    assert w._process_next() is _Outcome.DONE          # 보류 두 건은 실패 수에 들지 않아 r5까지 간다
+    assert w._suspicion == {"r1": 1, "r4": 1}
+    assert core.calls == ["bad", "early", "early", "bad2", "질문"]
+
+
+def test_probe_limit_counts_only_failures(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", question="early", received="t2")
+    _record(connect, "r3", question="bad2", received="t3")
+    _record(connect, "r4", received="t4")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED), bad2=_result(QueryStatus.FAILED), early=_early_abstain())
+    w = _worker(connect, core, probe_limit=2)
+    assert w._process_next() is _Outcome.RETRY         # 실패 2건에서 멈춘다. r4는 시도하지 않는다
+    assert core.calls == ["bad", "early", "bad2"] and _status(connect, "r4") == "QUEUED"
+
+
+def test_early_abstain_alone_does_not_reset_backoff(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="early")
+    w = _worker(connect, QuestionCore(early=_early_abstain()), failure_backoff_s=1, max_backoff_s=8)
+    w._wait_after(_Outcome.RETRY)
+    w._wait_after(_Outcome.RETRY)
+    assert w._process_next() is _Outcome.DONE_NO_LLM and _status(connect, "r1") == "DONE"
+    assert w._wait_after(_Outcome.DONE_NO_LLM) == 0 and w._backoff_s == 4
+
+
+def test_llm_abstain_with_answer_check_is_evidence(connect):
+    """앙상블 불일치 같은 LLM 뒤 보류는 answer_check가 있어 서버가 멀쩡하다는 증거다."""
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", question="disagree", received="t2")
+    check = AnswerCheck(method=AnswerCheckMethod.ENSEMBLE, passed=False, agreeing=1, total=3, timed_out=0)
+    core = QuestionCore(bad=_result(QueryStatus.FAILED),
+                        disagree=_result(QueryStatus.ABSTAINED, mode=FinalProcessingMode.ABSTAIN, check=check))
+    w = _worker(connect, core)
+    w.verify_next()
+    assert _status(connect, "r2") == "DONE" and w._suspicion == {"r1": 1}
 
 
 def test_success_clears_suspicion(connect):
@@ -701,3 +812,106 @@ def test_exception_before_stop_still_marks_failed(connect):
     assert not w._stop.is_set()
     w.verify_next()
     assert _status(connect, "r1") == "FAILED"
+
+
+# ---- 탐색 중 질의 처리 풀·종료 확인 ----
+class BusyAfterFirst:
+    """처음 n번은 한가하다가 그 뒤 바쁜 is_busy 가짜."""
+
+    def __init__(self, idle_calls: int = 0):
+        self.idle_calls = idle_calls
+        self.calls = 0
+
+    def __call__(self) -> bool:
+        self.calls += 1
+        return self.calls > self.idle_calls
+
+
+def test_failure_while_pool_busy_is_not_suspected(connect):
+    """Opus 검토: 사용자 질의와 겹친 LLM 시간 초과가 이력 탓으로 세어져 정상 건이 FAILED가 되면 안 된다."""
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="timeout", received="t1")
+    _record(connect, "r2", received="t2")
+    core = QuestionCore(timeout=_result(QueryStatus.FAILED, mode=FinalProcessingMode.ERROR))
+    w = _worker(connect, core, is_busy=lambda: True, failure_backoff_s=1, max_backoff_s=8)
+    for _ in range(4):
+        assert w._process_next() is _Outcome.YIELDED
+    assert _status(connect, "r1") == "QUEUED" and _status(connect, "r2") == "QUEUED" and w._suspicion == {}
+    assert core.calls == ["timeout"] * 4            # 바쁘면 다음 건으로 넘어가지 않는다
+    assert w._wait_after(_Outcome.YIELDED) == 0 and w._backoff_s == 1 and not w._failing
+
+
+def test_busy_after_early_abstain_stops_probing(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", question="early", received="t2")
+    _record(connect, "r3", question="early", received="t3")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED), early=_early_abstain())
+    w = _worker(connect, core, is_busy=BusyAfterFirst(idle_calls=1))
+    assert w._process_next() is _Outcome.YIELDED
+    assert [_status(connect, r) for r in ("r1", "r2", "r3")] == ["QUEUED", "DONE", "QUEUED"]
+    assert w._suspicion == {}
+
+
+def test_is_busy_error_during_probe_counts_as_busy(connect, caplog):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    def broken():
+        raise RuntimeError("풀 상태 읽기 실패")
+
+    w = _worker(connect, _poison_queue(connect), is_busy=broken)
+    assert w._process_next() is _Outcome.YIELDED and w._suspicion == {}
+    assert "질의 처리 풀 상태를 읽지 못했습니다" in caplog.text
+
+
+def test_stop_during_failure_returns_without_probing(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", received="t2")
+    holder = {}
+
+    def core(question, level):
+        holder["w"]._stop.set()                       # 처리 중에 종료 요청
+        return _result(QueryStatus.FAILED)
+
+    holder["w"] = w = _worker(connect, core)
+    assert w._process_next() is _Outcome.RETRY
+    assert _status(connect, "r1") == "QUEUED" and _status(connect, "r2") == "QUEUED" and w._suspicion == {}
+
+
+def test_stop_during_early_abstain_probe_returns(connect):
+    from ondevice_rag.server.verification.post_verification_worker import _Outcome
+
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", question="early", received="t2")
+    _record(connect, "r3", question="early", received="t3")
+    calls = []
+    holder = {}
+
+    def core(question, level):
+        calls.append(question)
+        if question == "bad":
+            return _result(QueryStatus.FAILED)
+        holder["w"]._stop.set()
+        return _early_abstain()
+
+    holder["w"] = w = _worker(connect, core)
+    assert w._process_next() is _Outcome.RETRY
+    assert calls == ["bad", "early"]                  # 보류 한 건만 처리하고 멈춘다
+    assert [_status(connect, r) for r in ("r1", "r2", "r3")] == ["QUEUED", "DONE", "QUEUED"]
+
+
+def test_early_abstain_clears_suspicion(connect):
+    _device(connect)
+    _record(connect, "r1", question="early")
+    w = _worker(connect, QuestionCore(early=_early_abstain()))
+    w._suspicion["r1"] = 1
+    w.verify_next()
+    assert _status(connect, "r1") == "DONE" and "r1" not in w._suspicion
