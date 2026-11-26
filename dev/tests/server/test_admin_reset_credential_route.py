@@ -134,6 +134,18 @@ def test_without_admin_session_is_401_and_nothing_changes(env):
     assert dict(_row(app)) == before
 
 
+def test_unknown_session_cookie_is_401_and_nothing_changes(env):
+    """쿠키는 있으나 서버에 없는(만료된) 세션이어도 SESSION_EXPIRED."""
+    app, client = env
+    _register(app)
+    before = dict(_row(app))
+    client.cookies.clear()                                   # 로그인 쿠키를 지우고 서버가 모르는 값만 보낸다
+    client.cookies.set("admin_session", "expired-or-unknown")
+    response = _reset(client)
+    assert response.status_code == 401 and _code(response) == "SESSION_EXPIRED"
+    assert dict(_row(app)) == before
+
+
 def test_wrong_admin_password_is_403_and_nothing_changes(env):
     app, client = env
     _register(app)

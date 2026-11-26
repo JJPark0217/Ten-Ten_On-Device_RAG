@@ -111,14 +111,16 @@ def test_관리자가_토큰을_재설정하면_새_토큰으로_복구(device, 
 
 
 def test_재설정_뒤_사용_중지하면_동기화_기록이_없어도_삭제_지시를_받는다(device, server):
-    """ISS-154 ①: heartbeat한 단말기는 동기화 완료 보고가 서버에 없어도(유실) 재설정 → 사용 중지 뒤 토큰을 받아
-    삭제 지시를 받는다. 예전 조건(토큰·동기화 기록만)이면 서버가 토큰을 주지 않아 token_rejected에 머문다."""
+    """ISS-154 ①: heartbeat한 단말기는 서버에 동기화 기록이 없어도(완료 보고 유실과 같은 서버 상태) 재설정 → 사용
+    중지 뒤 토큰을 받아 삭제 지시를 받는다. 예전 조건(토큰·동기화 기록만)이면 서버가 토큰을 주지 않아 token_rejected에
+    머문다."""
     approved(device)                                                      # heartbeat까지 함(last_seen_at 기록)
     record = server.only_device()
     assert record.last_seen_at is not None and record.synced_db_version is None
     server.reset_token()
     server.suspend()
-    device.check()                                                        # heartbeat 401 → 사용 중지 상태로 새 토큰 수령
+    first = device.check()                                                # heartbeat 401 → 사용 중지 상태로 새 토큰 수령
+    assert first.token_rejected is False
     assert server_holds(server, device.identity.token)
     link = device.check()                                                 # 새 토큰으로 heartbeat → 삭제 지시
     assert link.device_status is DeviceStatus.SUSPENDED

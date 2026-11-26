@@ -189,8 +189,8 @@ def test_token_from_suspended_pickup_works_for_heartbeat_and_wipe_report_only(se
 
 
 def test_lost_sync_report_then_reset_and_suspend_still_delivers_wipe(service, conn, repo):
-    """ISS-154 ①: 수령 → heartbeat(실제 record_heartbeat) → 단말기 동기화(완료 보고 유실) → 재설정 → 사용 중지.
-    서버 동기화 기록은 NULL이지만 heartbeat 기록으로 지시가 걸리고, 단말기는 토큰을 받아 삭제까지 간다."""
+    """ISS-154 ①: 수령 → heartbeat(실제 record_heartbeat) → (단말기가 동기화했으나 완료 보고 유실: 서버 동기화 기록은
+    NULL 그대로) → 재설정 → 사용 중지. heartbeat 기록으로 지시가 걸리고, 단말기는 토큰을 받아 삭제까지 간다."""
     from ondevice_rag.ragcore.domain.api_schemas import HeartbeatQuery
     from ondevice_rag.server.devices.device_token_verifier import DeviceEndpoint, DeviceTokenVerifier
 
@@ -201,8 +201,10 @@ def test_lost_sync_report_then_reset_and_suspend_still_delivers_wipe(service, co
     assert first.sync_required                                          # 이 응답으로 동기화를 시작한다(보고는 유실)
     rec = repo.get(DID)
     assert rec.last_seen_at is not None and rec.applied_level is None and rec.synced_db_version is None
-    assert repo.reset_credential(DID) and repo.suspend(DID)
+    reset_done = repo.reset_credential(DID)
+    suspended = repo.suspend(DID)
     conn.commit()
+    assert reset_done and suspended
     rec = repo.get(DID)
     assert rec.status == "SUSPENDED" and rec.wipe_required and rec.wipe_seq == 1
 
@@ -212,8 +214,9 @@ def test_lost_sync_report_then_reset_and_suspend_still_delivers_wipe(service, co
                                      HeartbeatQuery(db_version=5, applied_level=2))
     assert reply.wipe_required and reply.wipe_seq == 1 and not reply.sync_required
     verifier.authenticate(token, DeviceEndpoint.WIPE_REPORT)
-    assert repo.record_sync_complete(DID, None, None, True, wipe_seq=reply.wipe_seq)
+    wiped = repo.record_sync_complete(DID, None, None, True, wipe_seq=reply.wipe_seq)
     conn.commit()
+    assert wiped
     assert repo.get(DID).wipe_required is False
 
 

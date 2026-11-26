@@ -264,7 +264,8 @@ def test_suspend_after_reset_credential_still_requires_wipe(repo, record):
 
 
 def test_suspend_reset_after_wipe_report_without_heartbeat_does_not_require_wipe_again(repo):
-    """삭제 완료 뒤 heartbeat 기록이 한 번도 없으면(토큰만 받은 채 연결 확인 전) 재설정→사용 중지에서 새 지시가 없다."""
+    """heartbeat 기록이 한 번도 없으면 삭제 완료 → 재승인 → 재설정 → 사용 중지에서 새 지시가 없다.
+    실제로는 heartbeat의 last_seen_at 쓰기가 모두 잠금 대기로 건너뛰어진 극단 사례에서만 생긴다(조건을 하나씩 떼어 본다)."""
     _active(repo)
     repo.claim_credential("d1", "tok")
     repo.record_sync_complete("d1", 2, 5, wiped=False)
@@ -281,11 +282,10 @@ def test_suspend_reset_after_wipe_report_with_heartbeat_requires_wipe_again(repo
     """삭제 보고 뒤 heartbeat가 있었으면 재승인→재설정→사용 중지에서 다시 지시한다(토큰을 그대로 둔 재승인과 같은 동작)."""
     _active(repo)
     repo.claim_credential("d1", "tok")
-    repo.touch_last_seen("d1", "2026-11-26T00:00:00Z")
     repo.record_sync_complete("d1", 2, 5, wiped=False)
     repo.suspend("d1")
     assert repo.record_sync_complete("d1", None, None, wiped=True, wipe_seq=1, now="2026-11-26T00:00:10Z") is True
-    repo.touch_last_seen("d1", "2026-11-26T00:00:15Z")         # 사용 중지 중에도 heartbeat는 온다
+    repo.touch_last_seen("d1", "2026-11-26T00:00:15Z")         # 삭제 보고 뒤 heartbeat만 남긴다(사용 중지 중에도 온다)
     repo.approve("d1", "n", 2)
     repo.reset_credential("d1")
     assert repo.suspend("d1") is True

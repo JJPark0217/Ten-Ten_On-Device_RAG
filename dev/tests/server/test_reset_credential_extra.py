@@ -132,9 +132,9 @@ def test_p7_domain_errors_are_not_value_or_runtime_errors():
         assert not issubclass(exc, (ValueError, RuntimeError, LookupError))
 
 
-# ---- suspend: 토큰도 기록도 없으면 wipe_required=0, wipe_seq 불변(명세 고정) ----
+# ---- suspend: 토큰·heartbeat 기록·동기화 기록이 모두 없으면 wipe_required=0, wipe_seq 불변(명세 고정) ----
 def test_p8_suspend_without_token_or_record_keeps_existing_wipe_instruction(conn):
-    """토큰·동기화 기록이 모두 없으면 새 지시는 올리지 않되, 이미 걸린 삭제 지시(wipe_required=1, wipe_seq)는 지우지 않는다.
+    """토큰·heartbeat 기록(last_seen_at)·동기화 기록이 모두 없으면 새 지시는 올리지 않되, 이미 걸린 삭제 지시(wipe_required=1, wipe_seq)는 지우지 않는다.
     (사용 중지 → 재승인 → 수령 전 재설정 → 다시 사용 중지)"""
     repo = DeviceRepository(conn)
     repo.register("d1", "n", "h")
