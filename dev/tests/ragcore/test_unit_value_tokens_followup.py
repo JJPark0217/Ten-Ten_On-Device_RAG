@@ -395,3 +395,14 @@ def test_단위_목록_끝이_s_V_A가_아니면_경고하고_규칙을_끈다()
         mp.undo()
         importlib.reload(uvt)
     assert uvt.rules_enabled() is True
+
+
+# ---------------------------------------------------------------- 변이 시험으로 보강한 시험 (ISS-210 ③)
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("1분당 3회 점검한다", []),
+    ("시작 10분전에 예열한다", [("초", 600, 600)]),
+    ("10초에서 20초 사이size", [("초", 10, 10), ("초", 20, 20)]),
+])
+def test_분당_분전_사이_뒤_영문(text, expected):
+    assert values(text) == expected
