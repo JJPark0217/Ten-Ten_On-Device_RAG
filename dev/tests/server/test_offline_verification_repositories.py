@@ -48,10 +48,10 @@ def rec(record_id: str, *, asked_at: datetime = T0, answer: str | None = "답", 
 
 # ---------------------------------------------------------------- OfflineRecordRepository
 
-def test_insert_ignore_stores_queued_and_round_trips(db):
+def test_insert_queued_stores_queued_and_round_trips(db):
     repo = OfflineRecordRepository(db)
     kst = timezone(timedelta(hours=9))
-    accepted, dups = repo.insert_ignore(
+    accepted, dups = repo.insert_queued(
         DEV_A, [rec("r1", asked_at=datetime(2026, 11, 1, 18, 0, tzinfo=kst), answer_confidence=0.7, regenerations=1)],
         T0,
     )
@@ -65,58 +65,58 @@ def test_insert_ignore_stores_queued_and_round_trips(db):
     assert repo.get("없음") is None
 
 
-def test_insert_ignore_naive_asked_at_is_utc_and_abstain_stored(db):
+def test_insert_queued_naive_asked_at_is_utc_and_abstain_stored(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1", asked_at=datetime(2026, 11, 1, 9, 0), answer=None)], T0)
+    repo.insert_queued(DEV_A, [rec("r1", asked_at=datetime(2026, 11, 1, 9, 0), answer=None)], T0)
     got = repo.get("r1")
     assert got.asked_at == "2026-11-01T09:00:00+00:00"
     assert got.answer_text is None and got.abstain_reason == "NO_RESULT" and got.evidence == ()
 
 
-def test_insert_ignore_duplicates_existing_and_within_batch(db):
+def test_insert_queued_duplicates_existing_and_within_batch(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1")], T0)
-    accepted, dups = repo.insert_ignore(DEV_A, [rec("r2"), rec("r1"), rec("r2", question="다른 질문"), rec("r3")], T0)
+    repo.insert_queued(DEV_A, [rec("r1")], T0)
+    accepted, dups = repo.insert_queued(DEV_A, [rec("r2"), rec("r1"), rec("r2", question="다른 질문"), rec("r3")], T0)
     assert accepted == ["r2", "r3"]
     assert dups == ["r1", "r2"]
     assert repo.get("r2").question == "질문?"       # 뒤에 온 같은 id는 덮어쓰지 않는다
 
 
-def test_insert_ignore_other_device_same_id_is_duplicate_and_kept(db):
+def test_insert_queued_other_device_same_id_is_duplicate_and_kept(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1")], T0)
-    accepted, dups = repo.insert_ignore(DEV_B, [rec("r1", question="B 질문")], T0)
+    repo.insert_queued(DEV_A, [rec("r1")], T0)
+    accepted, dups = repo.insert_queued(DEV_B, [rec("r1", question="B 질문")], T0)
     assert (accepted, dups) == ([], ["r1"])
     got = repo.get("r1")
     assert got.device_id == DEV_A and got.question == "질문?"
 
 
-def test_insert_ignore_unknown_device_violates_fk(db):
+def test_insert_queued_unknown_device_violates_fk(db):
     with pytest.raises(sqlite3.IntegrityError):
-        OfflineRecordRepository(db).insert_ignore("없는-단말기", [rec("r1")], T0)
+        OfflineRecordRepository(db).insert_queued("없는-단말기", [rec("r1")], T0)
 
 
 def test_insert_check_violation_raises_instead_of_duplicate(db):
     """ISS-219: CHECK(regenerations >= 0) 위반은 OR IGNORE처럼 중복으로 숨지 않고 오류로 올라간다."""
     repo = OfflineRecordRepository(db)
     with pytest.raises(sqlite3.IntegrityError):
-        repo.insert_ignore(DEV_A, [rec("r1", regenerations=-1)], T0)
+        repo.insert_queued(DEV_A, [rec("r1", regenerations=-1)], T0)
     assert repo.get("r1") is None
 
 
 def test_insert_keeps_earlier_rows_in_transaction_after_duplicate(db):
     """기본 키 충돌은 그 문장만 되돌린다. 같은 트랜잭션의 앞뒤 건은 남는다."""
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1")], T0)
-    assert repo.insert_ignore(DEV_A, [rec("r2"), rec("r1"), rec("r3")], T0) == (["r2", "r3"], ["r1"])
+    repo.insert_queued(DEV_A, [rec("r1")], T0)
+    assert repo.insert_queued(DEV_A, [rec("r2"), rec("r1"), rec("r3")], T0) == (["r2", "r3"], ["r1"])
     db.commit()
     assert repo.get("r2") is not None and repo.get("r3") is not None
 
 
 def test_claim_next_oldest_received_then_rowid(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("late")], T0 + timedelta(minutes=5))
-    repo.insert_ignore(DEV_A, [rec("b"), rec("a")], T0)       # 같은 received_at이면 넣은 순서
+    repo.insert_queued(DEV_A, [rec("late")], T0 + timedelta(minutes=5))
+    repo.insert_queued(DEV_A, [rec("b"), rec("a")], T0)       # 같은 received_at이면 넣은 순서
     order = []
     while (claimed := repo.claim_next()) is not None:
         assert claimed.verify_status == "RUNNING"
@@ -127,7 +127,7 @@ def test_claim_next_oldest_received_then_rowid(db):
 
 def test_claim_next_skips_non_queued(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1"), rec("r2")], T0)
+    repo.insert_queued(DEV_A, [rec("r1"), rec("r2")], T0)
     assert repo.set_status("r1", "DONE")
     assert repo.claim_next().record_id == "r2"
     assert repo.claim_next() is None
@@ -136,7 +136,7 @@ def test_claim_next_skips_non_queued(db):
 def test_claim_next_retries_when_candidate_taken(db):
     """후보를 고른 뒤 다른 쪽이 먼저 바꿨으면(조건부 UPDATE 실패) 다음 후보를 본다."""
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1"), rec("r2")], T0)
+    repo.insert_queued(DEV_A, [rec("r1"), rec("r2")], T0)
     real_set = repo.set_status
     calls = []
 
@@ -153,7 +153,7 @@ def test_claim_next_retries_when_candidate_taken(db):
 
 def test_set_status_expected_and_invalid(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1")], T0)
+    repo.insert_queued(DEV_A, [rec("r1")], T0)
     assert repo.set_status("r1", "DONE", expected="RUNNING") is False
     assert repo.get("r1").verify_status == "QUEUED"
     assert repo.set_status("r1", "RUNNING", expected="QUEUED") is True
@@ -168,7 +168,7 @@ def test_set_status_expected_and_invalid(db):
 
 def test_requeue_running(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1"), rec("r2"), rec("r3")], T0)
+    repo.insert_queued(DEV_A, [rec("r1"), rec("r2"), rec("r3")], T0)
     repo.set_status("r1", "RUNNING")
     repo.set_status("r2", "RUNNING")
     repo.set_status("r3", "DONE")
@@ -179,8 +179,8 @@ def test_requeue_running(db):
 
 def test_count_by_status_filters(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("a1", asked_at=T0), rec("a2", asked_at=T0 + timedelta(hours=1))], T0)
-    repo.insert_ignore(DEV_B, [rec("b1", asked_at=T0 + timedelta(hours=2))], T0)
+    repo.insert_queued(DEV_A, [rec("a1", asked_at=T0), rec("a2", asked_at=T0 + timedelta(hours=1))], T0)
+    repo.insert_queued(DEV_B, [rec("b1", asked_at=T0 + timedelta(hours=2))], T0)
     repo.set_status("a2", "DONE")
     assert repo.count_by_status() == {"QUEUED": 2, "RUNNING": 0, "DONE": 1, "FAILED": 0}
     assert repo.count_by_status(DEV_A) == {"QUEUED": 1, "RUNNING": 0, "DONE": 1, "FAILED": 0}
@@ -203,10 +203,10 @@ def _save(pv, record_id, verdict=Verdict.MATCH, at=T0, **kw):
 
 
 def _seed(db):
-    OfflineRecordRepository(db).insert_ignore(
+    OfflineRecordRepository(db).insert_queued(
         DEV_A, [rec("a1", asked_at=T0), rec("a2", asked_at=T0 + timedelta(hours=1)), rec("a3", asked_at=T0)], T0
     )
-    OfflineRecordRepository(db).insert_ignore(DEV_B, [rec("b1", asked_at=T0 + timedelta(hours=2))], T0)
+    OfflineRecordRepository(db).insert_queued(DEV_B, [rec("b1", asked_at=T0 + timedelta(hours=2))], T0)
 
 
 def test_save_get_and_max_seq(db):
@@ -298,7 +298,7 @@ def test_list_for_summary_filters_and_order(db):
 
 def test_claim_next_exclude_ids_skips_them(db):
     repo = OfflineRecordRepository(db)
-    repo.insert_ignore(DEV_A, [rec("r1"), rec("r2"), rec("r3")], T0)
+    repo.insert_queued(DEV_A, [rec("r1"), rec("r2"), rec("r3")], T0)
     assert repo.claim_next(exclude_ids={"r1"}).record_id == "r2"
     assert repo.claim_next(exclude_ids={"r1", "r3"}) is None       # 남은 후보가 모두 제외됨
     assert repo.get("r1").verify_status == "QUEUED" and repo.get("r3").verify_status == "QUEUED"

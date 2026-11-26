@@ -28,10 +28,14 @@
     백오프(failure_backoff_s에서 시작해 두 배씩, 최대 max_backoff_s)로 쉰다. 의심 횟수는 올리지 않는다. warning 로그는
     연속 실패의 처음 한 번만 남긴다.
   - 탐색 중(앞 건이 실패한 뒤 다음 건으로 넘어가기 전)에는 질의 처리 풀을 다시 본다. 바쁘면 이 호출에서 실패한 건은
-    의심 없이 QUEUED로 두고 백오프 없이 멈춘다(YIELDED). 사용자 질의와 겹쳐 생긴 LLM 시간 초과는 이력 탓이 아니고,
+    의심 없이 QUEUED로 두고 멈춘다(YIELDED). 사용자 질의와 겹쳐 생긴 LLM 시간 초과는 이력 탓이 아니고,
     사용자 질의를 먼저 처리해야 해서다. 겹친 질의가 실패 확인 전에 이미 끝났으면 가려내지 못한다(남는 한계).
-  - 한계: 늘 실패하는 이력이 대기열 맨 앞에 probe_limit건 이상 연속으로 있으면 기반 장애와 구별하지 못해 계속 백오프하고
-    뒤 이력이 막힌다. 근본 해결(실패 건을 DB에 다음 시도 시각과 함께 남겨 뒤로 보내기)은 스키마 변경이라 미뤘다(ISS-218).
+    YIELDED는 늘 서버 처리 실패가 1건 이상 있고 LLM 성공 증거 없이 끝난 것이라 기반 장애처럼 백오프한다(의심은 올리지
+    않음, ISS-220). 백오프가 없으면 Ollama가 꺼진 동안 사용자 질의가 끝날 때마다 실패할 맨 앞 건을 곧바로 다시 돌린다.
+    한계: 맨 앞 건이 실패하는 순간마다 질의가 겹치면 그동안 탐색이 그 건에서 더 나아가지 못한다(백오프 간격으로만 다시 본다).
+  - 한계: LLM까지 거쳐 성공하는 첫 건 앞에 늘 실패하는 이력이 probe_limit건 이상 있으면(사이의 검색 단계 보류 건은 세지
+    않는다) 기반 장애와 구별하지 못해 계속 백오프하고 뒤 이력이 막힌다. 근본 해결(실패 건을 DB에 다음 시도 시각과 함께
+    남겨 뒤로 보내기)은 스키마 변경이라 미뤘다(ISS-218).
   - 성공(DONE)한 건의 의심 기록은 지운다. 서버를 다시 시작하면 메모리가 비므로 처음부터 센다.
   - 뒤 건이 예상 못 한 예외로 FAILED가 된 경우는 서버 상태를 알 수 없으므로 앞 건들은 의심 없이 QUEUED로 두고
     백오프 없이 바로 다음 처리로 간다(그 건은 이미 끝났으니 대기열이 줄어든다).
@@ -130,7 +134,7 @@ class _Outcome(enum.Enum):
     DONE_NO_LLM = "DONE_NO_LLM"  # 판정 저장했지만 LLM 전에 끝난 보류(서버 상태의 증거가 아님, ISS-217)
     RETRY = "RETRY"            # 서버 처리 실패로 QUEUED로 되돌림(백오프)
     FAILED = "FAILED"          # 예상 못 한 예외로 FAILED 처리
-    YIELDED = "YIELDED"        # 탐색 중 질의 처리 풀이 바빠 멈춤(실패 건은 의심 없이 QUEUED, 백오프 없음)
+    YIELDED = "YIELDED"        # 탐색 중 질의 처리 풀이 바빠 멈춤(실패 건은 의심 없이 QUEUED, 기반 장애처럼 백오프, ISS-220)
     BUSY = "BUSY"              # DB 잠금 대기 초과로 QUEUED로 되돌림(기반 장애처럼 백오프, 다음 건 시도·의심 없음)
 
 
@@ -369,14 +373,15 @@ class PostVerificationWorker:
     def _wait_after(self, outcome: _Outcome) -> float:
         """처리 결과에 따라 다음 건까지 쉴 시간(초)을 정하고 백오프 상태를 고친다.
 
-        EMPTY는 idle_wait_s(notify로 깬다). RETRY는 지금 백오프 값을 쓰고 두 배로 늘린다(max_backoff_s까지).
-        DONE은 백오프를 처음 값으로 되돌리고 바로 다음 건을 본다. FAILED·DONE_NO_LLM·YIELDED는 백오프를 건드리지 않고
-        바로 다음 건을 본다(DONE_NO_LLM은 LLM을 거치지 않아 서버가 회복했다는 증거가 아니다, ISS-217. YIELDED 뒤에는
-        스레드 루프가 질의 처리 풀이 한가해질 때까지 기다린다).
+        EMPTY는 idle_wait_s(notify로 깬다). RETRY·YIELDED는 지금 백오프 값을 쓰고 두 배로 늘린다(max_backoff_s까지).
+        YIELDED도 서버 처리 실패가 있었고 LLM 성공 증거가 없으므로 백오프한다(ISS-220. 백오프가 끝나면 스레드 루프가
+        맨 위에서 질의 처리 풀을 다시 본다). DONE은 백오프를 처음 값으로 되돌리고 바로 다음 건을 본다.
+        FAILED·DONE_NO_LLM은 백오프를 건드리지 않고 바로 다음 건을 본다(DONE_NO_LLM은 LLM을 거치지 않아 서버가
+        회복했다는 증거가 아니다, ISS-217).
         """
         if outcome is _Outcome.EMPTY:
             return self._idle_wait_s
-        if outcome is _Outcome.RETRY:
+        if outcome in (_Outcome.RETRY, _Outcome.YIELDED):
             wait = self._backoff_s
             if not self._failing:
                 logger.warning("서버 처리 실패로 사후 검증을 미룹니다. %.1f초 뒤 다시 시도합니다(연속 실패 동안 이 경고는 한 번만)",

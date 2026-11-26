@@ -1,8 +1,10 @@
 """오프라인 이력 접수기 OfflineRecordReceiver (상세설계서 5.8절 1번, 체크리스트 P-03).
 
 POST /api/v1/offline-records(P-14)가 인증한 단말기와 검사한 묶음을 넘긴다. 최대 50건(OFFLINE_UPLOAD_MAX)을
-record_id 기준 INSERT OR IGNORE로 저장해 QUEUED로 두고, 새로 받은 건과 이미 있던 건을 함께 돌려준다. 업로드가
-중간에 끊겨 단말기가 같은 묶음을 다시 보내도 같은 이력이 두 번 검증되지 않는다.
+일반 INSERT로 저장해 QUEUED로 두고(record_id 기본 키 충돌만 이미 있던 건으로 센다. INSERT OR IGNORE는 쓰지 않는다,
+ISS-219), 새로 받은 건과 이미 있던 건을 함께 돌려준다. 업로드가 중간에 끊겨 단말기가 같은 묶음을 다시 보내도
+같은 이력이 두 번 검증되지 않는다. 기본 키 충돌이 아닌 제약 위반은 묶음 전체를 되돌려 오류(500)로 답한다. 단말기
+업로더는 422가 아니면 묶음을 나누지 않아 같은 묶음을 다시 보내므로, 이런 위반은 접수 검사에서 422로 먼저 막아야 한다.
 
 공개 메서드 하나가 트랜잭션 하나다(성공하면 commit, 예외면 rollback).
 """
@@ -64,7 +66,7 @@ class OfflineRecordReceiver:
         received_at = self._now() if self._now is not None else datetime.now(timezone.utc)
         try:
             repository = OfflineRecordRepository(self._connection)
-            accepted, duplicates = repository.insert_ignore(device.device_id, records, received_at)
+            accepted, duplicates = repository.insert_queued(device.device_id, records, received_at)
             foreign = _foreign_duplicates(repository, device.device_id, duplicates)
             self._connection.commit()
         except BaseException:
