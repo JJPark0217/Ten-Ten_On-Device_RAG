@@ -1,8 +1,8 @@
 """고정 인증서(A-05) 실제 TLS 핸드셰이크 시험.
 
 서버 인증서가 아직 없어서(A-03·A-04) openssl 명령으로 임시 자체 서명 인증서를 만들어 127.0.0.1 HTTPS 서버를 띄우고,
-운영 경로(DeviceApp._tls_verify → ServerApiClient)가 그 인증서만 믿는지 실제 핸드셰이크로 본다. cryptography 패키지는
-쓰지 않는다(없는 환경에서도 돈다). openssl 명령이 없으면 건너뛴다.
+운영 경로(DeviceApp._tls_verify → ServerApiClient)가 그 인증서만 믿는지 실제 핸드셰이크로 본다. openssl 명령이 없으면
+건너뛴다. 만료 인증서만 cryptography 패키지로 만든다(openssl 3.0의 `req`가 시작·만료 일시를 받지 못함, ISS-199).
 
 확인하는 것
     - 고정한 인증서면 접속되고, 다른 인증서나 같은 키로 재발급한 인증서는 거절된다.
@@ -236,9 +236,40 @@ def test_접속_IP가_SAN에_없으면_거절된다(tmp_path, label, san):
         assert_rejected_once(server, port, pinned_verify(tmp_path, cert, port), lambda c: c.download_rule_bundle(1))
 
 
+def make_expired_cert(folder: Path, name: str) -> tuple[Path, Path]:
+    """만료된 자체 서명 인증서(SAN IP:127.0.0.1)와 키. openssl 3.0(Pi)의 `req`는 -not_before·-not_after를 받지 못해
+    cryptography로 만든다(ISS-199). cryptography는 dev/requirements.txt에 있다."""
+    pytest.importorskip("cryptography")
+    import datetime
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    folder.mkdir(parents=True, exist_ok=True)
+    cert, key = folder / f"{name}.pem", folder / f"{name}.key"
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(subject).issuer_name(subject)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc))
+        .not_valid_after(datetime.datetime(2020, 1, 2, tzinfo=datetime.timezone.utc))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        .sign(private_key, hashes.SHA256())
+    )
+    cert.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key.write_bytes(private_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                              serialization.NoEncryption()))
+    return cert, key
+
+
 def test_만료된_인증서는_거절된다(tmp_path):
-    cert, key = make_cert(tmp_path / "srv", "server",
-                          extra=("-not_before", "20200101000000Z", "-not_after", "20200102000000Z"))
+    cert, key = make_expired_cert(tmp_path / "srv", "server")
     with https_server(cert, key) as server:
         port = server.server_address[1]
         assert_rejected_once(server, port, pinned_verify(tmp_path, cert, port), lambda c: c.download_rule_bundle(1))
