@@ -395,3 +395,7 @@ class ChangeAccessLevelRequest(_Request):
 
 class SuspendDeviceRequest(_Request):
     admin_password: str
+
+
+class ResetCredentialRequest(_Request):
+    admin_password: str

@@ -8,6 +8,8 @@ import json
 import logging
 import math
 
+from ondevice_rag.ragcore.verification.key_fact_extractor import is_no_answer
+
 logger = logging.getLogger(__name__)
 _STAGES = ("analyze", "embed", "risk", "retrieve_1", "confidence", "decide", "expand_retrieve_2",
            "consistency", "generate", "answer_check", "network", "total")
@@ -68,7 +70,7 @@ class QueryLogWriter:
                 "retrieval": retrieval, "evidence": [{key: getattr(hit, key) for key in
                                                       ("doc_name", "version", "page", "section")} for hit in ctx.evidence],
                 "answer_check": check,
-                "llm_no_answer": "찾을 수 없습니다" in ctx.answer.text if ctx.answer else None,
+                "llm_no_answer": is_no_answer(ctx.answer.text) if ctx.answer else None,
                 "timing_ms": {key: ctx.timing_ms.get(key) for key in _STAGES},
                 "peak_rss_mb": ctx.peak_rss_mb}
 

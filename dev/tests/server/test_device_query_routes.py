@@ -539,6 +539,8 @@ _REAL_DEVICES = {
     "123e4567-e89b-42d3-a456-426614174001": 2,
     "123e4567-e89b-42d3-a456-426614174002": 1,
 }
+_CONCURRENT_THREADS = 8
+_REQUESTS_PER_THREAD = 30
 
 
 def _register_active(db_path, device_id, level, suspend=False):
@@ -576,15 +578,18 @@ def real(tmp_path):
     app = FastAPI()
     app.include_router(router)
     runner = ControlledRunner()
-    board = QueryJobBoard(runner, workers=4)
+    # 단말기당 상한(기본 2)은 env 픽스처의 429 시험이 따로 확인한다. ControlledRunner는 취소를 보지 않아 같은
+    # 단말기의 앞 작업이 풀에 남으므로, 동시 요청 시험(8스레드×30)이 상한에 걸려 429가 섞이지 않게 넉넉히 둔다(ISS-160).
+    board = QueryJobBoard(runner, workers=4, max_running_per_device=_CONCURRENT_THREADS * _REQUESTS_PER_THREAD)
     app.state.device_token_verifier = PerRequestDeviceTokenVerifier(db_connect)
     app.state.query_jobs = board
-    client = TestClient(app, raise_server_exceptions=False)
-    yield SimpleNamespace(app=app, client=client, runner=runner, board=board, db_path=db_path,
-                          a=tokens[ids[0]], b=tokens[ids[1]], ida=ids[0], idb=ids[1], opened=opened)
-    runner.gate.set()
-    board.shutdown()
-    client.close()
+    # with로 열어 이벤트 루프 portal 하나를 모든 요청이 함께 쓴다. with 없이 쓰면 요청마다 portal을 새로 열고, 이
+    # 시험이 프로세스에서 처음 돌면 anyio 지연 import 경쟁으로 앱에 닿기 전 AttributeError → 500이 섞였다(ISS-160).
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield SimpleNamespace(app=app, client=client, runner=runner, board=board, db_path=db_path,
+                              a=tokens[ids[0]], b=tokens[ids[1]], ida=ids[0], idb=ids[1], opened=opened)
+        runner.gate.set()
+        board.shutdown()
 
 
 def _real_submit(real, token, cid="c-1", question="냉각팬 점검"):
@@ -663,7 +668,7 @@ def test_real_verifier_concurrent_requests_never_mix_devices(real):
     owner_of = {"A": real.ida, "B": real.idb}
 
     def worker(n):
-        for i in range(30):
+        for i in range(_REQUESTS_PER_THREAD):
             token, expect = [(real.a, 202), (real.b, 202), (token_c, 403), ("nope", 401)][(n + i) % 4]
             r = _real_submit(real, token, cid=f"c-{n}-{i}", question=f"{label.get(token, '-')} 질문 {n}-{i}")
             with lock:
@@ -677,12 +682,12 @@ def test_real_verifier_concurrent_requests_never_mix_devices(real):
                     if theirs.status_code != 404:
                         errors.append(("leak", token[:6], theirs.status_code))
 
-    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(_CONCURRENT_THREADS)]
     for t in threads:
         t.start()
     for t in threads:
         t.join(WAIT_S * 6)
-    assert len(results) == 8 * 30
+    assert len(results) == _CONCURRENT_THREADS * _REQUESTS_PER_THREAD
     assert errors == []
     assert {d for d, _ in real.runner.calls} <= set(_REAL_DEVICES)    # 셋째(사용 중지)의 작업이 돌았다면 여기서 걸린다
     assert real.runner.calls                                          # 같은 단말기의 새 질문은 이전 작업을 취소하므로 개수는 정하지 않는다

@@ -12,7 +12,17 @@ from ondevice_rag.ragcore.safe.numeric_fact_extractor import NumericFact, Numeri
 _NO_ANSWER = (
     # Match only the design document's explicit abstention wording.
     re.compile(r"찾을\s*수\s*없습니다", re.IGNORECASE),
+    # 지정 문구 대신 근거를 들어 거절한 경우(Pi 5 실측 '죄송합니다, 근거에 해당하는 내용이 없습니다.', ISS-198).
+    # 답 전체가 이 거절문일 때만 본다. '정격 전류는 근거에 관련된 정보가 없습니다.'처럼 부분 답 안의 문장까지 잡으면
+    # 판정기 Rule 1이 수치 비교 전에 일치로 끝내, 수치가 다른 부분 답 둘을 일치로 보게 된다(PR #102 검토).
+    re.compile(r"^\s*(?:죄송합니다[.,!]?\s*)?(?:제공된\s*)?근거에\s*(?:해당하는|관련된|대한)?\s*"
+               r"(?:내용|정보)[이가은는]?\s*없습니다[.!]?\s*$"),
 )
+
+
+def is_no_answer(text: str) -> bool:
+    """답변 불가 문구가 있는지. 판정기(KeyFacts.cannot_answer)와 처리 로그(llm_no_answer)가 같은 기준을 쓴다."""
+    return any(pattern.search(unicodedata.normalize("NFC", text)) for pattern in _NO_ANSWER)
 _STEP_LINE = re.compile(
     r"^\s*(?:(?P<number>\d{1,2}[.)、])|(?P<bullet>[-*•●▪]))\s+(?P<body>.+?)\s*$",
     re.MULTILINE,
@@ -105,7 +115,7 @@ class KeyFactExtractor:
             if verb is not None:
                 procedure_verbs.append(verb)
 
-        cannot_answer = any(pattern.search(text) for pattern in _NO_ANSWER)
+        cannot_answer = is_no_answer(text)
         return KeyFacts(
             numeric_facts=numeric,
             step_numbers=tuple(numbered_steps),

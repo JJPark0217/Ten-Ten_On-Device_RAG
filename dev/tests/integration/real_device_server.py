@@ -8,8 +8,8 @@ S-40이 채울 질의 파이프라인·chunk 저장소 등은 넣지 않는다(�
     server = RealDeviceServer(tmp_path / "server.sqlite3")
     api = ServerApiClient("http://server.test", token_provider=..., transport=httpx.MockTransport(server.handle))
 
-관리자 동작(approve·suspend·reset_token)은 관리 API가 아직 없어 DeviceRegistryService를 직접 부른다(관리자 암호 확인은
-항상 통과). 서버 꺼짐(down)과 받은 요청 기록(requests·heartbeats·responses)은 전달 계층이 맡는다.
+관리자 동작(approve·suspend·reset_token)은 이 앱이 단말기 라우터만 올리므로(관리자 세션 없음) 관리 API 대신
+DeviceRegistryService를 직접 부른다(관리자 암호 확인은 항상 통과). 서버 꺼짐(down)과 받은 요청 기록(requests·heartbeats·responses)은 전달 계층이 맡는다.
 """
 from __future__ import annotations
 

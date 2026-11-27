@@ -110,7 +110,7 @@ class OfflineRecordRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
 
-    def insert_ignore(
+    def insert_queued(
         self, device_id: str, records: Sequence[OfflineRecord], received_at: datetime
     ) -> tuple[list[str], list[str]]:
         """records를 QUEUED로 저장한다. (새로 넣은 id, 이미 있던 id)를 돌려준다.

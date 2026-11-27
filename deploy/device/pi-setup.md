@@ -28,8 +28,39 @@
   ```sh
   sudo apt install -y python3-venv python3-dev build-essential cmake git
   ```
-- ☐ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 설치합니다.
-- ☐ llama-cpp-python을 빌드합니다. 폐쇄망에 설치한다면 인터넷이 되는 곳에서 aarch64 wheel을 미리 만들어 옮깁니다(ISS-100).
+- ☑ llama-cpp-python wheel을 Pi 5에서 dotprod를 켜고 소스 빌드합니다(11-23, 약 24분, root 불필요). 미리 빌드된 CPU wheel(abetlen, manylinux aarch64)은 dotprod를 쓰지 않아 프롬프트 처리가 약 4배 느리므로(12.4 대 53토큰/초, NORMAL 약 3분) 쓰지 않습니다(ISS-198).
+  ```sh
+  CMAKE_ARGS="-DGGML_NATIVE=ON" CMAKE_BUILD_PARALLEL_LEVEL=4 \
+    pip wheel --no-binary llama-cpp-python --no-deps --no-cache-dir -w <wheel 폴더> llama-cpp-python==0.3.36
+  ```
+  - 결과는 `llama_cpp_python-0.3.36-py3-none-linux_aarch64.whl`이고, 설치 뒤 `python -c "import llama_cpp; print(llama_cpp.llama_print_system_info().decode())"`에 `DOTPROD = 1`이 보여야 합니다.
+  - `GGML_NATIVE=ON`은 빌드한 CPU(Cortex-A76)에 맞춘 명령을 씁니다. Pi 5 말고 다른 보드에서는 돌지 않을 수 있습니다. 대상 CPU를 직접 적는 빌드(`-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16`)는 프롬프트 처리가 약 12% 느렸습니다.
+  - wheel은 시스템 `libgomp1`을 씁니다. `build-essential`을 지우고 `apt autoremove`를 하면 함께 지워질 수 있습니다.
+  - 빌드가 바뀌면 같은 입력의 출력이 일부 달라지므로 재현성(NFR-10)과 정확도 평가 기준선을 다시 잡습니다.
+  - 폐쇄망 설치(ISS-100, 11-27 Pi 5에서 확인): 인터넷이 되는 쪽에서 위 wheel과 의존성 wheel을 한 폴더에 모아 옮기고, 색인 없이 설치합니다. 의존성은 `typing-extensions`, `numpy`, `diskcache`, `jinja2`, `MarkupSafe` 다섯 개로 모두 약 37MB입니다. Raspberry Pi OS는 `/etc/pip.conf`에 piwheels가 들어 있으므로, 받을 때 `--only-binary=:all:`을 붙이고 설치할 때는 `PIP_CONFIG_FILE=/dev/null`로 설정을 끕니다.
+    ```sh
+    # 인터넷이 되는 aarch64·Python 3.11 쪽
+    python -m pip download -d <wheel 폴더> --only-binary=:all: "typing-extensions>=4.5.0" "numpy>=1.20.0" "diskcache>=5.6.1" "jinja2>=2.11.3"
+    # 폐쇄망 Pi
+    PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install --no-index --find-links <wheel 폴더> llama-cpp-python==0.3.36
+    ```
+    새 가상 환경에서 이 순서로 설치해 `DOTPROD = 1`과 모델 적재·생성이 되는 것을 확인했습니다. 네트워크를 실제로 끊지는 않았고 `--no-index`로 색인을 쓰지 않게만 했습니다. 나머지 패키지까지 한 번에 묶는 법은 아래 항목에 있습니다.
+- ☑ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 `deploy/device/constraints-pi5.txt`(Pi 5에서 확인한 버전) 범위로 설치합니다(11-27, ISS-166). 단, scikit-learn·joblib은 서버에서 학습한 위험도 분류기 파일을 같은 판으로 열도록 서버·dev 판(1.8.0·1.5.3)에 맞췄고, 이 둘은 Pi 5 임시 venv에서 설치·`pip check`·분류기 저장·적재까지 따로 확인했습니다(ISS-027). 아래 실측은 1.9.1·1.6.0일 때 값입니다. 폐쇄망이면 인터넷이 되는 aarch64·Python 3.11 쪽(다른 Pi 5 등)에서 wheel을 모두 받아 옮깁니다.
+  ```sh
+  # 인터넷이 되는 쪽: 고정 버전 wheel 받기(torch +cpu 판은 PyTorch CPU 색인에만 있음)
+  python -m pip download -d <wheel 폴더> --no-deps -r deploy/device/constraints-pi5.txt \
+    --extra-index-url https://download.pytorch.org/whl/cpu
+  cp <llama-cpp-python 소스 빌드 wheel> <wheel 폴더>/
+  # 폐쇄망 Pi: 색인 없이 설치
+  python3 -m venv .venv
+  PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install --no-index --find-links <wheel 폴더> \
+    -r deploy/device/requirements.txt -c deploy/device/constraints-pi5.txt
+  .venv/bin/python -m pip check
+  ```
+  - 묶음은 wheel 98개, 약 350MB입니다(torch 163MB, scipy 32MB, onnxruntime 23MB, chromadb 22MB, llama-cpp-python 21MB 순). 모두 aarch64 wheel이 있어 Pi에서 빌드할 것은 llama-cpp-python 하나뿐입니다. 설치는 약 100초, venv는 약 1.7GB입니다.
+  - `pip freeze`는 기본으로 setuptools를 빼는데 torch가 `setuptools>=77.0.3`을 실행 의존성으로 요구합니다. 버전을 다시 뽑을 때는 `pip freeze --all`을 씁니다(빠뜨리면 폐쇄망 설치가 `No matching distribution found for setuptools`로 멈춥니다).
+  - 새 venv에서 torch·chromadb·sentence-transformers 가져오기, e5-small 적재·임베딩, chromadb 추가·검색, sLLM 적재·생성까지 확인했습니다. 첫 실행 기준 가져오기 약 8초, e5-small 적재 약 16초(두 번째부터 약 3초), 최대 RSS 약 3.0GB입니다. 서비스는 부팅 뒤 약 50초에 화면 응답을 시작했고(sLLM 적재 17.7초 포함) 서비스 프로세스 RSS는 약 3.2GB(모델 파일 매핑 포함), 시스템 전체 사용은 약 3.1GB/8GB입니다.
+  - 기존 `/opt/ondevice-rag/.venv`의 wheel을 바꿀 때는 서비스를 멈추고 `sudo /opt/ondevice-rag/.venv/bin/python -m pip install --no-deps --force-reinstall <wheel>`로 설치합니다. 그 venv의 `pip` 스크립트는 첫 줄이 다른 venv를 가리킬 수 있어 `.venv/bin/pip`을 직접 부르지 않습니다. 되돌릴 이전 wheel도 보관합니다.
 - ☐ 모델 파일을 `models/` 아래에 둡니다(아래 1-2).
 - ☐ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다).
   ```sh

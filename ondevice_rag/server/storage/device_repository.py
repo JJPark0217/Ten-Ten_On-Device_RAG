@@ -176,20 +176,30 @@ class DeviceRepository:
         """ACTIVE만 SUSPENDED로 바꾼다. 토큰은 그대로 둔다.
 
         삭제할 로컬 데이터가 있을 수 있으면 wipe_required=1로 올리고 wipe_seq(삭제 지시 번호)를 1 올린다.
-        "있을 수 있다"는 토큰이 있거나(수령한 적이 있음), 동기화 기록(applied_level·synced_db_version)이 남아 있는
-        경우다. 토큰 재설정(reset_credential)으로 토큰만 비워진 단말기도 옛 데이터를 가지고 있으므로 후자가
-        필요하다. 토큰도 기록도 없으면 새 지시를 올리지 않고 wipe_required·wipe_seq를 그대로 둔다(재승인 뒤 삭제가
-        끝나지 않은 단말기의 기존 지시는 지우지 않는다).
-        토큰이 없는 채 지시가 올라간 단말기는 삭제 완료를 보고할 수 없으므로, 재승인 뒤 토큰을 받고 첫
-        heartbeat에서 지시를 받는다.
+        "있을 수 있다"는 다음 셋 중 하나라도 해당하는 경우다.
+        - 토큰이 있다(수령한 적이 있음).
+        - heartbeat 기록(last_seen_at)이 있다. heartbeat는 유효한 토큰이 있어야 성공하고 last_seen_at은 heartbeat만
+          쓰므로, 토큰을 받아 쓴 적이 있다는 증거다. 단말기는 heartbeat로 연결을 확인한 뒤에야 동기화하므로 동기화를
+          했다면 이 기록이 먼저 남는다. 토큰 재설정(reset_credential)은 토큰을 비우지만 이 기록은 남긴다(ISS-154 ①:
+          동기화를 마쳤으나 완료 보고가 서버에 닿기 전에 재설정 → 사용 중지하면 동기화 기록이 NULL이어도 지시가 간다).
+        - 동기화 기록(applied_level·synced_db_version)이 남아 있다.
+        셋 다 없으면 새 지시를 올리지 않고 wipe_required·wipe_seq를 그대로 둔다(재승인 뒤 삭제가 끝나지 않은
+        단말기의 기존 지시는 지우지 않는다).
+        삭제 완료 뒤 재승인한 단말기는 토큰이나 heartbeat 기록이 남으므로, 그 뒤 동기화하지 않았더라도 다시
+        사용 중지하면 지시가 또 걸린다(재설정 여부와 같다. 빈 삭제 한 번이 더 들고, 데이터가 남는 쪽보다 안전하다).
+        토큰이 없는 채 지시가 올라간 단말기는 수령 대기(credential_pickup_pending=1)이므로 사용 중지 상태에서도
+        issue_credential로 토큰을 한 번 받아 heartbeat에서 지시를 받는다.
+        남는 한계: heartbeat의 last_seen_at 쓰기는 잠금 대기가 길면 건너뛰므로, 첫 heartbeat부터 동기화를 마칠
+        때까지 기록이 한 번도 남지 않고 완료 보고도 유실된 극단 사례는 놓친다. 서버 DB를 초기화한 뒤 같은 id로
+        다시 등록(새 행)한 단말기는 수령 전에 사용 중지하면 옛 데이터가 있어도 지시가 가지 않는다(원래 있던 틈).
         없는 단말기와 이미 중지된 단말기는 모두 False이므로 구분이 필요하면 호출자가 get으로 확인한다.
         """
         cursor = self._connection.execute(
             """UPDATE devices
                SET status = 'SUSPENDED',
-                   wipe_required = CASE WHEN device_token_hash IS NOT NULL
+                   wipe_required = CASE WHEN device_token_hash IS NOT NULL OR last_seen_at IS NOT NULL
                        OR applied_level IS NOT NULL OR synced_db_version IS NOT NULL THEN 1 ELSE wipe_required END,
-                   wipe_seq = CASE WHEN device_token_hash IS NOT NULL
+                   wipe_seq = CASE WHEN device_token_hash IS NOT NULL OR last_seen_at IS NOT NULL
                        OR applied_level IS NOT NULL OR synced_db_version IS NOT NULL THEN wipe_seq + 1 ELSE wipe_seq END
                WHERE device_id = ? AND status = 'ACTIVE'""",
             (device_id,),

@@ -37,6 +37,7 @@ ADMIN_DEVICES = "/admin/api/devices"
 ADMIN_DEVICE_APPROVE = "/admin/api/devices/{device_id}/approve"
 ADMIN_DEVICE_ACCESS_LEVEL = "/admin/api/devices/{device_id}/access-level"
 ADMIN_DEVICE_SUSPEND = "/admin/api/devices/{device_id}/suspend"
+ADMIN_DEVICE_RESET_CREDENTIAL = "/admin/api/devices/{device_id}/reset-credential"
 ADMIN_POST_VERIFICATIONS = "/admin/api/post-verifications"
 
 # 단말기 내부 화면용 (127.0.0.1 전용, 8.4절)

@@ -1,0 +1,106 @@
+# Raspberry Pi 5(aarch64, Raspberry Pi OS 64bit, Python 3.11)에서 requirements.txt를 설치해 확인한 버전(2026-11-27, ISS-166).
+# requirements.txt와 함께 -c로 넘겨 같은 버전을 받고 설치한다(받는 법·폐쇄망 설치는 pi-setup.md 1절).
+# llama-cpp-python은 requirements.txt에서 0.3.36으로 고정하고, Pi 5에서 소스 빌드한 wheel을 쓴다(ISS-198).
+# torch의 +cpu 판은 PyTorch CPU 색인(https://download.pytorch.org/whl/cpu)에만 있다.
+# setuptools는 torch가 실행 의존성으로 요구한다(pip freeze 기본 출력에는 빠지므로 --all로 뽑았다).
+# scikit-learn 1.8.0·joblib 1.5.3은 서버·dev와 같은 판으로 맞췄다(위험도 분류기 파일을 어디서 학습해도 같은 판으로 연다,
+# ISS-027·#102 검토). Pi에서 설치해 확인한 판은 1.9.1·1.6.0이었고, 1.8.0·1.5.3은 aarch64 cp311 wheel이 있고 나머지 판과
+# 충돌 없이 풀리는 것을 개발 PC에서 확인했고, Pi 5에서도 이 constraints로 설치·pip check·분류기 저장·적재를 확인했다(11-27).
+# 버전을 올릴 때는 Pi 5에서 다시 설치·확인한 뒤 이 파일을 통째로 바꾼다.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+attrs==26.1.0
+bcrypt==5.0.0
+build==1.6.1
+certifi==2026.10.23
+charset-normalizer==3.5.2
+chromadb==1.5.9
+click==8.5.1
+cloudpickle==3.1.3
+diskcache==5.6.3
+durationpy==0.11
+fastapi==0.164.0
+filelock==4.2.12
+flatbuffers==25.12.19
+fsspec==2026.9.0
+googleapis-common-protos==1.76.0
+grpcio==1.85.3
+h11==0.16.0
+hf-xet==1.8.0
+httpcore==1.0.9
+httpcore2==2.16.2
+httptools==0.9.0
+httpx==0.28.1
+httpx2==2.16.2
+huggingface_hub==2.4.0
+idna==3.20
+importlib_resources==7.1.0
+Jinja2==3.1.6
+joblib==1.5.3
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+kubernetes==37.0.2
+markdown-it-py==4.3.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+mmh3==5.3.1
+mpmath==1.3.0
+narwhals==2.29.0
+networkx==3.6.1
+numpy==2.4.6
+oauthlib==4.0.1
+onnxruntime==1.32.0
+opentelemetry-api==1.45.2
+opentelemetry-exporter-otlp-common==0.66b2
+opentelemetry-exporter-otlp-proto-common==1.45.2
+opentelemetry-exporter-otlp-proto-grpc==1.45.2
+opentelemetry-proto==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-semantic-conventions==0.66b2
+orjson==3.13.0
+overrides==7.7.0
+packaging==26.3
+protobuf==7.36.2
+psutil==7.2.2
+pybase64==1.5.2
+pydantic==2.14.3
+pydantic-settings==2.16.3
+pydantic_core==2.50.4
+Pygments==2.21.0
+PyPika==0.51.1
+pyproject_hooks==1.3.3
+python-dateutil==4.0.0
+python-dotenv==1.2.4
+PyYAML==6.0.3
+referencing==0.37.0
+regex==2026.11.18
+requests==2.34.2
+requests-oauthlib==2.0.0
+rich==15.0.0
+rpds-py==2026.9.1
+safetensors==0.8.0
+scikit-learn==1.8.0
+scipy==1.17.1
+sentence-transformers==5.7.0
+setuptools==84.2.1
+shellingham==1.5.4
+starlette==1.10.0
+sympy==1.14.0
+tenacity==9.2.1
+threadpoolctl==3.8.0
+tokenizers==0.23.3
+torch==2.15.0+cpu
+tqdm==4.70.1
+transformers==5.23.0
+truststore==0.10.5
+typer==0.29.2
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.0
+uvicorn==0.54.0
+uvloop==0.23.0
+watchfiles==1.3.0
+websocket-client==1.9.2
+websockets==17.4

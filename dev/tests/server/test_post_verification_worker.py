@@ -840,7 +840,44 @@ def test_failure_while_pool_busy_is_not_suspected(connect):
         assert w._process_next() is _Outcome.YIELDED
     assert _status(connect, "r1") == "QUEUED" and _status(connect, "r2") == "QUEUED" and w._suspicion == {}
     assert core.calls == ["timeout"] * 4            # 바쁘면 다음 건으로 넘어가지 않는다
-    assert w._wait_after(_Outcome.YIELDED) == 0 and w._backoff_s == 1 and not w._failing
+    # ISS-220: YIELDED도 기반 장애처럼 백오프한다(의심은 없음). LLM까지 거친 성공(DONE)이 나오면 초기화
+    assert w._wait_after(_Outcome.YIELDED) == 1 and w._backoff_s == 2 and w._failing
+    assert w._wait_after(_Outcome.YIELDED) == 2 and w._backoff_s == 4
+    assert w._wait_after(_Outcome.DONE) == 0 and w._backoff_s == 1 and not w._failing
+
+
+class AlternatingBusy:
+    """호출 순서대로 한가·바쁨을 번갈아 돌려주는 is_busy 가짜(맨 위 검사는 한가, 탐색 중 검사는 바쁨)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self) -> bool:
+        self.calls += 1
+        return self.calls % 2 == 0
+
+
+def test_run_backs_off_after_yield(connect):
+    """ISS-220: 맨 앞 건 실패마다 사용자 질의가 겹쳐도 백오프 없이 같은 건을 되풀이하지 않는다."""
+    _device(connect)
+    _record(connect, "r1", question="bad", received="t1")
+    _record(connect, "r2", received="t2")
+    core = QuestionCore(bad=_result(QueryStatus.FAILED, mode=FinalProcessingMode.ERROR))
+    w = _worker(connect, core, is_busy=AlternatingBusy(), busy_wait_s=0.01,
+                failure_backoff_s=30, max_backoff_s=60)
+    w.start()
+    try:
+        assert _wait_until(lambda: len(core.calls) == 1)
+        time.sleep(0.05)
+        w.notify()                                         # 새 이력 알림은 백오프를 줄이지 않는다
+        time.sleep(0.3)
+        assert core.calls == ["bad"]                       # 백오프 중이라 A를 다시 돌리지 않는다(B도 아직)
+        assert w._failing and w._backoff_s == 60 and w._suspicion == {}
+    finally:
+        started = time.monotonic()
+        w.stop()
+    assert time.monotonic() - started < 2 and not w.is_alive()
+    assert _status(connect, "r1") == "QUEUED" and _status(connect, "r2") == "QUEUED"
 
 
 def test_busy_after_early_abstain_stops_probing(connect):
