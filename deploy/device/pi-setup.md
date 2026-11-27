@@ -1,6 +1,6 @@
 # Raspberry Pi 5 단말기 구성 절차 (초안)
 
-> **초안입니다.** Pi 5와 7인치 화면 실물이 오기 전에 썼습니다. 명령, 설정 파일 위치, 회전 방향은 실물에서 확인한 뒤 고칩니다. 확인한 단계는 ☐를 ☑로 바꾸고, 다르게 한 것은 그 자리에 적습니다. 실물 확인은 11-17에 0절(기준 환경), 1절 기본 패키지, 2절(R-18 화면 회전·터치 위치)을 했고, 11-21에 2절 4번 터치 설정(`mouseEmulation`)과 4절 가상 키보드 시험(E-26)을 했습니다. 3절에도 11-21에 확인한 내용을 본문에 적었습니다. 모델 받기, 가상 환경, 서비스 등록 등은 아직 확인 전입니다.
+> **초안입니다.** Pi 5와 7인치 화면 실물이 오기 전에 썼습니다. 명령, 설정 파일 위치, 회전 방향은 실물에서 확인한 뒤 고칩니다. 확인한 단계는 ☐를 ☑로 바꾸고, 다르게 한 것은 그 자리에 적습니다. 실물 확인은 11-17에 0절(기준 환경), 1절 기본 패키지, 2절(R-18 화면 회전·터치 위치)을 했고, 11-21에 2절 4번 터치 설정(`mouseEmulation`)과 4절 가상 키보드 시험(E-26)을 했습니다. 3절에도 11-21에 확인한 내용을 본문에 적었습니다. 그 뒤 1절의 llama-cpp-python 빌드·가상 환경(11-23·11-27), 1-1절 서비스 등록(11-21), 3절 키오스크 자동 실행·OS 화면 키보드 끄기(11-21)를 확인했습니다. 1-1절 2번(데이터 폴더 소유), 1-2절 모델 파일 확인(SHA-256·파일 목록), 시계, 서버 승인 뒤 대화 화면 연동은 아직입니다.
 
 | 항목 | 내용 |
 |---|---|
@@ -23,7 +23,7 @@
 
 자세한 순서는 실물에서 채웁니다. 설치 위치(프로그램, `var/`, `models/`, `certs/`)는 [deploy/README.md](../README.md) 2절과 맞춥니다.
 
-- ☐ Raspberry Pi Imager로 OS를 설치하고, 데스크톱 자동 로그인을 켭니다. 키오스크 화면이 로그인 없이 떠야 합니다.
+- ☑ Raspberry Pi Imager로 OS를 설치하고, 데스크톱 자동 로그인을 켭니다. 키오스크 화면이 로그인 없이 떠야 합니다. 로그인 없이 키오스크가 뜨는 것은 11-21 재부팅에서 확인했습니다(ISS-191). 자동 로그인은 이 결과로 판단했습니다(설정한 기록은 없음). OS는 0절에서 확인했고(11-17), Imager로 새로 설치했는지는 기록이 없습니다.
 - ☑ 기본 패키지를 설치합니다(11-17). cmake와 컴파일러는 llama-cpp-python을 Pi에서 빌드하게 될 때 필요합니다.
   ```sh
   sudo apt install -y python3-venv python3-dev build-essential cmake git
@@ -61,13 +61,13 @@
   - `pip freeze`는 기본으로 setuptools를 빼는데 torch가 `setuptools>=77.0.3`을 실행 의존성으로 요구합니다. 버전을 다시 뽑을 때는 `pip freeze --all`을 씁니다(빠뜨리면 폐쇄망 설치가 `No matching distribution found for setuptools`로 멈춥니다).
   - 새 venv에서 torch·chromadb·sentence-transformers 가져오기, e5-small 적재·임베딩, chromadb 추가·검색, sLLM 적재·생성까지 확인했습니다. 첫 실행 기준 가져오기 약 8초, e5-small 적재 약 16초(두 번째부터 약 3초), 최대 RSS 약 3.0GB입니다. 서비스는 부팅 뒤 약 50초에 화면 응답을 시작했고(sLLM 적재 17.7초 포함) 서비스 프로세스 RSS는 약 3.2GB(모델 파일 매핑 포함), 시스템 전체 사용은 약 3.1GB/8GB입니다.
   - 기존 `/opt/ondevice-rag/.venv`의 wheel을 바꿀 때는 서비스를 멈추고 `sudo /opt/ondevice-rag/.venv/bin/python -m pip install --no-deps --force-reinstall <wheel>`로 설치합니다. 그 venv의 `pip` 스크립트는 첫 줄이 다른 venv를 가리킬 수 있어 `.venv/bin/pip`을 직접 부르지 않습니다. 되돌릴 이전 wheel도 보관합니다.
-- ☐ 모델 파일을 `models/` 아래에 둡니다(아래 1-2).
-- ☐ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다).
+- ☑ 모델 파일을 `models/` 아래에 둡니다(아래 1-2). 11-21에 서비스가 모델을 적재해 화면을 돌려주는 것을 확인했습니다(ISS-181). 모델을 둔 것은 이 결과로 판단했고, 1-2절의 SHA-256·파일 확인은 기록이 없습니다.
+- ☑ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다). 11-25 Pi 5에서 llama-cpp-python 0.3.36·Qwen2.5-1.5B로 8개가 모두 통과했습니다(ISS-206 메모).
   ```sh
   ONDEVICE_RAG_TEST_GGUF=<GGUF 경로> .venv/bin/python -m pytest dev/tests/ragcore/test_llama_cpp_engine_real.py -v
   ```
 - ☐ 시계: Pi 5의 RTC는 배터리가 없으면 전원을 끈 동안 멈춥니다. 내부망 NTP 서버나 RTC 배터리 중 하나를 정합니다(ISS-131). 오래된 DB 경고 기간 계산이 이 시계를 씁니다.
-- ☐ 단말기 App을 systemd 서비스로 등록합니다(아래 1-1).
+- ☑ 단말기 App을 systemd 서비스로 등록합니다(아래 1-1, 11-21, ISS-181).
 - ☐ 아래 R-18 → R-19 순서로 화면을 맞춘 뒤 E-26을 합니다.
 
 ### 1-1. 단말기 App 서비스 (R-13)
@@ -84,7 +84,7 @@
 
 등록:
 
-1. ☐ 서비스 계정을 만듭니다.
+1. ☑ 서비스 계정을 만듭니다(11-21, ISS-181).
    ```sh
    sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ondevice-rag
    ```
@@ -94,15 +94,15 @@
    ```
    - 개발하면서 다른 계정으로 App을 돌려 `var/`가 이미 있으면 소유자를 바꿉니다: `sudo chown -R ondevice-rag:ondevice-rag /opt/ondevice-rag/var`
    - (선택) 프로그램 폴더는 root 소유라 App이 바이트코드(`__pycache__`)를 쓰지 못해 시작할 때마다 다시 컴파일합니다. 설치·업데이트 뒤 한 번 만들어 둡니다: `cd /opt/ondevice-rag && sudo .venv/bin/python -m compileall -q ondevice_rag`
-3. ☐ 서비스 파일을 넣고 켭니다.
+3. ☑ 서비스 파일을 넣고 켭니다(11-21, ISS-181. 프로그램은 `/opt/ondevice-rag`에 복사했고 `.git`·`var`는 뺐습니다).
    ```sh
    sudo cp /opt/ondevice-rag/deploy/device/systemd/ondevice-rag-device.service /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now ondevice-rag-device
    ```
    - 저장소의 서비스 파일이 바뀌면 `/etc/systemd/system/`에 복사한 파일은 그대로이므로, 위 `cp`와 `daemon-reload`를 다시 하고 `sudo systemctl restart ondevice-rag-device`를 합니다.
-4. ☐ 확인: `systemctl status ondevice-rag-device`가 `active (running)`입니다. 모델 적재에 수십 초가 걸리므로 잠시 기다린 뒤 `curl -fsS http://127.0.0.1:<device.ui_port>/`가 화면 HTML을 돌려주는지 봅니다(실패하면 오류를 출력합니다). 로그는 `journalctl -u ondevice-rag-device -f`로 봅니다. App 로그 파일(`var/logs/app/`)은 `var/`가 서비스 계정 전용이라 `sudo`로 봅니다.
-5. ☐ 확인: 재부팅한 뒤 로그인 전에도 App이 떠 있습니다(`systemctl is-active ondevice-rag-device`).
+4. ☑ 확인: `systemctl status ondevice-rag-device`가 `active (running)`입니다. 모델 적재에 수십 초가 걸리므로 잠시 기다린 뒤 `curl -fsS http://127.0.0.1:<device.ui_port>/`가 화면 HTML을 돌려주는지 봅니다(실패하면 오류를 출력합니다). 로그는 `journalctl -u ondevice-rag-device -f`로 봅니다. App 로그 파일(`var/logs/app/`)은 `var/`가 서비스 계정 전용이라 `sudo`로 봅니다. 11-21: `active (running)`, 모델 적재 뒤 `127.0.0.1:8080`이 HTTP 200으로 화면을 돌려줬습니다(ISS-181).
+5. ☑ 확인: 재부팅한 뒤 로그인 전에도 App이 떠 있습니다(`systemctl is-active ondevice-rag-device`). 11-21 저녁 재부팅에서 부팅 2초 뒤 `active`였습니다(ISS-181·191).
 
 App을 손으로 돌릴 때:
 
@@ -239,13 +239,13 @@ sha256sum models/llm/qwen2.5-1.5b-instruct-q4_k_m.gguf models/embedding/model.sa
 
 등록:
 
-- ☐ 단말기 App(웹 서버)이 systemd 서비스(R-13, 1-1절)로 먼저 떠 있게 합니다.
-- ☐ labwc 자동 실행 파일 `~/.config/labwc/autostart`에 한 줄을 넣습니다(경로는 R-15 설치 위치에 맞춥니다).
+- ☑ 단말기 App(웹 서버)이 systemd 서비스(R-13, 1-1절)로 먼저 떠 있게 합니다(11-21, 1-1절 4·5번).
+- ☑ labwc 자동 실행 파일 `~/.config/labwc/autostart`에 한 줄을 넣습니다(경로는 R-15 설치 위치에 맞춥니다). 11-21 저녁에 넣었습니다(ISS-191).
   ```sh
   ONDEVICE_RAG_PYTHON=/opt/ondevice-rag/.venv/bin/python /opt/ondevice-rag/deploy/device/kiosk/start-kiosk.sh >>/tmp/start-kiosk.log 2>&1 &
   ```
-- ☐ 확인: 재부팅하면 로그인 없이 대화 화면이 전체 화면으로 뜹니다. 스크립트 로그는 위 줄대로 `/tmp/start-kiosk.log`에 덧붙습니다(브라우저 자체 출력은 남기지 않습니다).
-- ☐ 확인: 사용자 autostart 파일을 만든 뒤에도 시스템 autostart(`/etc/xdg/labwc/autostart`)가 함께 도는지 봅니다. 재부팅 뒤 `pgrep kanshi`가 나오지 않으면 2절의 화면 회전이 풀린 것이므로, 시스템 파일의 줄을 사용자 파일에 복사합니다(시스템 파일은 고치지 않습니다).
+- ☑ 확인: 재부팅하면 로그인 없이 대화 화면이 전체 화면으로 뜹니다. 스크립트 로그는 위 줄대로 `/tmp/start-kiosk.log`에 덧붙습니다(브라우저 자체 출력은 남기지 않습니다). 11-21 저녁 재부팅에서 확인했습니다(서비스가 모델을 적재하는 동안 기다려 약 10초 뒤 표시, ISS-191). 서버 승인 전이라 '승인 대기 중인 단말기입니다' 안내와 비활성 입력창이 보였습니다(11-22, ISS-181).
+- ☑ 확인: 사용자 autostart 파일을 만든 뒤에도 시스템 autostart(`/etc/xdg/labwc/autostart`)가 함께 도는지 봅니다. 재부팅 뒤 `pgrep kanshi`가 나오지 않으면 2절의 화면 회전이 풀린 것이므로, 시스템 파일의 줄을 사용자 파일에 복사합니다(시스템 파일은 고치지 않습니다). 11-21: 사용자 파일에 키오스크 줄만 두고 작업표시줄·`kanshi`가 각 1개인 것을 확인했습니다(ISS-191).
   - **먼저 복사하지 않습니다.** Pi 5·Pi OS bookworm·labwc 0.8.4에서는 사용자 파일을 만들어도 시스템 파일이 **함께** 돕니다(11-21 확인). 시스템 줄(`wf-panel-pi`, `pcmanfm`, `kanshi`)을 미리 복사하면 작업표시줄이 2개 뜨고 `kanshi`가 2개 떠서 화면 회전을 서로 덮어쓸 수 있습니다. 사용자 파일에는 키오스크 한 줄만 넣고, 재부팅한 뒤 `pgrep -c wf-panel-pi`와 `pgrep -c kanshi`가 각각 1인지 봅니다(2 이상이면 복사한 줄을 지웁니다).
 - 같은 프로필로 스크립트가 두 번 돌지 않게 잠금(`flock`)을 겁니다. 이미 돌고 있으면 두 번째는 바로 끝납니다.
 
@@ -261,18 +261,18 @@ sha256sum models/llm/qwen2.5-1.5b-instruct-q4_k_m.gguf models/embedding/model.sa
 | `--ozone-platform=wayland` | Wayland 화면에서 직접 그립니다 | `WAYLAND_DISPLAY`가 있을 때 |
 | `--enable-wayland-ime --wayland-text-input-version=3` | Pi OS 입력기(fcitx5-hangul)로 한글을 넣을 때만 필요합니다 | `ONDEVICE_RAG_KIOSK_IME=1`일 때(E-26에서 OS 입력기를 쓰기로 정했을 때) |
 
-- ☐ 실물에서 확인할 것: Chromium 실행 파일 이름(`chromium-browser` 또는 `chromium`, 스크립트가 차례로 찾음), `--disable-pinch`로 확대가 막히는지, 키링 창이 뜨지 않는지.
+- ☑ 실물에서 확인할 것: Chromium 실행 파일 이름(`chromium-browser` 또는 `chromium`, 스크립트가 차례로 찾음), `--disable-pinch`로 확대가 막히는지, 키링 창이 뜨지 않는지. 11-22: 스크립트가 `chromium-browser`(→ `/usr/bin/chromium`)를 골랐고, 키링 창은 여러 번 부팅해도 뜨지 않았습니다(ISS-181). 확대 막힘은 11-21에 확인했습니다(4절 표 아래. 시험 페이지였다는 기록은 ISS-181·ISS-192). 키오스크 대화 화면에서 직접 봤는지는 기록이 없습니다.
 - 개발 PC 시험: `dev/tests/device/test_start_kiosk_script.py`가 브라우저 없이 만들어질 명령(`ONDEVICE_RAG_KIOSK_DRY_RUN=1`)과, 가짜 브라우저로 기다리기, 브라우저가 오류로 끝난 뒤 다시 열기, 종료 상태 고치기, 포트 검사를 확인합니다. 중복 실행 잠금 시험은 Linux에서만 돕니다.
 
 ### 3-2. OS 화면 키보드(squeekboard) 끄기
 
 우리 화면에는 가상 키보드(I-45)가 있으므로, 입력창을 눌렀을 때 OS 화면 키보드가 함께 뜨면 안 됩니다.
 
-- ☐ Raspberry Pi 설정(Raspberry Pi Configuration) → Display 탭 → On-screen keyboard를 끕니다(Disabled).
+- ☑ Raspberry Pi 설정(Raspberry Pi Configuration) → Display 탭 → On-screen keyboard를 끕니다(Disabled). 11-21 저녁: 설정 화면이 아니라 `raspi-config`의 `S3 Always Off`로 껐습니다(ISS-191).
   - 또는 `sudo raspi-config` → Display Options에서 끕니다.
   - 메뉴 이름과 위치는 판에 따라 다를 수 있습니다.
   - `raspi-config`의 선택지는 `S1 Always On`, `S2 Autodetect`(터치 장치가 있으면 켬), `S3 Always Off`입니다. 터치스크린이 있으면 S2는 켜지므로 **S3 Always Off**를 고릅니다. 한 줄로는 `sudo raspi-config nonint do_squeekboard S3`입니다. 끈 뒤 `pgrep squeekboard`가 비어 있어야 합니다.
-- ☐ 다른 OS 화면 키보드(`onboard`)도 떠 있지 않은지 봅니다. `pgrep onboard`가 비어 있어야 합니다. 데스크톱 이미지나 이전 설정에 따라 `onboard`가 자동으로 뜨는 Pi가 있습니다(11-21: `~/.config/autostart/onboard.desktop`과 `/etc/xdg/autostart/onboard-autostart.desktop` 두 곳에서 시작). 끄는 법:
+- ☑ 다른 OS 화면 키보드(`onboard`)도 떠 있지 않은지 봅니다(11-21 저녁: 아래 방법으로 숨긴 뒤 재부팅에서 뜨지 않음, ISS-191). `pgrep onboard`가 비어 있어야 합니다. 데스크톱 이미지나 이전 설정에 따라 `onboard`가 자동으로 뜨는 Pi가 있습니다(11-21: `~/.config/autostart/onboard.desktop`과 `/etc/xdg/autostart/onboard-autostart.desktop` 두 곳에서 시작). 끄는 법:
   ```sh
   # 사용자가 만든 항목은 지우고, 시스템 항목은 같은 이름의 파일로 숨깁니다(시스템 파일은 고치지 않습니다).
   rm -f ~/.config/autostart/onboard.desktop
