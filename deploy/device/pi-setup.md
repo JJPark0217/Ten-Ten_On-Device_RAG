@@ -1,6 +1,6 @@
 # Raspberry Pi 5 단말기 구성 절차 (초안)
 
-> **초안입니다.** Pi 5와 7인치 화면 실물이 오기 전에 썼습니다. 명령, 설정 파일 위치, 회전 방향은 실물에서 확인한 뒤 고칩니다. 확인한 단계는 ☐를 ☑로 바꾸고, 다르게 한 것은 그 자리에 적습니다. 실물 확인은 11-17에 0절(기준 환경), 1절 기본 패키지, 2절(R-18 화면 회전·터치 위치)을 했고, 11-21에 2절 4번 터치 설정(`mouseEmulation`)과 4절 가상 키보드 시험(E-26)을 했습니다. 3절에도 11-21에 확인한 내용을 본문에 적었습니다. 그 뒤 1절의 llama-cpp-python 빌드·가상 환경(11-23·11-27), 1-1절 서비스 등록(11-21), 3절 키오스크 자동 실행·OS 화면 키보드 끄기(11-21)를 확인했습니다. 1-2절 모델 파일 SHA-256 확인, 시계, 서버 승인 뒤 대화 화면 연동은 아직입니다.
+> **초안입니다.** Pi 5와 7인치 화면 실물이 오기 전에 썼습니다. 명령, 설정 파일 위치, 회전 방향은 실물에서 확인한 뒤 고칩니다. 확인한 단계는 ☐를 ☑로 바꾸고, 다르게 한 것은 그 자리에 적습니다. 실물 확인은 11-17에 0절(기준 환경), 1절 기본 패키지, 2절(R-18 화면 회전·터치 위치)을 했고, 11-21에 2절 4번 터치 설정(`mouseEmulation`)과 4절 가상 키보드 시험(E-26)을 했습니다. 3절에도 11-21에 확인한 내용을 본문에 적었습니다. 그 뒤 1절의 llama-cpp-python 빌드·가상 환경(11-23·11-27), 1-1절 서비스 등록(11-21), 3절 키오스크 자동 실행·OS 화면 키보드 끄기(11-21)를 확인했습니다. 1-1절 2번(데이터 폴더 소유), 1-2절 모델 파일 확인(SHA-256·파일 목록), 시계, 서버 승인 뒤 대화 화면 연동은 아직입니다.
 
 | 항목 | 내용 |
 |---|---|
@@ -23,7 +23,7 @@
 
 자세한 순서는 실물에서 채웁니다. 설치 위치(프로그램, `var/`, `models/`, `certs/`)는 [deploy/README.md](../README.md) 2절과 맞춥니다.
 
-- ☑ Raspberry Pi Imager로 OS를 설치하고, 데스크톱 자동 로그인을 켭니다. 키오스크 화면이 로그인 없이 떠야 합니다. 로그인 없이 키오스크가 뜨는 것은 11-21 재부팅에서 확인했습니다(ISS-191). OS는 0절에서 확인했고(11-17), Imager로 새로 설치했는지는 기록이 없습니다.
+- ☑ Raspberry Pi Imager로 OS를 설치하고, 데스크톱 자동 로그인을 켭니다. 키오스크 화면이 로그인 없이 떠야 합니다. 로그인 없이 키오스크가 뜨는 것은 11-21 재부팅에서 확인했습니다(ISS-191). 자동 로그인은 이 결과로 판단했습니다(설정한 기록은 없음). OS는 0절에서 확인했고(11-17), Imager로 새로 설치했는지는 기록이 없습니다.
 - ☑ 기본 패키지를 설치합니다(11-17). cmake와 컴파일러는 llama-cpp-python을 Pi에서 빌드하게 될 때 필요합니다.
   ```sh
   sudo apt install -y python3-venv python3-dev build-essential cmake git
@@ -61,7 +61,7 @@
   - `pip freeze`는 기본으로 setuptools를 빼는데 torch가 `setuptools>=77.0.3`을 실행 의존성으로 요구합니다. 버전을 다시 뽑을 때는 `pip freeze --all`을 씁니다(빠뜨리면 폐쇄망 설치가 `No matching distribution found for setuptools`로 멈춥니다).
   - 새 venv에서 torch·chromadb·sentence-transformers 가져오기, e5-small 적재·임베딩, chromadb 추가·검색, sLLM 적재·생성까지 확인했습니다. 첫 실행 기준 가져오기 약 8초, e5-small 적재 약 16초(두 번째부터 약 3초), 최대 RSS 약 3.0GB입니다. 서비스는 부팅 뒤 약 50초에 화면 응답을 시작했고(sLLM 적재 17.7초 포함) 서비스 프로세스 RSS는 약 3.2GB(모델 파일 매핑 포함), 시스템 전체 사용은 약 3.1GB/8GB입니다.
   - 기존 `/opt/ondevice-rag/.venv`의 wheel을 바꿀 때는 서비스를 멈추고 `sudo /opt/ondevice-rag/.venv/bin/python -m pip install --no-deps --force-reinstall <wheel>`로 설치합니다. 그 venv의 `pip` 스크립트는 첫 줄이 다른 venv를 가리킬 수 있어 `.venv/bin/pip`을 직접 부르지 않습니다. 되돌릴 이전 wheel도 보관합니다.
-- ☑ 모델 파일을 `models/` 아래에 둡니다(아래 1-2). 11-21에 서비스가 모델을 적재해 화면을 돌려주는 것을 확인했습니다(ISS-181). 1-2절의 SHA-256 확인은 기록이 없습니다.
+- ☑ 모델 파일을 `models/` 아래에 둡니다(아래 1-2). 11-21에 서비스가 모델을 적재해 화면을 돌려주는 것을 확인했습니다(ISS-181). 모델을 둔 것은 이 결과로 판단했고, 1-2절의 SHA-256·파일 확인은 기록이 없습니다.
 - ☑ 실제 모델 시험(선택, 모델을 읽어 30초쯤 걸립니다). 기본 `pytest dev/tests`는 이 시험을 건너뜁니다. llama-cpp-python 버전이 바뀌거나 실물을 확인할 때 환경변수를 이 명령에만 붙여 따로 돌립니다(셸 설정에 영구히 넣지 않습니다). 11-25 Pi 5에서 llama-cpp-python 0.3.36·Qwen2.5-1.5B로 8개가 모두 통과했습니다(ISS-206 메모).
   ```sh
   ONDEVICE_RAG_TEST_GGUF=<GGUF 경로> .venv/bin/python -m pytest dev/tests/ragcore/test_llama_cpp_engine_real.py -v
@@ -261,7 +261,7 @@ sha256sum models/llm/qwen2.5-1.5b-instruct-q4_k_m.gguf models/embedding/model.sa
 | `--ozone-platform=wayland` | Wayland 화면에서 직접 그립니다 | `WAYLAND_DISPLAY`가 있을 때 |
 | `--enable-wayland-ime --wayland-text-input-version=3` | Pi OS 입력기(fcitx5-hangul)로 한글을 넣을 때만 필요합니다 | `ONDEVICE_RAG_KIOSK_IME=1`일 때(E-26에서 OS 입력기를 쓰기로 정했을 때) |
 
-- ☑ 실물에서 확인할 것: Chromium 실행 파일 이름(`chromium-browser` 또는 `chromium`, 스크립트가 차례로 찾음), `--disable-pinch`로 확대가 막히는지, 키링 창이 뜨지 않는지. 11-22: 스크립트가 `chromium-browser`(→ `/usr/bin/chromium`)를 골랐고, 키링 창은 여러 번 부팅해도 뜨지 않았습니다(ISS-181). 확대 막힘은 11-21 시험 페이지에서 확인했습니다(4절 표 아래). 키오스크 대화 화면에서 직접 봤는지는 기록이 없습니다.
+- ☑ 실물에서 확인할 것: Chromium 실행 파일 이름(`chromium-browser` 또는 `chromium`, 스크립트가 차례로 찾음), `--disable-pinch`로 확대가 막히는지, 키링 창이 뜨지 않는지. 11-22: 스크립트가 `chromium-browser`(→ `/usr/bin/chromium`)를 골랐고, 키링 창은 여러 번 부팅해도 뜨지 않았습니다(ISS-181). 확대 막힘은 11-21에 확인했습니다(4절 표 아래. 시험 페이지였다는 기록은 ISS-181·ISS-192). 키오스크 대화 화면에서 직접 봤는지는 기록이 없습니다.
 - 개발 PC 시험: `dev/tests/device/test_start_kiosk_script.py`가 브라우저 없이 만들어질 명령(`ONDEVICE_RAG_KIOSK_DRY_RUN=1`)과, 가짜 브라우저로 기다리기, 브라우저가 오류로 끝난 뒤 다시 열기, 종료 상태 고치기, 포트 검사를 확인합니다. 중복 실행 잠금 시험은 Linux에서만 돕니다.
 
 ### 3-2. OS 화면 키보드(squeekboard) 끄기
