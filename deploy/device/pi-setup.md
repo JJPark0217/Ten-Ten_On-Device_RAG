@@ -45,7 +45,7 @@
     PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip install --no-index --find-links <wheel 폴더> llama-cpp-python==0.3.36
     ```
     새 가상 환경에서 이 순서로 설치해 `DOTPROD = 1`과 모델 적재·생성이 되는 것을 확인했습니다. 네트워크를 실제로 끊지는 않았고 `--no-index`로 색인을 쓰지 않게만 했습니다. 나머지 패키지까지 한 번에 묶는 법은 아래 항목에 있습니다.
-- ☑ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 `deploy/device/constraints-pi5.txt`(Pi 5에서 확인한 버전) 범위로 설치합니다(11-27, ISS-166). 단, scikit-learn·joblib은 서버에서 학습한 위험도 분류기 파일을 같은 판으로 열도록 서버·dev 판(1.8.0·1.5.3)에 맞췄고, 이 둘은 Pi 5 임시 venv에서 설치·`pip check`·분류기 저장·적재까지 따로 확인했습니다(ISS-027). 아래 실측은 1.9.1·1.6.0일 때 값입니다. 폐쇄망이면 인터넷이 되는 aarch64·Python 3.11 쪽(다른 Pi 5 등)에서 wheel을 모두 받아 옮깁니다.
+- ☑ Python 가상 환경을 만들고 `deploy/device/requirements.txt`를 `deploy/device/constraints-pi5.txt`(Pi 5에서 확인한 버전) 범위로 설치합니다(11-27, ISS-166). 단, scikit-learn·joblib은 서버에서 학습한 위험도 분류기 파일을 같은 판으로 열도록 서버·dev 판(1.8.0·1.5.3)에 맞췄고, 이 둘은 Pi 5 임시 venv에서 설치·`pip check`·분류기 저장·적재까지 따로 확인했습니다(ISS-027). Pi 서비스 venv도 이 두 판으로 내리고 위험도 분류기를 1.8.0으로 다시 학습했습니다(11-27, 되돌리는 법은 Pi `/opt/ondevice-rag-backup-1127/README.txt`). 아래 실측은 1.9.1·1.6.0일 때 값입니다. 폐쇄망이면 인터넷이 되는 aarch64·Python 3.11 쪽(다른 Pi 5 등)에서 wheel을 모두 받아 옮깁니다.
   ```sh
   # 인터넷이 되는 쪽: 고정 버전 wheel 받기(torch +cpu 판은 PyTorch CPU 색인에만 있음)
   python -m pip download -d <wheel 폴더> --no-deps -r deploy/device/constraints-pi5.txt \
