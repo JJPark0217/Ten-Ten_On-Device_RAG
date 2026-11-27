@@ -1,12 +1,14 @@
 """Unknown device identity must not match unrelated numeric fragments."""
+import json
 import pytest
 from dataclasses import replace
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ondevice_rag.ragcore.domain.enums import AbstainReason, QueryStatus
+from ondevice_rag.ragcore.domain.enums import AbstainReason, ConfidenceLevel, ProcessingMode, QueryStatus
 from ondevice_rag.ragcore.pipeline.query_log_writer import QueryLogWriter
 from ondevice_rag.ragcore.pipeline.query_pipeline import QueryPipeline
-from .test_haoqian_hardening import FakeEmbedder, FakeEngine, _chunk, _scope
+from .test_haoqian_hardening import FakeEmbedder, FakeEngine, FakeStore, _chunk, _scope
 
 
 def _hit(text):
@@ -397,3 +399,73 @@ def test_empty_first_search_very_low_second_search_must_abstain():
     assert store.calls == 2
     assert outcome.status is QueryStatus.ABSTAINED
     assert outcome.abstain.reason is AbstainReason.LOW_CONFIDENCE
+
+
+# ISS-195 ② (N5 앞쪽): 1차 근거 신뢰도가 VERY_LOW면 보류하는 query_pipeline.py의 분기.
+# 기본 ProcessingModeSelector도 VERY_LOW면 ABSTAIN을 내므로, 기본 조립으로는 이 분기를 지워도
+# 모든 시험이 통과한다. 그래서 VERY_LOW에도 답하려는 선택기를 넣어 파이프라인 자체의 분기만 본다.
+class _SpyModeSelector:
+    def __init__(self, mode):
+        self.mode = mode
+        self.confidence_levels = []
+
+    def select_mode(self, risk_level, confidence_level, resource_level=None):
+        self.confidence_levels.append(confidence_level)
+        return self.mode
+
+
+class _CountingEngine(FakeEngine):
+    def __init__(self):
+        self.calls = 0
+
+    def generate(self, prompt, options):
+        self.calls += 1
+        return super().generate(prompt, options)
+
+
+def _run_with_selector(mode, similarity, question="냉각수 압력 기준"):
+    store = FakeStore([replace(_chunk(1, "A", "냉각수 압력은 150 kPa 이하로 유지한다"),
+                               similarity=similarity)])
+    selector = _SpyModeSelector(mode)
+    engine = _CountingEngine()
+    with TemporaryDirectory() as folder:
+        pipeline = QueryPipeline(embedder=FakeEmbedder(), vector_store=store, engine=engine,
+                                 mode_selector=selector, log_writer=QueryLogWriter(folder))
+        outcome = pipeline.run(question, _scope())
+        log = json.loads(next((Path(folder) / "logs").glob("query-*.jsonl")).read_text(encoding="utf-8"))
+    return outcome, selector, store, engine, log
+
+
+@pytest.mark.parametrize("mode,question,decision_reason", [
+    (ProcessingMode.NORMAL, "냉각수 압력 기준", None),
+    (ProcessingMode.ECO, "냉각수 압력 기준", None),
+    (ProcessingMode.SAFE, "냉각수 압력 기준", None),
+    # 근거에 없는 모르는 코드(AL05 같은 경보 코드)는 NORMAL을 SAFE로 올리지만, VERY_LOW 보류가 그보다 우선한다
+    (ProcessingMode.NORMAL, "AL05 경보 조치 방법", "UNKNOWN_CODE_MISSING_IN_FIRST_EVIDENCE"),
+])
+def test_very_low_first_confidence_abstains_whatever_the_selector_picks(mode, question, decision_reason):
+    """N5 front: a VERY_LOW first result abstains before generation or the SAFE search."""
+    outcome, selector, store, engine, log = _run_with_selector(mode, 0.05, question)
+    # 전제: 1차 신뢰도가 VERY_LOW이고, AL05 경우는 모르는 코드 분기를 실제로 지난다
+    assert selector.confidence_levels == [ConfidenceLevel.VERY_LOW]
+    assert log["mode"]["decision_reason"] == decision_reason
+    assert outcome.status is QueryStatus.ABSTAINED
+    assert outcome.abstain.reason is AbstainReason.LOW_CONFIDENCE
+    assert len(store.calls) == 1  # SAFE의 2차 검색으로 넘어가지 않음
+    assert engine.calls == 0
+
+
+@pytest.mark.parametrize("mode,similarity,confidence", [
+    (ProcessingMode.NORMAL, 0.95, ConfidenceLevel.MEDIUM),
+    # 기본 선택기라면 LOW를 SAFE로 보낸다. 파이프라인 자체는 VERY_LOW에서만 보류한다
+    (ProcessingMode.NORMAL, 0.5, ConfidenceLevel.LOW),
+    (ProcessingMode.ECO, 0.95, ConfidenceLevel.MEDIUM),
+])
+def test_selector_mode_is_kept_when_first_confidence_is_not_very_low(mode, similarity, confidence):
+    """Control: above VERY_LOW the pipeline keeps the selector's mode, so only VERY_LOW abstains."""
+    outcome, selector, store, engine, log = _run_with_selector(mode, similarity)
+    assert selector.confidence_levels == [confidence]
+    assert outcome.status is QueryStatus.ANSWERED
+    assert outcome.processing_mode.value == mode.value
+    assert len(store.calls) == 1
+    assert engine.calls == 1
