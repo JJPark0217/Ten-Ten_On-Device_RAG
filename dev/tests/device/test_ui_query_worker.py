@@ -12,7 +12,7 @@ import pytest
 from ondevice_rag.device.models import DeviceNotActive, DeviceStatusView, EmptyLocalIndex, ServerApiError
 from ondevice_rag.device.query.device_query_coordinator import QueryCancelled
 from ondevice_rag.device.query.query_progress import QueryProgress
-from ondevice_rag.device.ui.ui_routes import JobError, JobState, QueryBusy, QueryWorker
+from ondevice_rag.device.ui.ui_routes import JobError, JobState, QueryBusy, QueryHeld, QueryWorker
 from ondevice_rag.ragcore.domain.enums import (
     DeviceStatus,
     FinalProcessingMode,
@@ -303,6 +303,56 @@ def test_base_exception_still_frees_worker():
     view = worker.view(job_id)
     assert view.state is JobState.ERROR and view.error is JobError.INTERNAL
     assert not worker.busy
+
+
+# ---------------------------------------------------------------- hold_idle (ISS-137: 오프라인 모드 고정을 바꾸는 동안)
+
+def test_hold_idle_blocks_new_questions_until_released(threads):
+    worker = QueryWorker(FakeCoordinator(), thread_factory=threads)
+    with worker.hold_idle() as idle:
+        assert idle is True
+        with pytest.raises(QueryHeld):
+            worker.submit("고정을 바꾸는 중에 들어온 질문")
+        assert not worker.busy                 # 막는 동안에도 처리 중인 질문은 없다
+    job_id = worker.submit("질문")              # 풀리면 받는다
+    assert finished(worker, job_id, threads).state is JobState.DONE
+
+
+def test_hold_idle_refuses_while_question_running(threads):
+    coord = FakeCoordinator()
+    coord.gate.clear()
+    worker = QueryWorker(coord, thread_factory=threads)
+    job_id = worker.submit("질문")
+    assert coord.entered.wait(5)
+    with worker.hold_idle() as idle:
+        assert idle is False                   # 처리 중이면 고정을 바꾸지 않는다
+    coord.gate.set()
+    finished(worker, job_id, threads)
+    with worker.hold_idle() as idle:           # 처리가 끝나면 다시 된다
+        assert idle is True
+
+
+def test_hold_idle_is_released_on_error(threads):
+    worker = QueryWorker(FakeCoordinator(), thread_factory=threads)
+    with pytest.raises(RuntimeError):
+        with worker.hold_idle() as idle:
+            assert idle
+            raise RuntimeError("고정 값을 쓰다 실패")
+    job_id = worker.submit("질문")              # 예외로 빠져나가도 접수를 다시 받는다
+    assert finished(worker, job_id, threads).state is JobState.DONE
+
+
+def test_nested_hold_idle_is_not_idle(threads):
+    worker = QueryWorker(FakeCoordinator(), thread_factory=threads)
+    with worker.hold_idle() as outer:
+        with worker.hold_idle() as inner:
+            assert (outer, inner) == (True, False)
+        with pytest.raises(QueryHeld):         # 안쪽이 끝나도 바깥이 잡고 있는 동안은 막는다
+            worker.submit("질문")
+
+
+def test_query_held_is_a_query_busy():
+    assert issubclass(QueryHeld, QueryBusy)    # 예전 except QueryBusy도 잡는다
 
 
 @pytest.mark.parametrize("keep", [0, -1, 1.5, True, "8"])

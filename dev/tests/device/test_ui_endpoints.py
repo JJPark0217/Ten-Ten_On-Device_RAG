@@ -16,7 +16,7 @@ from ondevice_rag.device.models import DeviceStatusView
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
 from ondevice_rag.device.sync.device_sync_agent import SyncProgress, SyncStage, SyncSummary, SyncTrigger
 from ondevice_rag.device.ui import ui_routes as u
-from ondevice_rag.device.ui.ui_routes import JobError, JobState, JobView, QueryBusy, UiEndpoints
+from ondevice_rag.device.ui.ui_routes import JobError, JobState, JobView, QueryBusy, QueryHeld, QueryWorker, UiEndpoints
 from ondevice_rag.ragcore.domain.enums import (
     AbstainReason,
     DeviceStatus,
@@ -34,7 +34,7 @@ from ondevice_rag.ragcore.domain.objects import (
     SourceRef,
     ValueConflict,
 )
-from ondevice_rag.device.query.query_progress import ProgressSnapshot
+from ondevice_rag.device.query.query_progress import ProgressSnapshot, QueryProgress
 
 KST = timezone(timedelta(hours=9))
 NOW = datetime(2026, 11, 11, 3, 0, tzinfo=timezone.utc)         # 11-11 12:00 KST
@@ -65,6 +65,13 @@ class FakeWorker:
         self.error: Exception | None = None
         self.views: dict[str, JobView] = {}
         self.cancelled: list[str] = []
+        self.holds: list[bool] = []      # hold_idle이 낸 값
+
+    @contextmanager
+    def hold_idle(self):
+        idle = not self.busy
+        self.holds.append(idle)
+        yield idle
 
     def submit(self, question: str) -> str:
         if self.error is not None:
@@ -217,6 +224,14 @@ def test_post_query_busy_is_409():
     r = make(worker=worker).post_query({"question": "질문"})
     assert (r.status, r.body["code"]) == (409, "QUERY_BUSY")
     assert r.body["message"] == "답변이 끝나면 다음 질문을 할 수 있습니다."
+
+
+def test_post_query_while_lock_switching_is_409():
+    worker = FakeWorker()
+    worker.error = QueryHeld()                 # 오프라인 모드 고정을 바꾸는 중(ISS-137)
+    r = make(worker=worker).post_query({"question": "질문"})
+    assert (r.status, r.body["code"]) == (409, "QUERY_BUSY")
+    assert r.body["message"] == "오프라인 모드 고정을 바꾸는 중입니다. 잠시 뒤 다시 질문해 주세요."
 
 
 def test_post_query_worker_failure_is_500():
@@ -778,6 +793,76 @@ def test_offline_lock_pause_failure_keeps_lock(connect):
     assert r.body["offline_locked"] is True             # 자물쇠는 잠긴 채로 보이고
     assert "다시 눌러" not in r.body["message"]          # 다시 누르면 풀리므로 그렇게 안내하지 않는다
     assert stored_lock(connect) == "1"
+
+
+@pytest.mark.parametrize("locked", [True, False])
+def test_offline_lock_refused_while_query_running(locked):
+    # ISS-137: 운용 모드는 질문을 시작할 때 정하므로, 처리 중에 고정을 바꾸면 그 질문은 끝날 때까지 서버와 통신한다.
+    # 그래서 처리 중에는 켜기·끄기 모두 거절하고 아무것도 쓰지 않는다(connect=no_db: DB를 열면 시험이 실패한다)
+    worker, monitor = FakeWorker(), FakeMonitor()
+    worker.busy = True
+    r = make(worker=worker, monitor=monitor).post_offline_lock({"locked": locked})
+    assert (r.status, r.body["code"]) == (409, "QUERY_BUSY")
+    assert r.body["message"] == "질문을 처리하는 중에는 오프라인 모드 고정을 바꿀 수 없습니다. 답변이 끝난 뒤 눌러 주세요."
+    assert monitor.calls == [] and worker.holds == [False]
+
+
+def test_offline_lock_accepts_once_query_finished(connect):
+    worker, monitor = FakeWorker(), FakeMonitor()
+    ep = make(worker=worker, monitor=monitor, connect=connect)
+    worker.busy = True
+    assert ep.post_offline_lock({"locked": True}).status == 409
+    worker.busy = False
+    assert ep.post_offline_lock({"locked": True}).status == 200
+    assert stored_lock(connect) == "1" and monitor.calls == ["pause"] and worker.holds == [False, True]
+
+
+@pytest.mark.parametrize("hook", ["connect", "pause", "start"])
+def test_offline_lock_holds_new_questions_while_switching(connect, hook):
+    # 확인부터 쓰기·pause·start까지 새 질문을 받지 않는다. 확인과 commit 사이에 받으면 그 질문이 바뀌기 전 고정 값으로
+    # 운용 모드를 정할 수 있다(ISS-137). 실제 QueryWorker로 commit 전(connect)·pause·start에서 각각 질문을 넣어 본다
+    class Coordinator:
+        def __init__(self) -> None:
+            self.progress = QueryProgress()
+
+        def ask(self, question):
+            return answer()
+
+        def cancel(self) -> None:
+            pass
+
+    worker = QueryWorker(Coordinator(), thread_factory=lambda **kw: type("T", (), {"start": lambda self: None})())
+    seen: list[str] = []
+
+    def try_ask() -> None:
+        try:
+            worker.submit("고정을 바꾸는 중에 들어온 질문")
+        except QueryHeld:
+            seen.append("held")
+
+    @contextmanager
+    def connect_hooked():
+        if hook == "connect":
+            try_ask()                          # 고정 값을 commit하기 전
+        with connect() as conn:
+            yield conn
+
+    class Monitor(FakeMonitor):
+        def pause(self) -> None:
+            if hook == "pause":
+                try_ask()
+            super().pause()
+
+        def start(self) -> None:
+            if hook == "start":
+                try_ask()
+            super().start()
+
+    if hook == "start":                        # 풀기를 보려면 먼저 고정한다
+        assert make(worker=worker, connect=connect).post_offline_lock({"locked": True}).status == 200
+    r = make(worker=worker, monitor=Monitor(), connect=connect_hooked).post_offline_lock({"locked": hook != "start"})
+    assert r.status == 200 and seen == ["held"]
+    assert len(worker.submit("고정을 바꾼 뒤의 질문")) == 32      # 끝나면 다시 받는다
 
 
 # ---------------------------------------------------------------- POST /ui/sync (I-29)
