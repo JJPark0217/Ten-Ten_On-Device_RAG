@@ -853,6 +853,44 @@
     eq($("#btn-lock").getAttribute("aria-pressed"), "true", "자물쇠 잠김");
   });
 
+  await scenario("lock-during-job", async (ctx) => {
+    // ISS-137: 질문을 처리하는 중에는 오프라인 모드 고정을 바꾸지 않는다(켜기·끄기 모두)
+    await started(ctx);
+    ctx.api.jobDefault = F.job_generating;
+    $("#ask-input").value = "질문";
+    $("#ask-form").requestSubmit();
+    check($("#btn-lock").disabled, "질문을 보내는 동안 막힌다");
+    await wait(30);
+    check($("#btn-lock").disabled, "처리 중 막힌다");
+    ctx.screen.toggleLock();                         // 막힌 버튼을 우회해 불러도 요청하지 않는다
+    await wait(20);
+    eq(ctx.api.count("lock"), 0, "처리 중에는 고정 요청을 보내지 않는다");
+    ctx.api.jobDefault = F.job_server_answer;
+    await wait(150);
+    check(!!$('[data-role="answer"]'), "답변 도착");
+    check(!$("#btn-lock").disabled, "답이 끝나면 다시 누를 수 있다");
+    $("#btn-lock").click();
+    await wait(20);
+    eq(ctx.api.calls.filter((c) => c[0] === "lock"), [["lock", true]], "끝난 뒤에는 고정한다");
+
+    // 다른 화면이 보낸 질문이 처리 중이면(query_busy) 고정을 풀 수도 없다
+    ctx.api.statusDefault = Object.assign(clone(F.status_locked), { query_busy: true });
+    await ctx.screen.refreshStatus();
+    eq([$("#btn-lock").getAttribute("aria-pressed"), $("#btn-lock").disabled], ["true", true], "잠긴 채로 막힌다");
+    ctx.api.statusDefault = F.status_locked;
+    await ctx.screen.refreshStatus();
+    check(!$("#btn-lock").disabled, "처리가 끝나면 풀 수 있다");
+
+    // 화면이 알기 전에 서버가 처리 중이라고 거절하면(409) 안내만 하고 자물쇠는 그대로 둔다
+    ctx.api.onLock = () => reply(409, { code: "QUERY_BUSY",
+                                        message: "질문을 처리하는 중에는 오프라인 모드 고정을 바꿀 수 없습니다. 답변이 끝난 뒤 눌러 주세요." });
+    $("#btn-lock").click();
+    await wait(20);
+    eq(toasts().pop(), ["질문을 처리하는 중에는 오프라인 모드 고정을 바꿀 수 없습니다. 답변이 끝난 뒤 눌러 주세요.", "toast warn"],
+       "거절 안내");
+    eq($("#btn-lock").getAttribute("aria-pressed"), "true", "자물쇠는 그대로");
+  });
+
   await scenario("http-api", async (ctx) => {
     // 기본 api(httpApi)가 경로·메서드·본문을 맞게 만들고, 답이 오지 않는 요청은 제한 시간 뒤 status 0으로 끝내는지
     const realFetch = window.fetch;

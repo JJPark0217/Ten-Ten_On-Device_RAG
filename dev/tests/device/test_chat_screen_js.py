@@ -276,8 +276,8 @@ def test_chat_screen_ran_every_scenario(js_results):
         "abstain-offline-uncertain", "failed-result", "cancel", "cancel-failure", "empty-index",
         "device-not-active", "server-error", "busy-409", "job-404", "new-chat", "new-chat-during-job",
         "lock-toggle", "lock-failure", "sync-request", "sync-refused", "touch-size", "busy-flag-cleared",
-        "hidden-css", "sync-epoch", "http-api", "lock-pause-failure", "job-unreachable", "job-recovers",
+        "hidden-css", "sync-epoch", "http-api", "lock-pause-failure", "lock-during-job", "job-unreachable", "job-recovers",
         "job-unreachable-slow", "keep-bottom-on-shrink",
     }
     assert expected <= set(js_results["sections"]), expected - set(js_results["sections"])
-    assert js_results["cases"] >= 262     # 11-24 사후 검증 배지 시험을 더한 뒤 확인 수(더하기 전 254)(11-20에는 233, 11-13에는 168, 11-14에는 223). 시험을 더하면 이 값도 올린다
+    assert js_results["cases"] >= 291     # 11-29 처리 중 자물쇠 시험(ISS-137, 10개)을 더한 뒤 확인 수(더하기 전 281)(11-24 262, 11-20 233, 11-13 168, 11-14 223). 시험을 더하면 이 값도 올린다

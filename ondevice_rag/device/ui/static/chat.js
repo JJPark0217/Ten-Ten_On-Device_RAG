@@ -271,7 +271,6 @@
 
       this._renderBadge(s.unread_count);
 
-      this._renderLock();
       this._renderSync(s.sync || null);
       this._renderNotice(s.device_notice || null);
 
@@ -291,7 +290,15 @@
       btn.setAttribute("aria-pressed", locked ? "true" : "false");
       btn.setAttribute("aria-label", locked ? TEXT.unlockLabel : TEXT.lockLabel);
       setIcon(btn, locked ? "ic-lock" : "ic-unlock");
-      btn.disabled = !s || typeof s.offline_locked !== "boolean" || this.pending.lock;
+      // 질문을 처리하는 중에는 고정을 바꾸지 않는다(ISS-137). 운용 모드는 질문을 시작할 때 정해져, 처리 중에 고정을 켜도
+      // 그 질문은 끝날 때까지 서버와 통신한다. 서버(POST /ui/offline-lock)도 처리 중이면 409로 거절한다
+      btn.disabled = !s || typeof s.offline_locked !== "boolean" || this.pending.lock || this._queryBusy();
+    }
+
+    /** 처리 중인 질문이 있는지. 이 화면이 보낸 질문(job·submitting)과 다른 화면이 보낸 질문(query_busy)을 함께 본다. */
+    _queryBusy() {
+      const s = this.status;
+      return !!(this.job || this.submitting || (s && s.query_busy));
     }
 
     _syncRunning(sync) {
@@ -360,7 +367,7 @@
       const s = this.status;
       let blocked = false;
       let hint = TEXT.inputReady;
-      if (this.job || this.submitting || (s && s.query_busy)) {
+      if (this._queryBusy()) {
         blocked = true;
         hint = TEXT.inputBusy;
       } else if (s && s.device_notice) {
@@ -374,6 +381,7 @@
       this.root.querySelectorAll('[data-role="candidate"]').forEach((b) => {
         b.disabled = blocked;
       });
+      this._renderLock();     // 질문을 보내거나 답이 끝날 때 자물쇠도 함께 막거나 푼다(ISS-137)
     }
 
     // ------------------------------------------------------------ 질문 (I-36·I-37)
@@ -724,7 +732,7 @@
 
     async toggleLock() {
       const s = this.status;
-      if (!s || typeof s.offline_locked !== "boolean" || this.pending.lock) return;
+      if (!s || typeof s.offline_locked !== "boolean" || this.pending.lock || this._queryBusy()) return;
       const want = !s.offline_locked;
       this.pending.lock = true;
       this._renderLock();

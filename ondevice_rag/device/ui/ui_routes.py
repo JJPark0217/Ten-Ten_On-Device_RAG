@@ -7,7 +7,7 @@
     GET  /ui/query/{job_id}         처리 단계와 결과 (I-25)
     POST /ui/query/{job_id}/cancel  질문 처리 취소 (I-26)
     GET  /ui/status                 위쪽 상태 묶음(DeviceStatusPresenter)과 동기화 진행 (I-27)
-    POST /ui/offline-lock           오프라인 모드 고정 켜기·끄기. 본문 {"locked": true|false} (I-28)
+    POST /ui/offline-lock           오프라인 모드 고정 켜기·끄기. 본문 {"locked": true|false} (I-28). 처리 중이면 409(ISS-137)
     POST /ui/sync                   '지금 동기화' (I-29)
     GET  /ui/verifications          사후 검증 판정 목록과 알림 건수 (P-10·P-17)
     POST /ui/verifications/{record_id}/ack  판정 '확인' 처리 (P-10·P-17)
@@ -18,7 +18,8 @@
 
 구성:
     QueryWorker   질의 워커(2.2절, 1개). 질문 한 건씩 스레드에서 DeviceQueryCoordinator.ask()를 부르고, 화면이
-                  job_id로 단계·결과를 읽게 한다. 처리 중에 들어온 질문은 받지 않는다(QueryBusy → 409)
+                  job_id로 단계·결과를 읽게 한다. 처리 중에 들어온 질문은 받지 않는다(QueryBusy → 409). 오프라인
+                  모드 고정을 바꾸는 동안에도 받지 않는다(QueryHeld → 409, ISS-137)
     UiEndpoints   엔드포인트의 본체. 요청 본문을 검사하고 화면에 보일 문구까지 만들어 (HTTP 상태, JSON 본문)을
                   돌려준다. FastAPI를 모르므로 FastAPI 없이 시험한다
     create_ui_router / mount_ui  FastAPI 라우터와 정적 파일. FastAPI가 설치되지 않은 환경에서도 이 모듈을 불러올 수
@@ -50,8 +51,8 @@ import sqlite3
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from enum import Enum
@@ -275,6 +276,10 @@ class QueryBusy(Exception):
     """처리 중인 질문이 있는데 새 질문이 들어왔다(질의 워커 1개). POST /ui/query는 409로 알린다."""
 
 
+class QueryHeld(QueryBusy):
+    """오프라인 모드 고정을 바꾸는 동안 새 질문이 들어왔다(QueryWorker.hold_idle, ISS-137). POST /ui/query는 409로 알린다."""
+
+
 @dataclass(frozen=True)
 class UiReply:
     """엔드포인트 결과. status는 HTTP 상태, body는 JSON으로 보낼 dict다."""
@@ -328,7 +333,7 @@ class QueryWorker:
     keep_jobs     끝난 질문을 남겨 두는 수. 넘치면 오래된 것부터 지운다(지워진 job_id는 404).
 
     동시에 하나만 처리한다. ask()가 끝난(돌아온) 뒤에 상태를 바꾸므로, 화면이 끝났다고 본 순간에는 코디네이터도
-    다음 질문을 받을 수 있다.
+    다음 질문을 받을 수 있다. 오프라인 모드 고정을 바꾸는 동안(hold_idle)에는 새 질문을 받지 않는다(ISS-137).
 
     취소: cancel()은 기록에 취소 요청을 남기고 coordinator.cancel()을 부른다. ask()는 시작할 때 취소 플래그를 지우므로,
     스레드가 ask()를 부르기 전에 누른 취소는 이 클래스가 기록을 보고 ask()를 부르지 않는 것으로 처리한다. 기록을 본
@@ -354,18 +359,42 @@ class QueryWorker:
         self._lock = threading.Lock()
         self._jobs: OrderedDict[str, _Job] = OrderedDict()
         self._running: _Job | None = None
+        self._held = False     # hold_idle 안이면 새 질문을 받지 않는다(ISS-137)
 
     @property
     def busy(self) -> bool:
-        """처리 중인 질문이 있는지(GET /ui/status의 query_busy. 화면을 다시 열었을 때 입력창을 막는 데 쓴다)."""
+        """처리 중인 질문이 있는지(GET /ui/status의 query_busy. 입력창과 오프라인 모드 고정 버튼을 막는 데 쓴다)."""
         with self._lock:
             return self._running is not None
 
+    @contextmanager
+    def hold_idle(self) -> Iterator[bool]:
+        """처리 중인 질문이 없으면 True를 내고, 블록이 끝날 때까지 새 질문 접수를 QueryHeld로 막는다.
+
+        처리 중이거나 다른 hold_idle이 이미 잡고 있으면 False를 내고 아무것도 막지 않는다. 오프라인 모드 고정을 바꾸는
+        동안(UiEndpoints.post_offline_lock) 질문이 시작돼 바뀌기 전 고정 값으로 운용 모드를 정하지 않게 하려고 쓴다
+        (ISS-137: 처리 중에는 고정을 바꾸지 않는다). post_offline_lock은 _lock_toggle로 한 줄로 세운 뒤 부르므로
+        다른 hold와 겹치지 않는다.
+        """
+        with self._lock:
+            idle = self._running is None and not self._held
+            if idle:
+                self._held = True
+        try:
+            yield idle
+        finally:
+            if idle:
+                with self._lock:
+                    self._held = False
+
     def submit(self, question: str) -> str:
-        """질문을 접수하고 job_id를 돌려준다. 처리 중이면 QueryBusy. 질문 검사는 부르는 쪽(UiEndpoints)이 한다."""
+        """질문을 접수하고 job_id를 돌려준다. 처리 중이면 QueryBusy, 고정을 바꾸는 중(hold_idle)이면 QueryHeld.
+        질문 검사는 부르는 쪽(UiEndpoints)이 한다."""
         with self._lock:
             if self._running is not None:
                 raise QueryBusy()
+            if self._held:
+                raise QueryHeld()
             job = _Job(uuid.uuid4().hex, question)
             self._running = job
             self._jobs[job.job_id] = job
@@ -703,6 +732,8 @@ class UiEndpoints:
             return _error(400, "QUESTION_TOO_LONG", f"질문은 {MAX_QUESTION_CHARS}자까지 입력할 수 있습니다.")
         try:
             job_id = self._worker.submit(text)
+        except QueryHeld:
+            return _error(409, "QUERY_BUSY", "오프라인 모드 고정을 바꾸는 중입니다. 잠시 뒤 다시 질문해 주세요.")
         except QueryBusy:
             return _error(409, "QUERY_BUSY", "답변이 끝나면 다음 질문을 할 수 있습니다.")
         except Exception:
@@ -979,11 +1010,18 @@ class UiEndpoints:
         끄기: 0을 쓴 뒤 monitor.start()(heartbeat를 바로 다시 시작한다). 쓰기에 실패하면 모니터는 건드리지 않는다(503).
         start()가 실패하면(이전 확인 스레드가 아직 안 끝남 등) 고정 값을 다시 1로 되돌리고 500을 알린다. 그러면 자물쇠
         표시와 실제 동작(서버와 통신하지 않음)이 어긋나지 않는다.
+
+        처리 중인 질문이 있으면 켜기·끄기 모두 409 QUERY_BUSY로 거절한다(ISS-137). 운용 모드는 질문을 시작할 때 정하므로,
+        처리 중에 고정을 켜도 그 질문은 끝날 때까지 서버와 통신하기 때문이다. 바꾸는 동안에는 새 질문도 받지 않는다
+        (QueryWorker.hold_idle).
         """
         locked = body.get("locked") if isinstance(body, dict) else None
         if not isinstance(locked, bool):
             return _error(400, "BAD_REQUEST", "locked는 true 또는 false여야 합니다.")
-        with self._lock_toggle:
+        with self._lock_toggle, self._worker.hold_idle() as idle:
+            if not idle:
+                return _error(409, "QUERY_BUSY",
+                              "질문을 처리하는 중에는 오프라인 모드 고정을 바꿀 수 없습니다. 답변이 끝난 뒤 눌러 주세요.")
             try:
                 self._write_locked(locked)
             except (sqlite3.Error, OSError):
