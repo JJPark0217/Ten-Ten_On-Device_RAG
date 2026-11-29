@@ -111,7 +111,9 @@ class AnswerGenerator:
         """같은 프롬프트로 다른 시드·온도로 다시 생성한다(V-05, AnswerRegenerator 계약).
 
         answer.prompt를 그대로 쓰므로 근거 선택·프롬프트 조립은 다시 하지 않는다. 출력 토큰 상한은 첫 생성과 같은
-        모드 설정값이다. 바뀌는 것은 text·token_logprobs·seed·model_id뿐이고 sources·mode·k·prompt는 그대로다.
+        모드 설정값이다. 바뀌는 것은 text·token_logprobs·seed·model_id·truncated이고 sources·mode·k는 그대로다.
+        prompt·system_prompt도 그대로지만, 시스템 메시지를 따로 받지 못하는 엔진이면 지시문을 합쳐 보내고 결과에도
+        실제로 보낸 프롬프트(prompt=합친 것, system_prompt=None)를 남긴다.
         엔진이 reuse_prompt_cache를 받으면 켜서 넘긴다(V-07): 같은 프롬프트의 KV 캐시를 재사용해 Pi 5에서
         수십 초 걸리는 프롬프트 처리를 건너뛴다. 첫 생성(generate)은 켜지 않으므로 재현성(NFR-10)은 그대로다.
         """
@@ -144,6 +146,6 @@ class AnswerGenerator:
         logprobs = tuple(response.token_logprobs) if response.token_logprobs is not None else None
         return dataclasses.replace(
             answer, text=str(response.text), token_logprobs=logprobs,
-            seed=seed, model_id=engine.model_id,
+            seed=seed, model_id=engine.model_id, prompt=prompt, system_prompt=system_prompt,
             truncated=bool(getattr(response, "truncated", False)),
         )

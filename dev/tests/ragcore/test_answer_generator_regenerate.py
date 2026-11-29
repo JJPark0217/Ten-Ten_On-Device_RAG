@@ -174,7 +174,8 @@ def test_regenerate_joins_system_prompt_for_engine_without_system_message():
     new = AnswerGenerator().regenerate(_chat_answer(), 5, engine, temperature=0.7)
     prompt, _options = engine.calls[0]
     assert prompt == "[시스템] 지시문\n[근거]\n[1] 근거\n[질문] 질문"
-    assert (new.prompt, new.system_prompt) == ("[근거]\n[1] 근거\n[질문] 질문", "지시문")
+    # 결과에는 실제로 보낸 프롬프트를 남긴다.
+    assert (new.prompt, new.system_prompt) == ("[시스템] 지시문\n[근거]\n[1] 근거\n[질문] 질문", None)
 
 
 def test_regenerate_without_system_prompt_keeps_prompt_as_is():
@@ -202,3 +203,8 @@ def test_regenerate_joins_system_prompt_when_engine_signature_is_unreadable():
     prompt, kwargs = engine.generate.calls[0]
     assert prompt == "[시스템] 지시문\n[근거]\n[1] 근거\n[질문] 질문"
     assert kwargs == {}
+
+
+def test_regenerate_keeps_split_prompt_when_engine_takes_system_message():
+    new = AnswerGenerator().regenerate(_chat_answer(), 5, _SystemEngine(), temperature=0.7)
+    assert (new.prompt, new.system_prompt) == ("[근거]\n[1] 근거\n[질문] 질문", "지시문")
