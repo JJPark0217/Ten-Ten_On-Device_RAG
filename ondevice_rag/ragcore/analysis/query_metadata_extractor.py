@@ -18,7 +18,7 @@ _KOREAN_EQUIPMENT_ID = re.compile(
     rf"\d+\s*{_DEVICE_UNITS}\s*{_DEVICE_KINDS}"
 )
 # These prefixes describe voltage, ingress protection or a version, not a device ID.
-_NON_EQUIPMENT_PREFIXES = {"ac", "dc", "ip", "version", "ver", "model", "type", "kpa", "mpa", "led", "step"}
+_NON_EQUIPMENT_PREFIXES = {"ac", "dc", "ip", "version", "ver", "model", "type", "kpa", "mpa", "led", "step", "rpm", "hz", "kw", "bar", "psi"}
 
 # Korean device names (ISS-194). The words before the kind are part of the name, glued or spaced alike:
 # '급수펌프 2호기' = '급수 펌프 2호기', '보조 급수 펌프 2호기' = '보조급수펌프 2호기', and '진공펌프 2호기' is
