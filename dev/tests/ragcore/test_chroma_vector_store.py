@@ -79,6 +79,10 @@ class MemoryClient:
 
 
 def test_get_texts_contract_without_chromadb():
+    import inspect
+    from ondevice_rag.ragcore.ports.vector_store import VectorStore
+    assert (list(inspect.signature(ChromaVectorStore.get_texts).parameters)
+            == list(inspect.signature(VectorStore.get_texts).parameters))
     store = ChromaVectorStore("unused", client=MemoryClient())
     store.add_chunks(records(), np.eye(3), "chunks_one")
     assert store.get_texts(["1", "missing", "1", "2"], "chunks_one") == {"1": "text 1", "2": "text 2"}
