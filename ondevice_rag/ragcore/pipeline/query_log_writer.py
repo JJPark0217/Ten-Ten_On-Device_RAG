@@ -8,6 +8,7 @@ import json
 import logging
 import math
 
+from ondevice_rag.ragcore.domain.objects import ConfidenceAssessment
 from ondevice_rag.ragcore.verification.key_fact_extractor import is_no_answer
 
 logger = logging.getLogger(__name__)
@@ -41,8 +42,9 @@ class QueryLogWriter:
         self.folder = base / "logs"
 
     def build_record(self, ctx) -> dict:
+        # Without a first-pass assessment, keep the same keys as ConfidenceAssessment (all None).
         confidence = _jsonable(ctx.confidence) if ctx.confidence is not None else {
-            key: None for key in ("s1", "mean_s", "ec", "sq", "score", "level")
+            field.name: None for field in fields(ConfidenceAssessment)
         }
         confidence["second_score"] = getattr(ctx, "second_score", None)
         risk = _jsonable(ctx.risk)
