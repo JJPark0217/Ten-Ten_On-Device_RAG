@@ -70,13 +70,13 @@ class EvidencePromptBuilder:
         selected = []
 
         def combined_text():
-            return self.SYSTEM_PROMPT + "\\n" + "".join(parts) + end
+            return self.SYSTEM_PROMPT + "\n" + "".join(parts) + end
 
         if self._count(combined_text(), token_counter) + reserve > self.n_ctx:
             raise ValueError("Question exceeds the token budget")
         for hit in evidence:
             i = len(selected) + 1
-            part = f"[{i}] {hit.doc_name} v{hit.version} p.{hit.page} §{hit.section}\\n{hit.text}\\n"
+            part = f"[{i}] {hit.doc_name} v{hit.version} p.{hit.page} §{hit.section}\n{hit.text}\n"
             if self._count(combined_text() + part, token_counter) + reserve > self.n_ctx:
                 break
             parts.append(part)
