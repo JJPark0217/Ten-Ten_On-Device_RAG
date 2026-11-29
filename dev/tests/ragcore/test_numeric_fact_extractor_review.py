@@ -137,11 +137,27 @@ def test_numeric_context_regressions(text,expected):
     assert [(f.value,f.context) for f in facts] == expected
 
 
-def test_trailing_state_after_last_value_is_known_limit():
-    # 알려진 한계: 값 뒤에 상태를 쓰는 문장('100 kPa 경보 150 kPa 정지')은 '경보'가 150으로 가고
-    # 마지막 '정지'는 어느 값에도 붙지 않는다. 앞 문장 꼴('경보 150 kPa')을 우선했다.
-    facts = NumericFactExtractor().extract_facts('압력 100 kPa 경보 150 kPa 정지', ('압력',))
-    assert [(f.value, f.context) for f in facts] == [(100, '운전값'), (150, '경보값')]
+@pytest.mark.parametrize('text,expected', [
+    ('압력 100 kPa 경보 150 kPa 정지', [(100, '경보값'), (150, '경보값')]),
+    ('온도 80 °C 경보 90 °C 트립', [(80, '경보값'), (90, '경보값')]),
+    ('압력 100 kPa 정상 150 kPa 경보', [(100, '운전값'), (150, '경보값')]),
+])
+def test_states_written_after_values_do_not_move(text, expected):
+    # 마지막 값 뒤에도 상태 낱말이 있으면 값 뒤에 상태를 쓰는 문장이라 옮기지 않는다.
+    # 옮기면 앞 값이 운전값이 되어 다른 문서의 정상값과 거짓 충돌이 난다(#125 검토).
+    # 알려진 한계: '정지'·'트립'은 어느 값에도 붙지 않고 뒤 값은 앞 상태를 이어받는다(5c9fca9와 같은 결과).
+    facts = NumericFactExtractor().extract_facts(text, ('압력', '온도'))
+    assert [(f.value, f.context) for f in facts] == expected
+
+
+@pytest.mark.parametrize('word,context', [('시험', '시험값'), ('기동', '기동값'), ('설계', '설계값')])
+def test_rule_v4_state_groups_also_move(word, context):
+    # 박아 둔 묶음 목록이 아니라 규칙 묶음의 상태 묶음 전체(위치·범위·허용값 제외)를 본다.
+    from ondevice_rag.ragcore.analysis.rule_loader import load_rules
+    from pathlib import Path
+    groups = load_rules(Path(__file__).resolve().parents[3] / 'rules' / 'v4.json')['numeric_qualifier_groups']
+    facts = NumericFactExtractor(qualifier_groups=groups).extract_facts(f'압력 100 kPa {word} 150 kPa', ('압력',))
+    assert [(f.value, f.context) for f in facts] == [(100, '운전값'), (150, context)]
 
 
 @pytest.mark.parametrize('word', ['alarm', 'ALARM', 'Alarm'])
