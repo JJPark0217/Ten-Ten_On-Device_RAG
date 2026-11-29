@@ -216,6 +216,9 @@ def test_devices_page_exposes_token_reset_action_for_active_devices(admin):
     assert "requestAdminPassword()" in text
 
 
-def test_upload_page_prefers_typed_failure_reason_over_generic_result(admin):
+def test_upload_page_prefers_server_result_over_reason_code_message(admin):
+    # 서버의 result는 늘 사용자용 한국어 문구다. 사유 코드 문구를 먼저 쓰면 처리 중인 중복
+    # ('이미 등록 처리 중인 문서입니다.')도 '이미 등록된 문서입니다.'로 보인다(ISS-168).
     text = _page(admin, "/admin/upload", "문서 등록")
-    assert 'failureMessages[file.reason]||file.result||""' in text
+    assert 'file.result||failureMessages[file.reason]||""' in text
+    assert 'failureMessages[file.reason]||file.result' not in text

@@ -47,7 +47,7 @@ async function poll(id){
  (b.files||[]).forEach(file=>{
   const item=document.createElement("div");item.className="progress-item";
   const label=document.createElement("strong");label.textContent=file.file_name+" — "+file.status;
-  const reason=document.createElement("span");reason.className="muted";reason.textContent=failureMessages[file.reason]||file.result||"";
+  const reason=document.createElement("span");reason.className="muted";reason.textContent=file.result||failureMessages[file.reason]||"";
   const progress=document.createElement("progress");progress.max=100;progress.value=Number(file.progress_percent)||0;
   item.append(label,reason,progress);list.append(item);
  });
