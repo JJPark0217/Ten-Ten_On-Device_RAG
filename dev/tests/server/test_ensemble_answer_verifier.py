@@ -272,3 +272,18 @@ def test_시그니처를_못_읽는_보조_모델에도_지시문을_합쳐_전�
     verifier.check(_ctx(), _primary(system_prompt="시스템 지침"))
     verifier.close()
     assert engine.generate.calls == [("[시스템] 시스템 지침\n프롬프트", {})]
+
+
+def test_보조_결과에는_실제로_보낸_프롬프트를_남긴다():
+    class ChatAware:
+        model_id = "chat-aware"
+
+        def generate(self, prompt, options, *, system_prompt=None):
+            return LlmOutput(GOOD, None, 1.0)
+
+    primary = _primary(system_prompt="시스템 지침")
+    output = LlmOutput(GOOD, None, 1.0)
+    joined = EnsembleAnswerVerifier._to_answer(output, Fake("plain"), primary)
+    split = EnsembleAnswerVerifier._to_answer(output, ChatAware(), primary)
+    assert (joined.prompt, joined.system_prompt) == ("[시스템] 시스템 지침\n프롬프트", None)
+    assert (split.prompt, split.system_prompt) == ("프롬프트", "시스템 지침")

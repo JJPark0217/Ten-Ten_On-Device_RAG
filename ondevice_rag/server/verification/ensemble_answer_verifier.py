@@ -52,17 +52,30 @@ class EnsembleAnswerVerifier:
         )
 
     @staticmethod
+    def _prompt_for(engine, prompt, system_prompt):
+        """(prompt, system_prompt) actually sent to this engine.
+
+        An engine without a separate system message gets the instructions joined in front,
+        in the same shape as the one-block prompt (ISS-014).
+        """
+        if system_prompt is not None and not AnswerGenerator.takes_system_prompt(engine):
+            return EvidencePromptBuilder.join_system_prompt(system_prompt, prompt), None
+        return prompt, system_prompt
+
+    @staticmethod
     def _to_answer(output: LlmOutput, engine: object, primary: GeneratedAnswer) -> GeneratedAnswer:
+        # Record the prompt this engine actually received.
+        prompt, system_prompt = EnsembleAnswerVerifier._prompt_for(engine, primary.prompt, primary.system_prompt)
         return GeneratedAnswer(
             text=output.text,
             sources=primary.sources,
             mode=primary.mode,
             k=primary.k,
             model_id=str(getattr(engine, "model_id", "unknown")),
-            prompt=primary.prompt,
+            prompt=prompt,
             token_logprobs=tuple(output.token_logprobs) if output.token_logprobs is not None else None,
             seed=primary.seed,
-            system_prompt=primary.system_prompt,
+            system_prompt=system_prompt,
             truncated=output.truncated,
         )
 
@@ -72,10 +85,7 @@ class EnsembleAnswerVerifier:
             raise GenerationCancelled("Query cancelled")
         generate = engine.generate
         kwargs = {}
-        if system_prompt is not None and not AnswerGenerator.takes_system_prompt(engine):
-            # Keep the instructions for an engine without a separate system message.
-            prompt = EvidencePromptBuilder.join_system_prompt(system_prompt, prompt)
-            system_prompt = None
+        prompt, system_prompt = EnsembleAnswerVerifier._prompt_for(engine, prompt, system_prompt)
         try:
             parameters = inspect.signature(generate).parameters
             accepts_kwargs = any(

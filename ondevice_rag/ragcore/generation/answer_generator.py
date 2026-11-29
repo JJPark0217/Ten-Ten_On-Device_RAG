@@ -43,14 +43,7 @@ class AnswerGenerator:
         counter = getattr(engine, "count_tokens", None)
         if not callable(counter):
             counter = None
-        try:
-            parameters = inspect.signature(engine.generate).parameters
-            supports_system_prompt = (
-                "system_prompt" in parameters
-                or any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
-            )
-        except (TypeError, ValueError):
-            supports_system_prompt = False
+        supports_system_prompt = self.takes_system_prompt(engine)
 
         system_prompt = None
         if supports_system_prompt and callable(getattr(self.prompt_builder, "build_chat_with_evidence", None)):
