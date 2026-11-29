@@ -5,7 +5,8 @@
 *    예: conn.execute("PRAGMA journal_mode = WAL")
 */
 
-PRAGMA user_version = 1; -- server schema version; increment when a migration is added
+-- Increment this value when a server schema migration is introduced.
+PRAGMA user_version = 1;
 
 PRAGMA foreign_keys = ON; -- 참고: initialize_database가 스크립트를 트랜잭션 안에서 실행하므로 이 줄은 효과가 없다. FK 검사는 연결마다 켜야 하며 connect_database가 켠다
 
