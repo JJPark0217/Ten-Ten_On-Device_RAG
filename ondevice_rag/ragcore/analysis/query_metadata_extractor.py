@@ -14,7 +14,7 @@ _KOREAN_EQUIPMENT_ID = re.compile(
     r"\d+\s*(?:호기|호|번)\s*(?:펌프|모터|압축기|밸브)"
 )
 # These prefixes describe voltage, ingress protection or a version, not a device ID.
-_NON_EQUIPMENT_PREFIXES = {"ac", "dc", "ip", "version", "ver", "model", "type"}
+_NON_EQUIPMENT_PREFIXES = {"ac", "dc", "ip", "version", "ver", "model", "type", "kpa", "mpa", "led", "step", 'rpm', 'hz', 'kw', 'bar', 'psi'}
 
 
 class QueryMetadataExtractor:
