@@ -148,6 +148,20 @@ class QueryJobStatus(_StrEnum):
     FAILED = "FAILED"
 
 
+class QueryJobFailReason(_StrEnum):
+    """내부망 질의 작업이 FAILED가 된 원인 (8.2절 GET /queries/{job_id}의 fail_reason, ISS-147 ③).
+
+    단말기는 ERROR·TIMEOUT이면 같은 질문을 단말기에서 처리하고, ACCESS_LEVEL_LOWERED이거나 원인이 없거나(옛 서버)
+    모르는 값이면 처리 실패를 그대로 보인다. 등급이 낮아진 단말기가 동기화 전의 상위 등급 문서로 답하지 않게 하려는 것이다.
+    """
+
+    # 조회 때 단말기의 현재 등급이 검색 등급보다 낮음(NFR-12). 실패한 작업은 서버가 기록한 반영 등급이 현재 등급보다
+    # 높을 때(반영 대기)도 이 원인이다
+    ACCESS_LEVEL_LOWERED = "ACCESS_LEVEL_LOWERED"
+    TIMEOUT = "TIMEOUT"                             # 작업 마감(job_timeout_s)이 지남
+    ERROR = "ERROR"                                 # 실행 중 예외, 또는 파이프라인이 처리 실패 결과를 냄
+
+
 class DocStatus(_StrEnum):
     """문서 상태 (7.2절 documents.status)."""
 

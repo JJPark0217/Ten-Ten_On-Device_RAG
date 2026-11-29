@@ -12,6 +12,7 @@ from ondevice_rag.ragcore.domain.enums import (
     FinalProcessingMode,
     OperatingMode,
     ProcessedBy,
+    QueryJobFailReason,
     QueryJobStatus,
     QueryStatus,
 )
@@ -99,6 +100,12 @@ def _finish(board, job_id, runner):
     runner.gate.set()
     assert _wait_until(lambda: board.status(job_id, A).status is not QueryJobStatus.RUNNING)
     return board.status(job_id, A)
+
+
+def _wait_finished(board, job_id, requester):
+    """requester로 조회하며 작업이 끝나기를 기다린다(조회마다 등급 재확인이 requester로 돈다)."""
+    assert _wait_until(lambda: board.status(job_id, requester).status is not QueryJobStatus.RUNNING)
+    return board.status(job_id, requester)
 
 
 @pytest.fixture
@@ -256,13 +263,15 @@ def test_failed_result_marks_job_failed(boards):
     view = _finish(board, job_id, runner)
     assert view.status is QueryJobStatus.FAILED
     assert view.result.status is QueryStatus.FAILED
+    assert view.fail_reason is QueryJobFailReason.ERROR      # 파이프라인이 낸 처리 실패(ISS-147 ③)
 
 
 def test_abstained_result_is_done(boards):
     runner = GatedRunner(result=_result(QueryStatus.ABSTAINED))
     board = boards(runner)
     job_id = board.submit(_device(), "질문")
-    assert _finish(board, job_id, runner).status is QueryJobStatus.DONE
+    view = _finish(board, job_id, runner)
+    assert view.status is QueryJobStatus.DONE and view.fail_reason is None
 
 
 def test_runner_exception_becomes_failed_result_and_is_logged(boards, caplog):
@@ -276,6 +285,7 @@ def test_runner_exception_becomes_failed_result_and_is_logged(boards, caplog):
     assert r.status is QueryStatus.FAILED and r.processing_mode is FinalProcessingMode.ERROR
     assert r.processed_by is ProcessedBy.SERVER and r.operating_mode is OperatingMode.INTERNAL
     assert r.query_id.startswith("srv-") and r.db_version == 0
+    assert view.fail_reason is QueryJobFailReason.ERROR
     assert any(job_id in rec.getMessage() and rec.exc_info for rec in caplog.records)
 
 
@@ -285,6 +295,7 @@ def test_runner_returning_wrong_type_is_failed(boards):
     job_id = board.submit(_device(), "질문")
     view = _finish(board, job_id, runner)
     assert view.status is QueryJobStatus.FAILED and view.result.status is QueryStatus.FAILED
+    assert view.fail_reason is QueryJobFailReason.ERROR
 
 
 def test_failed_result_helper():
@@ -557,10 +568,71 @@ def test_lowered_level_turns_done_job_into_failure(boards, caplog, current):
     _finish(board, job_id, runner)
     with caplog.at_level(logging.WARNING, logger="ondevice_rag.server.query.query_job_board"):
         view = board.status(job_id, _device(level=current))
+        board.status(job_id, _device(level=current))                    # 다시 조회해도 한 번만 바꾸고 알린다
     assert view.status is QueryJobStatus.FAILED
     assert view.result.status is QueryStatus.FAILED and view.result.answer is None
-    assert any("권한 등급" in r.getMessage() for r in caplog.records)
-    assert board.status(job_id, A).status is QueryJobStatus.FAILED     # 등급이 돌아와도 결과는 이미 버렸다
+    assert view.fail_reason is QueryJobFailReason.ACCESS_LEVEL_LOWERED
+    assert sum("권한 등급" in r.getMessage() for r in caplog.records) == 1
+    again = board.status(job_id, A)                                    # 등급이 돌아와도 결과는 이미 버렸다
+    assert again.status is QueryJobStatus.FAILED and again.fail_reason is QueryJobFailReason.ACCESS_LEVEL_LOWERED
+
+
+def test_lowered_level_relabels_job_that_already_failed(boards):
+    # ISS-147 ③: ERROR로 실패한 작업이라도 등급이 낮아진 것을 알면 원인을 바꾼다. ERROR 그대로면 단말기가 같은 질문을
+    # 단말기 문서로 답하는데, 등급이 낮아진 단말기에는 동기화 전의 상위 등급 문서가 남아 있을 수 있다
+    runner = GatedRunner(raise_exc=RuntimeError("ollama down"))
+    board = boards(runner)
+    job_id = board.submit(_device(level=2), "질문")
+    failed = _finish(board, job_id, runner)
+    assert failed.fail_reason is QueryJobFailReason.ERROR
+    view = board.status(job_id, _device(level=1))
+    assert view.status is QueryJobStatus.FAILED and view.fail_reason is QueryJobFailReason.ACCESS_LEVEL_LOWERED
+    assert view.result is failed.result                       # 원인만 바꾸고 처리 실패 결과는 그대로 둔다
+    again = board.status(job_id, _device(level=1))
+    assert again.result is failed.result and again.fail_reason is QueryJobFailReason.ACCESS_LEVEL_LOWERED
+
+
+def _identity(current, applied, device_id="dev-a"):
+    """DeviceIdentity처럼 서버가 기록한 반영 등급(applied_level)도 가진 단말기."""
+    return SimpleNamespace(device_id=device_id, access_level=current, applied_level=applied)
+
+
+@pytest.mark.parametrize("applied, reason", [
+    (2, QueryJobFailReason.ACCESS_LEVEL_LOWERED),   # 반영 대기: 등급을 1로 내렸는데 단말기는 아직 2로 동기화돼 있다
+    (1, QueryJobFailReason.ERROR),                  # 반영을 마쳤다
+    (None, QueryJobFailReason.ERROR),               # 동기화 전(단말기에 문서가 없다)
+    (2.0, QueryJobFailReason.ERROR),                # 정수가 아닌 값은 등급으로 보지 않는다
+])
+def test_failed_job_of_device_with_pending_downgrade_is_level_lowered(boards, applied, reason):
+    # ISS-147 ③: 질문하기 전에 이미 등급이 내려갔으면 작업의 검색 등급도 낮은 값이라 위 비교로는 모른다. 단말기가
+    # 동기화를 마치기 전(반영 대기)이면 단말기에 상위 등급 문서가 남아 있으므로, 실패를 단말기에 넘기지 않게 원인을 바꾼다
+    runner = GatedRunner(raise_exc=RuntimeError("ollama down"))
+    board = boards(runner)
+    job_id = board.submit(_identity(1, applied), "질문")
+    runner.gate.set()
+    view = _wait_finished(board, job_id, _identity(1, applied))
+    assert view.status is QueryJobStatus.FAILED and view.fail_reason is reason
+
+
+def test_pending_downgrade_is_judged_by_poll_time_record(boards):
+    # 질문 도중 단말기가 하향 동기화를 마쳤으면(조회 때 반영 등급 = 현재 등급) 단말기에 상위 등급 문서가 없다.
+    # 제출 때 신원이 아니라 조회한 단말기의 지금 기록으로 판단해 ERROR로 둔다(단말기가 같은 질문을 대신 답한다)
+    runner = GatedRunner(raise_exc=RuntimeError("ollama down"))
+    board = boards(runner)
+    job_id = board.submit(_identity(1, 2), "질문")
+    runner.gate.set()
+    view = _wait_finished(board, job_id, _identity(1, 1))
+    assert view.status is QueryJobStatus.FAILED and view.fail_reason is QueryJobFailReason.ERROR
+
+
+def test_done_job_of_device_with_pending_downgrade_keeps_result(boards):
+    # 서버가 현재 등급(1)으로 검색해 답한 결과는 반영 대기여도 그대로 준다(단말기가 직접 답하는 것이 아니다)
+    runner = GatedRunner()
+    board = boards(runner)
+    job_id = board.submit(_identity(1, 2), "질문")
+    runner.gate.set()
+    view = _wait_finished(board, job_id, _identity(1, 2))
+    assert view.status is QueryJobStatus.DONE and view.result is runner.result and view.fail_reason is None
 
 
 @pytest.mark.parametrize("current", [2, 3])
@@ -579,7 +651,8 @@ def test_lowered_level_while_running_stops_job_and_discards_late_result(boards):
     job_id = board.submit(_device(level=3), "질문")
     assert runner.started.wait(WAIT_S)
     future = board._jobs[job_id].future
-    assert board.status(job_id, _device(level=1)).status is QueryJobStatus.FAILED
+    lowered = board.status(job_id, _device(level=1))
+    assert lowered.status is QueryJobStatus.FAILED and lowered.fail_reason is QueryJobFailReason.ACCESS_LEVEL_LOWERED
     assert runner.calls[0][3]() is True            # 실행 중인 작업에 중단을 요청했다
     runner.gate.set()
     future.result(timeout=WAIT_S)
@@ -620,6 +693,7 @@ def test_job_past_deadline_fails_and_late_result_is_discarded(boards, caplog):
     with caplog.at_level(logging.WARNING, logger="ondevice_rag.server.query.query_job_board"):
         view = board.status(job_id, A)
     assert view.status is QueryJobStatus.FAILED and view.result.status is QueryStatus.FAILED
+    assert view.fail_reason is QueryJobFailReason.TIMEOUT
     assert any("60초" in r.getMessage() for r in caplog.records)
     assert runner.calls[0][3]() is True
     runner.gate.set()

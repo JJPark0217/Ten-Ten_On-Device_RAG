@@ -21,7 +21,8 @@ GPU 서버에서도 앙상블까지 최악 약 26초가 걸려 단말기 API의 
     이미 실행 중인 작업은 cancel_requested로 중단을 요청한 뒤 결과를 버린다.
 - 권한 재확인 (NFR-12, 설계 5.7·5.8과 같은 원칙)
     작업은 제출할 때의 access_level로 검색한다. 조회할 때 단말기의 현재 등급이 그보다 낮으면(관리자가 등급을
-    내림) 결과를 주지 않고 작업을 처리 실패로 바꾼다.
+    내림) 결과를 주지 않고 작업을 처리 실패로 바꾼다. 이미 실패한 작업은 결과를 그대로 두고 실패 원인만 권한 등급
+    하락으로 바꾸며, 서버가 기록한 반영 등급이 현재 등급보다 높을 때(반영 대기)도 그렇게 한다(ISS-147 ③).
 - 작업 마감 (job_timeout_s, 기본 60초)
     제출 뒤 마감까지 끝나지 않은 작업(풀에서 기다리는 것 포함)은 중단을 요청하고 처리 실패로 바꾼다.
     늦게 온 결과는 버린다. 단말기는 30초에 취소하므로 보통은 그 전에 지워지고, 단말기가 꺼진 경우의 정리용이다.
@@ -36,6 +37,16 @@ GPU 서버에서도 앙상블까지 최악 약 26초가 걸려 단말기 API의 
     DONE     결과가 ANSWERED·ABSTAINED
     FAILED   결과가 FAILED. 실행기가 예외를 올렸거나, 마감이 지났거나, 등급이 낮아졌으면 처리 실패 결과
              (최종 모드 ERROR)를 만들어 담는다 (QueryJobResponse: FAILED는 status=FAILED 결과를 담는다)
+
+실패 원인(QueryJobFailReason, FAILED일 때만, ISS-147 ③):
+    ERROR                 실행기가 예외를 올렸거나 파이프라인이 처리 실패 결과를 냄(Ollama 꺼짐 등)
+    TIMEOUT               작업 마감이 지남
+    ACCESS_LEVEL_LOWERED  조회 때 단말기의 현재 등급이 검색 등급보다 낮음. 실패한 작업은 서버가 기록한 단말기의
+                          반영 등급(applied_level)이 현재 등급보다 높아도(관리자가 등급을 내렸는데 단말기가 아직 동기화를
+                          마치지 않음, 12장 33번) 이 원인으로 바꾼다. 이미 다른 원인으로 실패한 작업도 마찬가지다
+    단말기는 ERROR·TIMEOUT에서만 같은 질문을 단말기에서 처리하므로(429·5xx를 받았을 때와 같다, ISS-149), 등급 하락을
+    알면 이 원인으로 바꾸는 쪽이 안전하다. 단말기에 동기화 전의 상위 등급 문서가 남아 있을 수 있어서다.
+    TIMEOUT은 단말기 대기(30초)가 작업 마감(60초)보다 짧은 기본값에서는 거의 닿지 않는다(단말기가 먼저 시간 초과로 전환한다).
 
 작업판은 프로세스 메모리에 있으므로 Uvicorn 워커는 1개로 둔다(설계 2.3절, R-01).
 풀 스레드는 데몬이 아니어서, 파이프라인이 cancel_requested를 보지 않으면 서버 종료가 실행 중인 작업이 끝날
@@ -56,6 +67,7 @@ from ondevice_rag.ragcore.domain.enums import (
     FinalProcessingMode,
     OperatingMode,
     ProcessedBy,
+    QueryJobFailReason,
     QueryJobStatus,
     QueryStatus,
 )
@@ -92,7 +104,8 @@ class TooManyQueries(Exception):
 
 
 class QueryDevice(Protocol):
-    """작업을 낸(또는 조회하는) 단말기. DeviceTokenVerifier(S-28)가 돌려주는 DeviceIdentity가 이 두 속성을 가진다."""
+    """작업을 낸(또는 조회하는) 단말기. DeviceTokenVerifier(S-28)가 돌려주는 DeviceIdentity가 이 두 속성을 가진다.
+    DeviceIdentity의 applied_level(서버가 기록한 반영 등급)도 있으면 읽는다(없으면 반영 대기를 모르는 것으로 본다)."""
 
     device_id: str
     access_level: int | None
@@ -113,6 +126,7 @@ class QueryJobView:
     status: QueryJobStatus
     stage: str | None
     result: QueryResult | None
+    fail_reason: QueryJobFailReason | None = None   # FAILED일 때만(ISS-147 ③)
 
 
 @dataclass
@@ -127,6 +141,7 @@ class _Job:
     status: QueryJobStatus = QueryJobStatus.RUNNING
     stage: str | None = None
     result: QueryResult | None = None
+    fail_reason: QueryJobFailReason | None = None
     finished_at: float | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     future: Future | None = None
@@ -162,6 +177,20 @@ def _device_id(device: Any) -> str:
     if not isinstance(device_id, str) or not device_id:
         raise ValueError("단말기 정보에 device_id가 없습니다")   # 단말기 정보 전체(토큰 해시 포함)를 메시지에 넣지 않는다
     return device_id
+
+
+def _downgrade_pending(device: Any) -> bool:
+    """서버가 기록한 단말기의 반영 등급(applied_level, 동기화 완료 보고 S-27)이 현재 등급보다 높은지.
+
+    높으면 관리자가 등급을 내렸는데 단말기가 아직 동기화를 마치지 않은 '반영 대기'다(12장 33번, device_registry_service).
+    단말기에는 상위 등급 문서가 남아 있을 수 있다. 값이 없거나(동기화 전) 정수가 아니면 거짓이다. 보고가 유실돼
+    반영 등급이 높게 남으면 참으로 틀리는데, 그러면 단말기가 직접 답하지 않는 안전한 쪽이다.
+    알려진 한계: 서버 기록이 None이면(첫 완료 보고 유실, 서버 DB를 새로 만든 뒤 재등록 등) 반영 대기로 보지 않는다.
+    """
+    applied = getattr(device, "applied_level", None)
+    current = getattr(device, "access_level", None)
+    levels = (applied, current)
+    return all(isinstance(v, int) and not isinstance(v, bool) for v in levels) and applied > current
 
 
 def _level_allows(current: Any, needed: int | None) -> bool:
@@ -241,19 +270,29 @@ class QueryJobBoard:
     def status(self, job_id: str, requester: QueryDevice) -> QueryJobView | None:
         """진행 단계와 결과(S-30). 없거나 보관 시간이 지났거나 다른 단말기의 작업이면 None.
 
-        요청한 단말기의 현재 등급이 검색 등급보다 낮으면 작업을 처리 실패로 바꾸고 결과를 주지 않는다.
+        요청한 단말기의 현재 등급이 검색 등급보다 낮으면 작업을 처리 실패로 바꾸고 결과를 주지 않는다. 이미 실패한
+        작업은 등급이 낮아졌거나 반영 대기(applied_level > access_level)면 실패 원인만 ACCESS_LEVEL_LOWERED로 바꾼다.
         """
         with self._lock:
             self._expire()
             job = self._owned(job_id, requester)
             if job is None:
                 return None
-            if job.status is not QueryJobStatus.FAILED and \
-                    not _level_allows(getattr(requester, "access_level", None), job.access_level):
-                logger.warning("작업 %s: 단말기 %s의 권한 등급이 낮아져 결과를 버립니다", job.job_id, job.device_id)
-                self._fail(job)
-                self._drop_queued(job)
-            return QueryJobView(job.job_id, job.status, job.stage, job.result)
+            if job.fail_reason is not QueryJobFailReason.ACCESS_LEVEL_LOWERED:
+                lowered = not _level_allows(getattr(requester, "access_level", None), job.access_level)
+                failed = job.status is QueryJobStatus.FAILED
+                if failed and (lowered or _downgrade_pending(requester)):
+                    # 다른 원인(ERROR 등)으로 실패한 작업의 원인을 바꾼다. 그대로 두면 단말기가 같은 질문을 단말기 문서로
+                    # 답하는데, 등급이 낮아진 단말기에는 동기화 전의 상위 등급 문서가 남아 있을 수 있다(ISS-147 ③).
+                    # 결과(처리 실패)는 그대로 둔다
+                    logger.warning("작업 %s: 단말기 %s의 권한 등급이 낮아져 실패 원인을 권한 등급 하락으로 바꿉니다",
+                                   job.job_id, job.device_id)
+                    job.fail_reason = QueryJobFailReason.ACCESS_LEVEL_LOWERED
+                elif lowered:
+                    logger.warning("작업 %s: 단말기 %s의 권한 등급이 낮아져 결과를 버립니다", job.job_id, job.device_id)
+                    self._fail(job, QueryJobFailReason.ACCESS_LEVEL_LOWERED)
+                    self._drop_queued(job)
+            return QueryJobView(job.job_id, job.status, job.stage, job.result, job.fail_reason)
 
     def cancel(self, job_id: str, requester: QueryDevice) -> bool:
         """작업을 취소하고 지운다(S-30). 없거나 다른 단말기의 작업이면 False.
@@ -317,7 +356,10 @@ class QueryJobBoard:
             if job.cancel_event.is_set() or self._jobs.get(job.job_id) is not job:
                 return                 # 취소·마감·등급 변경으로 끝난 작업의 결과는 버린다
             job.result = result
-            job.status = QueryJobStatus.FAILED if result.status is QueryStatus.FAILED else QueryJobStatus.DONE
+            if result.status is QueryStatus.FAILED:
+                job.status, job.fail_reason = QueryJobStatus.FAILED, QueryJobFailReason.ERROR
+            else:
+                job.status = QueryJobStatus.DONE
             job.finished_at = self._clock()
 
     def _set_stage(self, job: _Job, stage: str) -> None:
@@ -337,10 +379,11 @@ class QueryJobBoard:
             return None
         return job
 
-    def _fail(self, job: _Job) -> None:
+    def _fail(self, job: _Job, reason: QueryJobFailReason) -> None:
         """진행 중이거나 끝난 작업을 처리 실패로 바꾼다. 실행 중이면 중단을 요청하고 늦게 온 결과는 버린다."""
         job.cancel_event.set()
         job.status = QueryJobStatus.FAILED
+        job.fail_reason = reason
         job.result = failed_result()
         if job.finished_at is None:
             job.finished_at = self._clock()
@@ -381,7 +424,7 @@ class QueryJobBoard:
             if job.finished_at is None:
                 if now - job.submitted_at >= self._job_timeout:
                     logger.warning("작업 %s: %g초 안에 끝나지 않아 처리 실패로 바꿉니다", job.job_id, self._job_timeout)
-                    self._fail(job)
+                    self._fail(job, QueryJobFailReason.TIMEOUT)
                     self._drop_queued(job)
             elif now - job.finished_at >= self._ttl:
                 self._forget(job)

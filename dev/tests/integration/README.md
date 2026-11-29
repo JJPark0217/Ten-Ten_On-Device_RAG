@@ -15,7 +15,7 @@ python -m pytest dev/tests/integration -q
 | `device_harness.py` | 단말기 하네스. `Device`(연결 확인 부품)와 `DeviceQueryStack`(질의 부품: `AdaptiveRuntimeController`·`LocalIndexSwitcher`·`RuleAwarePipeline`→`QueryPipeline`·오프라인 이력·요약 로그·`DeviceQueryCoordinator`), 가짜 모델(`FakeEmbedder`·`FakeStore`·`GatedEngine`: `block()`하면 생성이 `release()`까지 멈춘다), 서버·단말기 한 쌍을 만드는 `World` |
 | `conftest.py` | `make_world` fixture. 시험이 끝나면 막힌 가짜 sLLM을 모두 풀고 단말기·서버를 닫는다(풀지 않으면 작업판 스레드가 남아 pytest가 끝나지 않는다) |
 | `test_query_roundtrip_integration.py` | 내부망 질의 왕복(FR-20): 서버 답변·이력 없음, 진행 단계, 권한 경계(M5: 등급 밖 chunk가 결과·출처에 없고 `dropped_by_permission`이 로그에 남음), 보류, 승인 전·사용 중지(403), 같은 `client_query_id` 재제출과 새 질문의 이전 작업 취소, 사용자 취소 |
-| `test_query_switch_integration.py` | 처리 중 오프라인 전환(NFR-15, M11): 서버 꺼짐·질의 기능 미조립 503·429·조회 중 404·토큰 거절 401·제한 시간 초과(서버 작업 취소)는 같은 질문을 단말기가 답하고 처리 로그에 `OFFLINE`·`switched_to_offline=true`, `offline_history` PENDING, 전환 안내가 남는다. 서버가 답한 4xx는 전환하지 않고, 오프라인 고정·끊김 판정 뒤는 처음부터 오프라인이라 `switched_to_offline=false`다 |
+| `test_query_switch_integration.py` | 처리 중 오프라인 전환(NFR-15, M11): 서버 꺼짐·질의 기능 미조립 503·429·조회 중 404·토큰 거절 401·제한 시간 초과(서버 작업 취소)는 같은 질문을 단말기가 답하고 처리 로그에 `OFFLINE`·`switched_to_offline=true`, `offline_history` PENDING, 전환 안내가 남는다. 서버가 답한 4xx는 전환하지 않고, 오프라인 고정·끊김 판정 뒤는 처음부터 오프라인이라 `switched_to_offline=false`다. 서버 작업이 처리 실패(ERROR)로 끝나도 단말기가 답하고(S10), 하향 반영 대기 단말기는 그 실패를 그대로 보인다(S11, ISS-147 ③) |
 | `test_crash_recovery_e4.py` | E-13(무결성, 강제 종료 복구) 시험 자리. 아직 비어 있다 |
 
 - 서버는 가짜가 아니라 실제 라우트·서비스·DB다. 연결 확인 시험은 S-40이 채울 질의 파이프라인·chunk 저장소 없이 돈다. 질의 시험은 `create_app(query_pipeline=…)`에 실제 `QueryPipeline`(가짜 모델)을 넣는다. 모델이 가짜라서 "답이 맞다"가 아니라 경로·상태·로그가 맞다만 증명한다(정확도는 E1·E2).

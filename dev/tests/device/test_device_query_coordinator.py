@@ -639,9 +639,59 @@ def test_서버_작업이_실패로_끝나면_그_결과를_돌려준다(connect
     assert pipeline.calls == []
 
 
-@pytest.mark.parametrize("status", [QueryJobStatus.DONE, QueryJobStatus.FAILED])
-def test_끝났는데_결과가_없으면_처리_실패(connect, status, caplog):
-    server = FakeServer(polls=[QueryJobResponse(status=status, result=None)])
+def _failed_job(reason):
+    failed = server_body(status=QueryStatus.FAILED, processing_mode=FinalProcessingMode.ERROR, answer=None, sources=[])
+    return QueryJobResponse(status=QueryJobStatus.FAILED, result=failed, fail_reason=reason)
+
+
+@pytest.mark.parametrize("reason", ["ERROR", "TIMEOUT"])
+def test_서버_작업이_처리하지_못해_실패하면_같은_질문을_단말기에서_처리한다(connect, caplog, reason):
+    # ISS-147 ③: Ollama 꺼짐·파이프라인 예외(ERROR)나 작업 마감(TIMEOUT)이면 429·5xx와 같이 단말기에서 답한다
+    server = FakeServer(polls=[RUNNING, _failed_job(reason)])
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
+        result = c.ask("질문")
+    assert pipeline.calls[0][0] == "질문"
+    assert result.status is QueryStatus.ANSWERED
+    assert result.processed_by is ProcessedBy.DEVICE and result.operating_mode is OperatingMode.OFFLINE
+    assert progress.snapshot().notice == SERVER_UNAVAILABLE_NOTICE
+    assert history_rows(connect)[0]["switched_to_offline"] == 1      # 사후 검증 대상으로 남는다
+    assert server.cancelled == []                                      # 끝난 작업이라 취소하지 않는다
+    [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
+    assert record.levelno == logging.WARNING and reason in record.getMessage()
+
+
+@pytest.mark.parametrize("reason", ["ACCESS_LEVEL_LOWERED", None, "NEW_REASON"])
+def test_등급_하락이나_원인을_모르는_서버_실패는_단말기에서_답하지_않는다(connect, reason):
+    # 등급이 낮아진 단말기에는 동기화 전의 상위 등급 문서가 남아 있을 수 있다. 원인이 없으면(옛 서버) 등급 하락일 수도
+    # 있고, 모르는 원인도 안전한 쪽(처리 실패)으로 본다
+    server = FakeServer(polls=[_failed_job(reason)])
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    result = c.ask("질문")
+    assert result.status is QueryStatus.FAILED and result.processed_by is ProcessedBy.SERVER
+    assert pipeline.calls == [] and history_rows(connect) == []
+    assert progress.snapshot().notice is None
+
+
+def test_서버_실패를_받기_직전에_취소했으면_단말기에서_답하지_않는다(connect):
+    c = None
+
+    def cancel_on_poll(n):
+        c.cancel()                       # 조회하는 동안 '취소'를 눌렀다
+
+    server = FakeServer(polls=[_failed_job("ERROR")], on_poll=cancel_on_poll)
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    with pytest.raises(QueryCancelled):
+        c.ask("질문")
+    assert pipeline.calls == [] and history_rows(connect) == []
+
+
+@pytest.mark.parametrize("status, reason", [(QueryJobStatus.DONE, None), (QueryJobStatus.FAILED, None),
+                                            (QueryJobStatus.FAILED, "ERROR")])   # 원인이 ERROR여도 결과가 없으면 서버 결함
+def test_끝났는데_결과가_없으면_처리_실패(connect, status, reason, caplog):
+    server = FakeServer(polls=[QueryJobResponse(status=status, result=None, fail_reason=reason)])
     c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
     with caplog.at_level(logging.ERROR):
         result = c.ask("질문")
@@ -1047,6 +1097,7 @@ def test_실제_요약_로그_파일에_한_줄이_남는다(connect, tmp_path):
 
 @pytest.mark.parametrize("polls, submit_error", [
     ([QueryJobResponse(status=QueryJobStatus.DONE, result=None)], None),   # 서버 결함: 결과 없음
+    ([_failed_job("ERROR")], None),                                         # 서버 처리 실패 → 단말기(ISS-147 ③)
     ([ServerUnreachable("끊김")], None),                                    # 단말기로 전환
     ([ServerApiError(503, None, "미조립")], None),                          # 서버가 답할 수 없음 → 단말기
     ([RUNNING], ServerUnreachable("끊김")),                                  # 제출부터 끊김

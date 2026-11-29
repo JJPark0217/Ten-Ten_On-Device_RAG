@@ -697,7 +697,8 @@ def get_query_job(job_id: str, request: Request) -> Any:
     if view is None:
         return error_response(404, ErrorCode.NOT_FOUND, "질의 작업이 없거나 보관 시간이 지났습니다.")
     result = QueryResultBody.from_domain(view.result) if view.result is not None else None
-    return QueryJobResponse(status=view.status, stage=view.stage, result=result)
+    fail_reason = view.fail_reason.value if view.fail_reason is not None else None   # FAILED의 원인(ISS-147 ③)
+    return QueryJobResponse(status=view.status, stage=view.stage, result=result, fail_reason=fail_reason)
 
 
 @router.delete(api_paths.QUERY_JOB, status_code=204)

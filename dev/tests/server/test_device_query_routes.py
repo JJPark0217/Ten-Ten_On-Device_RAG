@@ -293,13 +293,13 @@ def test_running_job_shows_stage(env):
             break
         time.sleep(0.01)
     assert r.status_code == 200
-    assert r.json() == {"status": "RUNNING", "stage": "retrieve_1", "result": None}
+    assert r.json() == {"status": "RUNNING", "stage": "retrieve_1", "result": None, "fail_reason": None}
 
 
 def test_done_job_returns_result_in_8_2_format(env):
     job_id = _submit(env).json()["job_id"]
     body = _poll_until_finished(env, job_id)
-    assert body["status"] == "DONE"
+    assert body["status"] == "DONE" and body["fail_reason"] is None
     assert body["result"] == QueryResultBody.from_domain(env.runner.result).model_dump(mode="json")
     assert body["result"]["processed_by"] == "SERVER" and body["result"]["db_version"] == 57
     assert body["result"]["sources"][0]["chunk_id"] == "12-00034"
@@ -308,7 +308,7 @@ def test_done_job_returns_result_in_8_2_format(env):
 def test_failed_job(env):
     job_id = _submit(env, question="fail").json()["job_id"]
     body = _poll_until_finished(env, job_id)
-    assert body["status"] == "FAILED"
+    assert body["status"] == "FAILED" and body["fail_reason"] == "ERROR"      # 단말기가 같은 질문을 직접 답한다(ISS-147 ③)
     assert body["result"]["status"] == "FAILED" and body["result"]["processing_mode"] == "ERROR"
 
 
@@ -316,6 +316,7 @@ def test_crashed_job_is_failed_with_result(env):
     job_id = _submit(env, question="boom").json()["job_id"]
     body = _poll_until_finished(env, job_id)
     assert body["status"] == "FAILED" and body["result"]["status"] == "FAILED"
+    assert body["fail_reason"] == "ERROR"
 
 
 def test_abstained_result_body(env):
@@ -342,7 +343,7 @@ def test_lowered_level_gets_failed_instead_of_result(env):
     _poll_until_finished(env, job_id)
     env.verifier.devices["tok-a"] = SimpleNamespace(device_id="dev-a", access_level=1)
     body = env.client.get(api_paths.QUERY_JOB.format(job_id=job_id), headers=_auth()).json()
-    assert body["status"] == "FAILED"
+    assert body["status"] == "FAILED" and body["fail_reason"] == "ACCESS_LEVEL_LOWERED"   # 단말기는 직접 답하지 않는다
     assert body["result"]["status"] == "FAILED" and body["result"]["answer"] is None
     assert body["result"]["sources"] == []
 

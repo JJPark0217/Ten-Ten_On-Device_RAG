@@ -58,6 +58,14 @@ def test_query_result_example_roundtrip():
 def test_query_job_done_carries_result():
     job = QueryJobResponse.model_validate({"status": "DONE", "stage": None, "result": RESULT_EXAMPLE})
     assert job.result.query_id == "srv-20261017-0042"
+    assert job.fail_reason is None                     # 옛 서버 응답(원인 없음)도 읽는다
+
+
+@pytest.mark.parametrize("reason", ["ERROR", "TIMEOUT", "ACCESS_LEVEL_LOWERED", "LATER_REASON"])
+def test_query_job_fail_reason_is_read_as_text(reason):
+    # 서버가 원인을 더 늘려도 옛 단말기가 응답을 읽을 수 있게 문자열로 받는다(ISS-147 ③)
+    job = QueryJobResponse.model_validate({"status": "FAILED", "stage": None, "result": None, "fail_reason": reason})
+    assert job.fail_reason == reason
 
 
 def test_sync_plan_example():
