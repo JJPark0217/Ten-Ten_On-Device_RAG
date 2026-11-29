@@ -16,6 +16,8 @@ from ondevice_rag.ragcore.domain.objects import (
     LlmOutput,
     QueryContext,
 )
+from ondevice_rag.ragcore.generation.answer_generator import AnswerGenerator
+from ondevice_rag.ragcore.generation.evidence_prompt_builder import EvidencePromptBuilder
 from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
 
 
@@ -70,6 +72,10 @@ class EnsembleAnswerVerifier:
             raise GenerationCancelled("Query cancelled")
         generate = engine.generate
         kwargs = {}
+        if system_prompt is not None and not AnswerGenerator.takes_system_prompt(engine):
+            # Keep the instructions for an engine without a separate system message.
+            prompt = EvidencePromptBuilder.join_system_prompt(system_prompt, prompt)
+            system_prompt = None
         try:
             parameters = inspect.signature(generate).parameters
             accepts_kwargs = any(

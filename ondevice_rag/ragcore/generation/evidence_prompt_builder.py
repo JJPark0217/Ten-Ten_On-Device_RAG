@@ -5,11 +5,22 @@ import re
 
 
 class EvidencePromptBuilder:
-    SYSTEM_PROMPT = ("너는 장비 매뉴얼 안내 도우미다. 아래 근거에 있는 내용만으로 한국어로 답하라.\n"
+    SYSTEM_PROMPT = ("너는 장비 매뉴얼 안내 도우미다. 아래 [근거]에 있는 내용만으로 한국어로 답하라.\n"
                      "근거에 없으면 '제공된 문서에서 찾을 수 없습니다'라고 답하라.\n"
                      "수치와 단위는 근거대로 쓰고, 절차는 순서대로 번호를 붙여라. 각 문장 끝에 근거 번호 [n]을 붙여라.")
     USER_HEADER = "[근거]\n"
     HEADER = ("[시스템] " + SYSTEM_PROMPT + "\n" + USER_HEADER)
+
+    @staticmethod
+    def join_system_prompt(system_prompt: str, user_prompt: str) -> str:
+        """Put separated system instructions back into one prompt, in the same shape as HEADER.
+
+        For an engine that cannot take a separate system message. With the same selected
+        evidence the result has the shape of build_with_evidence(); the evidence itself was
+        chosen by build_chat_with_evidence(), whose budget does not count the '[시스템] ' prefix,
+        so at the budget edge it may hold one more chunk.
+        """
+        return "[시스템] " + system_prompt + "\n" + user_prompt
 
     def __init__(self, token_counter=None, n_ctx: int = 4096, reserve_tokens: int = 512,
                  require_tokenizer: bool = False):

@@ -231,3 +231,20 @@ def test_보조_모델에도_system_prompt와_user_prompt를_분리해_전달한
     assert engine.calls == [("프롬프트", "시스템 지침")]
     assert check.method is AnswerCheckMethod.ENSEMBLE
     assert check.total == 2
+
+
+def test_system_prompt를_못_받는_보조_모델에는_지시문을_합쳐_전달한다():
+    # 지시문이 빠지지 않고 한 덩어리 프롬프트 모양으로 들어가며, system_prompt 인자는 넘기지 않는다(#126 후속).
+    engine = Fake("plain")
+    verifier = _verifier([engine])
+    verifier.check(_ctx(), _primary(system_prompt="시스템 지침"))
+    verifier.close()
+    assert [prompt for prompt, _options in engine.calls] == ["[시스템] 시스템 지침\n프롬프트"]
+
+
+def test_system_prompt가_없으면_보조_모델에_프롬프트를_그대로_전달한다():
+    engine = Fake("plain")
+    verifier = _verifier([engine])
+    verifier.check(_ctx(), _primary())
+    verifier.close()
+    assert [prompt for prompt, _options in engine.calls] == ["프롬프트"]

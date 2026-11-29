@@ -147,3 +147,37 @@ def test_non_integer_seed_is_rejected(seed):
 def test_nonpositive_token_limit_is_rejected():
     with pytest.raises(ValueError):
         AnswerGenerator(tokens_by_mode={"NORMAL": 0}).regenerate(_answer(), 5, _Engine(), temperature=0.7)
+
+
+# ---------------------------------------------------------------- 시스템 지시문 (ISS-014, #126 후속)
+
+class _SystemEngine(_Engine):
+    def generate(self, prompt, options, *, system_prompt=None):
+        self.calls.append((prompt, options, system_prompt))
+        return LlmOutput("새 답변", None, 1.0)
+
+
+def _chat_answer():
+    return dataclasses.replace(_answer(prompt="[근거]\n[1] 근거\n[질문] 질문"), system_prompt="지시문")
+
+
+def test_regenerate_passes_system_prompt_separately_when_engine_accepts_it():
+    engine = _SystemEngine()
+    AnswerGenerator().regenerate(_chat_answer(), 5, engine, temperature=0.7)
+    prompt, _options, system_prompt = engine.calls[0]
+    assert (prompt, system_prompt) == ("[근거]\n[1] 근거\n[질문] 질문", "지시문")
+
+
+def test_regenerate_joins_system_prompt_for_engine_without_system_message():
+    # 지시문을 따로 받지 못하는 엔진에서도 지시문이 빠지지 않고, 한 덩어리 프롬프트 모양으로 들어간다.
+    engine = _Engine()
+    new = AnswerGenerator().regenerate(_chat_answer(), 5, engine, temperature=0.7)
+    prompt, _options = engine.calls[0]
+    assert prompt == "[시스템] 지시문\n[근거]\n[1] 근거\n[질문] 질문"
+    assert (new.prompt, new.system_prompt) == ("[근거]\n[1] 근거\n[질문] 질문", "지시문")
+
+
+def test_regenerate_without_system_prompt_keeps_prompt_as_is():
+    engine = _Engine()
+    AnswerGenerator().regenerate(_answer(), 5, engine, temperature=0.7)
+    assert engine.calls[0][0] == "근거와 질문이 든 프롬프트"

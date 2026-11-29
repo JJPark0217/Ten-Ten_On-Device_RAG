@@ -2,10 +2,13 @@
 from __future__ import annotations
 import dataclasses
 import inspect
+import logging
 from ..domain.enums import ProcessingMode
 from ..domain.exceptions import GenerationCancelled
 from ..domain.objects import GeneratedAnswer, GenerationOptions, SourceRef
 from .evidence_prompt_builder import EvidencePromptBuilder
+
+logger = logging.getLogger(__name__)
 
 
 class AnswerGenerator:
@@ -74,6 +77,16 @@ class AnswerGenerator:
         )
 
     @staticmethod
+    def takes_system_prompt(engine) -> bool:
+        """engine.generate가 system_prompt를 받는지(이름이 있거나 **kwargs). 시그니처를 못 읽으면 False."""
+        try:
+            parameters = inspect.signature(engine.generate).parameters
+        except (TypeError, ValueError):
+            return False
+        return ("system_prompt" in parameters
+                or any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()))
+
+    @staticmethod
     def _engine_kwargs(engine, cancel_requested, **optional) -> dict:
         """engine.generate가 받는 선택 인자만 골라 넘긴다(포트 시그니처는 prompt·options뿐이다).
 
@@ -115,10 +128,17 @@ class AnswerGenerator:
             raise GenerationCancelled("Query cancelled")
         options = GenerationOptions(max_tokens=limit, temperature=temperature, seed=seed,
                                     want_logprobs=self.want_logprobs)
+        prompt, system_prompt = answer.prompt, answer.system_prompt
+        if system_prompt is not None and not self.takes_system_prompt(engine):
+            # This engine cannot take a separate system message: keep the instructions
+            # by joining them back in front, in the same shape as the one-block prompt.
+            prompt = EvidencePromptBuilder.join_system_prompt(system_prompt, prompt)
+            system_prompt = None
+            logger.debug("Joined the system prompt into the user prompt for %s", engine.model_id)
         kwargs = self._engine_kwargs(
-            engine, cancel_requested, reuse_prompt_cache=True, system_prompt=answer.system_prompt
+            engine, cancel_requested, reuse_prompt_cache=True, system_prompt=system_prompt
         )
-        response = engine.generate(answer.prompt, options, **kwargs)
+        response = engine.generate(prompt, options, **kwargs)
         if cancel_requested is not None and cancel_requested():
             raise GenerationCancelled("Query cancelled")
         logprobs = tuple(response.token_logprobs) if response.token_logprobs is not None else None
