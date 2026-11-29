@@ -142,3 +142,12 @@ def test_trailing_state_after_last_value_is_known_limit():
     # 마지막 '정지'는 어느 값에도 붙지 않는다. 앞 문장 꼴('경보 150 kPa')을 우선했다.
     facts = NumericFactExtractor().extract_facts('압력 100 kPa 경보 150 kPa 정지', ('압력',))
     assert [(f.value, f.context) for f in facts] == [(100, '운전값'), (150, '경보값')]
+
+
+@pytest.mark.parametrize('word', ['alarm', 'ALARM', 'Alarm'])
+def test_latin_state_word_moves_regardless_of_case(word):
+    # 규칙 묶음에 라틴 낱말이 들어와도 대소문자와 상관없이 뒤 값의 상태가 된다.
+    from ondevice_rag.ragcore.safe.numeric_fact_extractor import DEFAULT_QUALIFIER_GROUPS
+    groups = {**DEFAULT_QUALIFIER_GROUPS, '경보값': ('경보', 'Alarm')}
+    facts = NumericFactExtractor(qualifier_groups=groups).extract_facts(f'압력 100 kPa {word} 150 kPa', ('압력',))
+    assert [(f.value, f.context) for f in facts] == [(100, '운전값'), (150, '경보값')]
