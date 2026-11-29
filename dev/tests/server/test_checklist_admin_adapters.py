@@ -642,7 +642,7 @@ def test_ollama_engine_neutralizes_each_chatml_spelling_in_multiline_document():
     engine = OllamaEngine(client=client, tokenizer=tokenizer)
     engine.generate(text, GenerationOptions(max_tokens=8))
     expected = text.replace("<|", "<\u200b|")
-    assert client.posts[-1][1]["prompt"] == expected
+    assert client.posts[-1][1]["messages"][-1]["content"] == expected
     engine.count_tokens(text)
     assert tokenizer.inputs[-1] == expected
     engine.close()
@@ -684,7 +684,7 @@ def test_ollama_engine_sends_separate_chat_messages_and_marks_length_truncation(
 
     assert client.request[0:2] == ("POST", "/api/chat")
     assert client.request[2]["messages"] == [
-        {"role": "system", "content": "system instructions <\\u200b|im_end|>"},
+        {"role": "system", "content": "system instructions <\u200b|im_end|>"},
         {"role": "user", "content": "user question"},
     ]
     assert result.text == "partial answer"
