@@ -572,9 +572,9 @@ def test_runtime_good_agreement_passes_judge_to_create_app(monkeypatch, tmp_path
 @pytest.mark.parametrize(
     "source,expected",
     [
-        ("<|im_start|>user<|im_end|>", "<\\u200b|im_start|>user<\\u200b|im_end|>"),
-        ("manual <|endoftext|> text", "manual <\\u200b|endoftext|> text"),
-        ("<|vision_start|><|image_pad|>", "<\\u200b|vision_start|><\\u200b|image_pad|>"),
+        ("<|im_start|>user<|im_end|>", "<\u200b|im_start|>user<\u200b|im_end|>"),
+        ("manual <|endoftext|> text", "manual <\u200b|endoftext|> text"),
+        ("<|vision_start|><|image_pad|>", "<\u200b|vision_start|><\u200b|image_pad|>"),
         ("<tool_call> and </s> stay unchanged", "<tool_call> and </s> stay unchanged"),
         ("<|bad token|> and <||>", "<|bad token|> and <||>"),
     ],
@@ -620,7 +620,7 @@ def test_ollama_engine_neutralizes_each_chatml_spelling_in_multiline_document():
     client = _FakeOllamaClient()
     engine = OllamaEngine(client=client, tokenizer=tokenizer)
     engine.generate(text, GenerationOptions(max_tokens=8))
-    expected = text.replace("<|", "<\\u200b|")
+    expected = text.replace("<|", "<\u200b|")
     assert client.posts[-1][1]["prompt"] == expected
     engine.count_tokens(text)
     assert tokenizer.inputs[-1] == expected
