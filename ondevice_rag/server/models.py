@@ -65,6 +65,8 @@ class DeviceListItem(ServerResponse):
     last_seen_at: datetime | None = None
     synced_db_version: int | None = None
     pending_verification_count: int
+    credential_pickup_pending: bool = False      # 토큰을 아직 내주지 않음(승인 직후·재설정 뒤)
+    credential_pickup_unconfirmed: bool = False  # ACTIVE, 토큰을 내줬으나 heartbeat 기록 없음(I-34)
 
 
 class DeviceListResponse(ServerResponse):
