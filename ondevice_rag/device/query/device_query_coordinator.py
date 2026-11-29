@@ -11,6 +11,10 @@
       │     ├─ 서버가 지금 답할 수 없다는 응답(429·5xx, 조회 중 404): "서버가 지금 답할 수 없어 단말기에서
       │     │   답변합니다" 알림 후 같은 질문을 오프라인 처리. 로그는 WARNING(응답 상태·코드). 조회 중이고 404가
       │     │   아니면 서버 작업을 먼저 취소한다(ISS-147 ⑥, 11-14 결정)
+      │     ├─ 서버 작업이 처리 실패(FAILED)로 끝났고 원인이 ERROR·TIMEOUT(Ollama 꺼짐·파이프라인 예외·작업 마감):
+      │     │   위와 같은 알림 후 같은 질문을 오프라인 처리(ISS-147 ③). 원인이 ACCESS_LEVEL_LOWERED(권한 등급 하락)이거나
+      │     │   없으면(옛 서버)·모르는 값이면 서버의 처리 실패 결과를 그대로 돌려준다. 등급이 낮아진 단말기에는
+      │     │   동기화 전의 상위 등급 문서가 남아 있을 수 있어서다
       │     └─ 403 DEVICE_SUSPENDED: 단말기 상태를 SUSPENDED로 저장하고 DeviceNotActive(저장에 실패해도 알린다)
       └─ 오프라인(OFFLINE·OFFLINE_LOCKED): _answer_offline
             읽기 잠금 안에서 검색 범위 계산(등급 applied_level과 범위를 index.current_scope_at_applied_level()이 한 번에
@@ -31,6 +35,7 @@
                         TypeError, ISS-107): DEVICE·그 질문의 모드
                       - 파이프라인 예외: DEVICE·그 질문의 모드
                       - 서버 작업이 결과 없이 끝남(서버 결함): SERVER·INTERNAL
+                      - 서버 작업이 권한 등급 하락으로 실패했거나 원인을 알 수 없음: 서버가 준 결과(SERVER·INTERNAL)
                       DeviceSettingsView·decide_operating_mode는 DB 오류를 그대로 올리고 이 클래스가 다룬다
                       (체크리스트 의존 관계)
 
@@ -93,6 +98,7 @@ from ondevice_rag.ragcore.domain.enums import (
     FinalProcessingMode,
     OperatingMode,
     ProcessedBy,
+    QueryJobFailReason,
     QueryJobStatus,
     QueryStatus,
 )
@@ -169,6 +175,20 @@ class ServerCannotAnswer(Exception):
         super().__init__(f"{where}: {error}")
         self.error = error
         self.where = where
+
+
+# 서버 작업이 이 원인으로 실패하면 같은 질문을 단말기에서 처리한다(ISS-147 ③). 권한 등급 하락(ACCESS_LEVEL_LOWERED)과
+# 원인이 없거나(옛 서버) 모르는 값은 넣지 않는다. 등급이 낮아진 단말기가 동기화 전의 상위 등급 문서로 답하지 않게 하려는 것이다
+FALLBACK_FAIL_REASONS = frozenset({QueryJobFailReason.ERROR.value, QueryJobFailReason.TIMEOUT.value})
+
+
+class ServerJobFailed(Exception):
+    """서버 작업이 처리 실패로 끝났고 그 원인이 FALLBACK_FAIL_REASONS다. ask()가 같은 질문을 단말기에서 처리한다."""
+
+    def __init__(self, job_id: str, reason: str) -> None:
+        super().__init__(f"서버 작업 {job_id}가 처리 실패로 끝났습니다(원인 {reason})")
+        self.job_id = job_id
+        self.reason = reason
 
 
 class QueryCancelled(Exception):
@@ -338,6 +358,11 @@ class DeviceQueryCoordinator:
                         logger.warning("서버가 질문에 답할 수 없어 단말기 처리로 전환합니다: %s", e)
                         self.progress.notify(SERVER_UNAVAILABLE_NOTICE)
                     return self._answer_offline(question, asked_at, True, OperatingMode.OFFLINE)
+                except ServerJobFailed as e:               # 서버 작업이 처리 실패(ERROR·TIMEOUT)로 끝남(ISS-147 ③)
+                    self._raise_if_cancelled()
+                    logger.warning("서버가 질문을 처리하지 못해 단말기 처리로 전환합니다: %s", e)
+                    self.progress.notify(SERVER_UNAVAILABLE_NOTICE)
+                    return self._answer_offline(question, asked_at, True, OperatingMode.OFFLINE)
                 except DeviceRejected:                     # 403 DEVICE_SUSPENDED: 질문 사이에 사용 중지됨
                     self._save_suspended()
                     raise DeviceNotActive(DeviceStatus.SUSPENDED) from None
@@ -361,7 +386,9 @@ class DeviceQueryCoordinator:
         제한 시간은 제출 직전부터 잰다(제출 응답이 늦은 시간도 사용자가 기다린 시간이다). 조회가 시간 초과
         (ServerTimeout)면 서버는 닿지만 느린 것이므로(5.6절 GPU 과부하) 작업을 취소한 뒤 그대로 올린다.
         서버가 지금 답할 수 없다는 응답이면 ServerCannotAnswer로 바꿔 올린다. 조회 중이고 404가 아니면 작업이
-        서버에 남아 있을 수 있으므로 먼저 취소한다.
+        서버에 남아 있을 수 있으므로 먼저 취소한다. 작업이 처리 실패로 끝났고 원인이 FALLBACK_FAIL_REASONS(ERROR·TIMEOUT)면
+        ServerJobFailed를 올린다(ISS-147 ③). 그 밖의 처리 실패(권한 등급 하락, 원인 없음·모르는 원인)는 서버 결과를 그대로
+        돌려준다.
         """
         self._raise_if_cancelled()
         self.progress.set_stage(STAGE_SUBMIT)
@@ -395,6 +422,9 @@ class DeviceQueryCoordinator:
             self.progress.set_stage(reply.stage)
             if reply.status is not QueryJobStatus.RUNNING:
                 self._raise_if_cancelled()                    # 조회하는 동안 취소했으면 결과를 버린다
+                if (reply.status is QueryJobStatus.FAILED and reply.result is not None
+                        and reply.fail_reason in FALLBACK_FAIL_REASONS):
+                    raise ServerJobFailed(job_id, reply.fail_reason)   # 끝난 작업이라 취소할 것이 없다(ISS-147 ③)
                 result = self._server_result(reply, job_id)
                 # 요약 줄(D-39)은 서버가 처리를 마친 DONE만 남긴다. FAILED는 서버 작업판이 새 query_id로 만든
                 # 실패(예외·마감·등급 하락)일 수 있어 서버 처리 로그와 짝이 맞지 않는다

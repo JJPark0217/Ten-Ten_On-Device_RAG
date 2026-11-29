@@ -181,6 +181,10 @@ class QueryJobResponse(_Response):
     stage: str | None = None
     # DONE·FAILED일 때만. FAILED는 status=FAILED 결과(최종 모드 ERROR)를 담는다(실행 중 예외·작업 마감·권한 등급 하락 포함)
     result: QueryResultBody | None = None
+    # FAILED일 때만. 실패 원인 QueryJobFailReason의 값(ACCESS_LEVEL_LOWERED·TIMEOUT·ERROR, ISS-147 ③). 단말기는 ERROR·TIMEOUT이면
+    # 같은 질문을 단말기에서 처리한다. 나중에 서버가 원인을 더 늘려도 그 전에 만든 단말기가 깨지지 않게 문자열로 받는다
+    # (단말기는 모르는 값을 처리 실패로 본다)
+    fail_reason: str | None = None
 
 
 # ---------------------------------------------------------------- 동기화 (FR-23, FR-24)

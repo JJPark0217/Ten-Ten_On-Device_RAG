@@ -125,3 +125,34 @@ def test_S9_단말기에_문서가_없으면_전환해도_답하지_못한다(ma
         w.stack.ask(QUESTION)
     assert w.stack.progress.snapshot().notice == SWITCH_NOTICE             # 전환은 했지만 성공이 아니다(M11에서 실패로 센다)
     assert w.stack.history_rows() == [] and w.device_model.full_rows() == []
+
+
+def _break_server_model(w) -> None:
+    """서버 sLLM 호출이 실패하게 만든다(Ollama 꺼짐과 같다). 파이프라인이 처리 실패 결과를 내고 작업은 FAILED(ERROR)가 된다."""
+    def unavailable(prompt, options):
+        raise ConnectionError("Ollama에 연결하지 못했습니다")
+
+    w.server_model.engine.generate = unavailable
+
+
+def test_S10_서버가_질문을_처리하지_못하면_같은_질문을_단말기가_답한다(make_world):
+    # ISS-147 ③: 서버 작업이 처리 실패(ERROR)로 끝나면 429·5xx와 같이 단말기에서 답한다
+    w = make_world(**ANSWERABLE)
+    _break_server_model(w)
+    assert_switched(w, w.stack.ask(QUESTION), SERVER_UNAVAILABLE_NOTICE)
+    assert any(method == "GET" and path.startswith(QUERIES + "/") and status == 200
+               for method, path, status in w.server.responses)                  # 서버가 FAILED 작업을 정상 응답으로 알렸다
+
+
+def test_S11_등급_반영_대기_중인_단말기는_서버_실패를_단말기에서_답하지_않는다(make_world):
+    # ISS-147 ③: 관리자가 등급을 2에서 1로 내렸지만 단말기는 아직 동기화하지 않아 등급 2 문서를 가지고 있다.
+    # 이때 서버가 실패하면 단말기가 그 문서로 답하지 않게, 서버가 실패 원인을 권한 등급 하락으로 알린다
+    w = make_world(device_chunks=[chunk(1, 2)], device_docs=[(1, 2)], server_chunks=[chunk(2, 1)], server_docs=[(2, 1)])
+    device_id = w.server.only_device().device_id                               # 단말기가 등급 2로 동기화를 마쳤다고 보고한 상태(S-27)
+    assert w.server._admin(lambda s: s.record_sync_complete(device_id, db_version=7, applied_level=2))
+    w.server.change_access_level(1)
+    _break_server_model(w)
+    result = w.stack.ask(QUESTION)
+    assert result.status is QueryStatus.FAILED and result.processed_by is ProcessedBy.SERVER
+    assert w.stack.history_rows() == [] and w.device_model.full_rows() == []  # 단말기 문서(등급 2)로 답하지 않았다
+    assert w.stack.progress.snapshot().notice is None
