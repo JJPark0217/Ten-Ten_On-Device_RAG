@@ -206,3 +206,16 @@ def test_upload_page_has_a_message_for_every_failure_reason(admin):
     assert server_codes <= set(messages), server_codes - set(messages)
     for code, message in _FAILURE_MESSAGES.items():
         assert messages[code] == message, code
+
+
+def test_devices_page_exposes_token_reset_action_for_active_devices(admin):
+    text = _page(admin, "/admin/devices", "단말기 현황")
+    assert 'data-action="reset-credential"' in text
+    assert 'endpoint+="/reset-credential"' in text
+    assert 'action==="reset-credential"' in text
+    assert "requestAdminPassword()" in text
+
+
+def test_upload_page_prefers_typed_failure_reason_over_generic_result(admin):
+    text = _page(admin, "/admin/upload", "문서 등록")
+    assert 'failureMessages[file.reason]||file.result||""' in text
