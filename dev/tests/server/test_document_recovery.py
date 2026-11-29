@@ -48,3 +48,62 @@ def test_recovery_preserves_processing_rows_and_orphan_pdfs_when_adapters_are_mi
     assert processing_path.is_file()
     assert orphan_path.is_file()
     assert server_database.execute("SELECT COUNT(*) FROM documents WHERE status='PROCESSING'").fetchone()[0] == 1
+
+
+def test_failed_processing_recovery_is_not_counted_again_as_an_orphan(server_database, tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    db_file = Path(server_database.execute("PRAGMA database_list").fetchone()[2])
+    connect = lambda: connect_database(db_file)
+    store = OriginalFileStore(tmp_path)
+    original = store.originals / "1" / "Interrupted_v1.pdf"
+    original.parent.mkdir(parents=True, exist_ok=True)
+    original.write_bytes(b"processing-original")
+    server_database.execute(
+        """INSERT INTO documents(
+            doc_name, version, access_level, equipment, status, chunk_count,
+            original_path, file_hash, uploaded_at
+        ) VALUES ('Interrupted', '1', 1, '공통', 'PROCESSING', 0, ?, 'hash', CURRENT_TIMESTAMP)""",
+        (str(original),),
+    )
+    server_database.commit()
+
+    class VectorStore:
+        def delete_chunks_of_document(self, doc_id, collection=None):
+            return 0
+
+        def count_chunks_of_document(self, doc_id, collection=None):
+            return 0
+
+    class Registration:
+        def __init__(self):
+            self.calls = 0
+
+        def accept_uploads(self, files, access_level):
+            self.calls += 1
+            return "failed-batch"
+
+        def get_batch(self, batch_id):
+            return SimpleNamespace(files=[SimpleNamespace(status="FAILED")])
+
+    registration = Registration()
+    worker = SimpleNamespace(
+        pdf_extractor=object(),
+        embedder=object(),
+        vector_store=VectorStore(),
+    )
+    recovery = DocumentRecoveryService(
+        db_connect=connect,
+        original_store=store,
+        ingestion_worker=worker,
+        deletion_service=object(),
+        registration_service=registration,
+    )
+
+    report = recovery.recover_unfinished_documents()
+
+    assert report.failed == 1
+    assert report.orphan_files_queued == 0
+    assert registration.calls == 1
+    assert original.is_file()
