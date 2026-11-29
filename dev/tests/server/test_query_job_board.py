@@ -614,6 +614,17 @@ def test_failed_job_of_device_with_pending_downgrade_is_level_lowered(boards, ap
     assert view.status is QueryJobStatus.FAILED and view.fail_reason is reason
 
 
+def test_pending_downgrade_is_judged_by_poll_time_record(boards):
+    # 질문 도중 단말기가 하향 동기화를 마쳤으면(조회 때 반영 등급 = 현재 등급) 단말기에 상위 등급 문서가 없다.
+    # 제출 때 신원이 아니라 조회한 단말기의 지금 기록으로 판단해 ERROR로 둔다(단말기가 같은 질문을 대신 답한다)
+    runner = GatedRunner(raise_exc=RuntimeError("ollama down"))
+    board = boards(runner)
+    job_id = board.submit(_identity(1, 2), "질문")
+    runner.gate.set()
+    view = _wait_finished(board, job_id, _identity(1, 1))
+    assert view.status is QueryJobStatus.FAILED and view.fail_reason is QueryJobFailReason.ERROR
+
+
 def test_done_job_of_device_with_pending_downgrade_keeps_result(boards):
     # 서버가 현재 등급(1)으로 검색해 답한 결과는 반영 대기여도 그대로 준다(단말기가 직접 답하는 것이 아니다)
     runner = GatedRunner()

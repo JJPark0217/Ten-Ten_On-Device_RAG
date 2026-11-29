@@ -185,7 +185,7 @@ def _downgrade_pending(device: Any) -> bool:
     높으면 관리자가 등급을 내렸는데 단말기가 아직 동기화를 마치지 않은 '반영 대기'다(12장 33번, device_registry_service).
     단말기에는 상위 등급 문서가 남아 있을 수 있다. 값이 없거나(동기화 전) 정수가 아니면 거짓이다. 보고가 유실돼
     반영 등급이 높게 남으면 참으로 틀리는데, 그러면 단말기가 직접 답하지 않는 안전한 쪽이다.
-    알려진 한계: 첫 동기화 완료 보고가 유실돼 서버 기록이 None인 단말기는 반영 대기로 보지 않는다.
+    알려진 한계: 서버 기록이 None이면(첫 완료 보고 유실, 서버 DB를 새로 만든 뒤 재등록 등) 반영 대기로 보지 않는다.
     """
     applied = getattr(device, "applied_level", None)
     current = getattr(device, "access_level", None)
