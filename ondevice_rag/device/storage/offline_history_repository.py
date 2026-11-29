@@ -237,8 +237,8 @@ class OfflineHistoryRepository:
     ) -> OfflineHistoryRecord:
         """오프라인으로 처리한 질문 한 건을 PENDING으로 기록하고, 저장한 행을 돌려준다(D-19가 부른다).
 
-        result에 없는 질문 원문·질문 시각·검색에 쓴 권한 등급은 호출 쪽이 넘긴다. risk_level은 지금 QueryResult가
-        담지 않아 호출 쪽이 알 때만 넘긴다(없으면 NULL. 서버 offline_records.risk_level도 NULL을 허용한다).
+        result에 없는 질문 원문·질문 시각·검색에 쓴 권한 등급은 호출 쪽이 넘긴다. risk_level은 QueryResult에
+        담겨 있어도 이 함수가 읽지 않으므로 호출 쪽이 넘긴다(없으면 NULL. 서버 offline_records.risk_level도 NULL을 허용한다).
         """
         status = QueryStatus(result.status)           # 문자열이어도 enum으로 바꿔 비교한다
         mode = FinalProcessingMode(result.processing_mode)

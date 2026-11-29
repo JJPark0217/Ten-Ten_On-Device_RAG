@@ -116,3 +116,27 @@ def test_partial_custom_qualifiers_keep_unmodified_location_groups():
 def test_unsafe_word_is_not_shutdown_qualifier_in_current_default():
     facts = NumericFactExtractor().extract_facts("안전 압력 100 kPa", ("압력",))
     assert facts and facts[0].context == "운전값"
+
+
+# ISS-153 N6: 두 값 사이에 홀로 놓인 상태 낱말을 어느 값에 붙일지는 미정이다(팀 결정 대기, #125).
+# 바꾸려던 시도마다 값 뒤에 상태를 쓰는 문장에서 거짓 수치 충돌이 생겼고, 평가 매뉴얼(dev/eval/manuals)에는
+# 이 꼴이 한 번도 나오지 않았다. 지금 동작을 알려진 한계로 고정해 두고, 바꿀 때는 팀 결정과 함께 이 시험을 고친다.
+@pytest.mark.parametrize("text", ["압력 100 kPa 경보 150 kPa", "압력 100 kPa 경보 150 kPa 정지"])
+def test_lone_state_word_between_values_is_known_limit(text):
+    facts = NumericFactExtractor().extract_facts(text, ("압력",))
+    assert [(f.value, f.context) for f in facts] == [(100, "경보값"), (150, "경보값")]
+
+
+# 평가 매뉴얼에 나오는 꼴: 상태와 값의 짝이 분명하다.
+@pytest.mark.parametrize("text", [
+    "압력이 650 kPa을 넘으면 경보가 울리고 700 kPa에 도달하면 정지한다",
+    "압력 경보는 650 kPa, 정지는 700 kPa로 설정한다",
+])
+def test_manual_style_alarm_and_trip_sentences(text):
+    facts = NumericFactExtractor().extract_facts(text, ("압력",))
+    assert [(f.value, f.context) for f in facts] == [(650, "경보값"), (700, "차단값")]
+
+
+def test_manual_style_trip_value_sentence_keeps_temperature_trip():
+    facts = NumericFactExtractor().extract_facts("정지 값은 온도 90 ℃, 진동 11.2 mm/s이다", ("온도", "진동"))
+    assert (90, "차단값") in [(f.value, f.context) for f in facts if f.term == "온도"]

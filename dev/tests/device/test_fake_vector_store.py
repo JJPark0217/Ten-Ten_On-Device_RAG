@@ -114,3 +114,48 @@ def test_chunk와_벡터의_수가_다르면_오류():
     chunks, _ = make_chunks(1, 3)
     with pytest.raises(ValueError):
         store.add_chunks(chunks, np.zeros((2, 4), dtype=np.float32))
+
+
+# ---------------------------------------------------------------- 본문 조회·$and (ISS-133·ISS-084 ②)
+
+def _abc_chunks():
+    return [ChunkRecord("1", 1, "doc", "1", 1, "s", 1, "PUMP", "alpha", 0),
+            ChunkRecord("2", 2, "doc", "1", 1, "s", 1, "공통", "beta", 0),
+            ChunkRecord("3", 3, "doc", "1", 1, "s", 1, "OTHER", "gamma", 0)]
+
+
+def test_get_texts는_있는_id의_본문만_돌려준다():
+    store = FakeVectorStore()
+    store.add_chunks(_abc_chunks(), np.eye(3), "chunks_one")
+    assert store.get_texts(["1", "missing", "1", "2"], "chunks_one") == {"1": "alpha", "2": "beta"}
+    assert store.get_texts(["1"], "chunks_other") == {}
+    assert store.get_texts([], "chunks_one") == {}
+    assert store.get_texts(["1"]) == {}          # 기본 컬렉션에는 넣지 않았다
+
+
+def test_where의_중첩_and를_실제_Chroma처럼_해석한다():
+    store = FakeVectorStore()
+    store.add_chunks(_abc_chunks(), np.eye(3), "chunks_one")
+    where = {"$and": [{"doc_id": {"$in": [1, 2]}},
+                      {"$and": [{"equipment": {"$in": ["PUMP", "공통"]}}, {"access_level": 1}]}]}
+    assert {h.chunk_id for h in store.search_similar(np.ones(3), 3, where, "chunks_one")} == {"1", "2"}
+    # 앞 조건이 거짓이어도 뒤의 지원하지 않는 연산자를 숨기지 않는다.
+    with pytest.raises(ValueError):
+        store.search_similar(np.ones(3), 3, {"$and": [{"doc_id": 999}, {"equipment": {"$lte": 2}}]},
+                             "chunks_one")
+    assert store.search_similar(np.ones(3), -1, where, "chunks_one") == []
+    assert store.search_similar(np.ones(3), 3, where, "absent") == []
+
+
+@pytest.mark.parametrize("where", [
+    {"$and": []},
+    {"$and": [{"doc_id": 1}]},
+    {"$and": "invalid"},
+    {"$and": [{"doc_id": 1}, {"access_level": 1}], "doc_id": 1},
+    {"$and": [{}, {"doc_id": 1}]},
+])
+def test_잘못된_and는_오류를_낸다(where):
+    store = FakeVectorStore()
+    store.add_chunks(_abc_chunks(), np.eye(3))
+    with pytest.raises(ValueError):
+        store.search_similar(np.ones(3), 3, where)

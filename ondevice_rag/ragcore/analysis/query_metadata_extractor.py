@@ -19,6 +19,11 @@ _KOREAN_EQUIPMENT_ID = re.compile(
 )
 # These prefixes describe voltage, ingress protection or a version, not a device ID.
 _NON_EQUIPMENT_PREFIXES = {"ac", "dc", "ip", "version", "ver", "model", "type", "kpa", "mpa", "led", "step"}
+# A unit written before its value with a space ('rpm 1800', 'bar 10') is a measurement (ISS-153 N4).
+# A range after the unit ('rpm 1500-1800') is still a measurement. Joined or hyphenated forms
+# ('RPM1800', 'BAR-01', 'PSI-200') or extra letters ('bar 10A') can be real sensor or alarm codes, so
+# they stay unknown codes.
+_UNIT_BEFORE_VALUE = re.compile(r"(?:rpm|k?hz|kwh?|m?bar|psig?)\s+\d+(?:-\d+)?", re.IGNORECASE)
 
 # Korean device names (ISS-194). The words before the kind are part of the name, glued or spaced alike:
 # '급수펌프 2호기' = '급수 펌프 2호기', '보조 급수 펌프 2호기' = '보조급수펌프 2호기', and '진공펌프 2호기' is
@@ -332,6 +337,7 @@ class QueryMetadataExtractor:
             for match in _EQUIPMENT_ID.finditer(text)
             if re.match(r"[A-Za-z]+", match.group(1)).group().casefold()
             not in _NON_EQUIPMENT_PREFIXES
+            and not _UNIT_BEFORE_VALUE.fullmatch(match.group(1))
         ]
         for match in _KOREAN_EQUIPMENT_ID.finditer(text):
             start = match.start()

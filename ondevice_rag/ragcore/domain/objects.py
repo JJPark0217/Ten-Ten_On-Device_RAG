@@ -213,6 +213,8 @@ class LlmOutput:
     token_logprobs: list[float] | None   # want_logprobs=False거나 엔진이 지원하지 않으면 None. 설계서의 내용을 따라 list[float] | None 으로 구현했으나 GeneratedAnswer.token_logprobs는 이미 tuple[float, ...] | None이라, C-47의 from_output()을 만들 때 list를 tuple로 변환해야 함
     elapsed_ms: float
 
+    truncated: bool = False
+
 
 # ---------------------------------------------------------------- 답변
 
@@ -286,6 +288,8 @@ class QueryResult:
     sources: tuple[SourceRef, ...] = ()
     abstain: AbstainNotice | None = None
     answer_check: AnswerCheck | None = None
+
+    risk_level: RiskLevel | None = None
 
 
 # ---------------------------------------------------------------- 처리 문맥

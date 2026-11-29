@@ -46,6 +46,13 @@ def _call_with_optional_cancel(method, *args, cancel_requested=None):
     return method(*args, cancel_requested=cancel_requested) if supports_cancel else method(*args)
 
 
+def _risk_level(ctx):
+    # Not every context carries a risk assessment (failures before risk scoring,
+    # lightweight contexts in tests), so a missing attribute means no level.
+    risk = getattr(ctx, "risk", None)
+    return risk.final_level if risk is not None else None
+
+
 class QueryPipeline:
     def __init__(self, *, embedder, vector_store, engine, metadata_extractor=None,
                  risk_assessor=None, retriever=None, confidence_evaluator=None, mode_selector=None,
@@ -276,7 +283,8 @@ class QueryPipeline:
         ctx.processing_mode = FinalProcessingMode.ERROR
         self._write_log(ctx)
         return QueryResult(ctx.query_id, QueryStatus.FAILED, FinalProcessingMode.ERROR,
-                           ctx.processed_by, ctx.operating_mode, ctx.db_version)
+                           ctx.processed_by, ctx.operating_mode, ctx.db_version,
+                           risk_level=_risk_level(ctx))
 
     def _write_log(self, ctx):
         ctx.timing_ms["total"] = round((time.perf_counter() - ctx._started) * 1000, 3)
@@ -304,7 +312,9 @@ class QueryPipeline:
         if is_abstain:
             return QueryResult(ctx.query_id, QueryStatus.ABSTAINED, ctx.processing_mode,
                                ctx.processed_by, ctx.operating_mode, ctx.db_version, abstain=ctx.abstain,
-                               answer_check=ctx.answer_check)
+                               answer_check=ctx.answer_check,
+                               risk_level=_risk_level(ctx))
         return QueryResult(ctx.query_id, QueryStatus.ANSWERED, ctx.processing_mode,
                            ctx.processed_by, ctx.operating_mode, ctx.db_version, answer=ctx.answer.text,
-                           sources=ctx.answer.sources, answer_check=ctx.answer_check)
+                           sources=ctx.answer.sources, answer_check=ctx.answer_check,
+                           risk_level=_risk_level(ctx))
