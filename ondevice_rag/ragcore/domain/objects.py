@@ -214,8 +214,6 @@ class LlmOutput:
     elapsed_ms: float
     truncated: bool = False
 
-    truncated: bool = False
-
 
 # ---------------------------------------------------------------- 답변
 
