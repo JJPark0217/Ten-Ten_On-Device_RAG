@@ -209,7 +209,7 @@ def test_upload_page_has_a_message_for_every_failure_reason(admin):
 
 
 def test_devices_page_exposes_token_reset_action_for_active_devices(admin):
-    text = _page(admin, "/admin/devices", "단말기 현황")
+    text = _page(admin, "/admin/devices", "단말기 관리")
     assert 'data-action="reset-credential"' in text
     assert 'endpoint+="/reset-credential"' in text
     assert 'action==="reset-credential"' in text
