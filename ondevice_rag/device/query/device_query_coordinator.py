@@ -51,8 +51,8 @@
     끝난 뒤에 확인한다. ask()가 시작할 때 플래그를 지우므로, ask()가 불리기 전에 누른 취소는 듣지 않는다.
 
 알아 둘 것:
-    - QueryResult.risk_level에 위험도가 담기지만(ISS-124), 아직 record_offline에 넘기지 않아
-      offline_history.risk_level은 지금 NULL로 남는다. 질문 원문·시각·당시 권한 등급은 이 클래스가 넘긴다.
+    - QueryResult.risk_level은 단말기 파이프라인 결과에만 담긴다(ISS-124. 서버 응답(result_from_body)과
+      전송 실패 결과는 None). 아직 record_offline에 넘기지 않아 offline_history.risk_level은 지금 NULL로 남는다. 질문 원문·시각·당시 권한 등급은 이 클래스가 넘긴다.
     - 파이프라인이 run()에서 운용 모드를 받지 않는 모양이어도 맞도록, 단말기에서 처리한 결과의 operating_mode·
       processed_by는 이 클래스가 실제 값으로 고친다(받는 파이프라인에는 OPTIONAL_RUN_ARGS로 넘긴다).
     - 403으로 SUSPENDED를 저장할 때 이미 보낸 heartbeat가 있어도, 연결 모니터는 요청을 보내는 사이 저장된
