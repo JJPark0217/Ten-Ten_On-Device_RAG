@@ -447,24 +447,25 @@ def test_equipment_resolver_prefers_filename_then_uses_body_as_fallback():
         "MEP-803A": {"aliases": ["803A"]},
         "PUMP-01": {"aliases": []},
     })
+    # The resolver receives doc_name: the upload name without the required _v<version>.pdf suffix
+    # (ingestion_worker.py), so the inputs below are doc_name values, not upload filenames.
     # Filename matching: underscores and spaces separate metadata/equipment entries.
-    assert resolve("MEP-803A_maintenance_v1.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
-    assert resolve("maintenance_MEP-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
-    assert resolve("803A-정비_v1.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
-    assert resolve("정비-MEP-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
-    assert resolve("정비-803A.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
-    assert resolve("MEP-803A-정비.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
-    assert resolve("MEP-803A_1호기.pdf", ["PUMP-01 occurs in the body"]) == "MEP-803A"
-    assert resolve("MEP-803A_PUMP-01_v1.pdf", ["unrelated body"]) == "공통"
+    assert resolve("MEP-803A_maintenance", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("maintenance_MEP-803A", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("803A-정비", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("정비-MEP-803A", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("정비-803A", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("MEP-803A-정비", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("MEP-803A_1호기", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("MEP-803A_PUMP-01", ["unrelated body"]) == "공통"
 
     # Do not parse ASCII-hyphenated version/number/multiple-equipment suffixes:
     # use "_" or whitespace so those separators cannot be confused with model codes.
-    assert resolve("MEP-803A-v1.pdf", ["unrelated body"]) == "공통"
-    assert resolve("MEP-803A-1호기.pdf", ["unrelated body"]) == "공통"
-    assert resolve("MEP-803A-PUMP-01.pdf", ["unrelated body"]) == "공통"
-    assert resolve("X-803A.pdf", ["unrelated body"]) == "공통"
+    assert resolve("MEP-803A-v1", ["unrelated body"]) == "공통"
+    assert resolve("MEP-803A-1호기", ["unrelated body"]) == "공통"
+    assert resolve("MEP-803A-PUMP-01", ["unrelated body"]) == "공통"
+    assert resolve("X-803A", ["unrelated body"]) == "공통"
 
-    # The filename resolver receives doc_name after the required _v<version>.pdf suffix is removed.
     # In filenames, "_" is a delimiter, so the short equipment alias is recognized.
     assert resolve("SN_803A", ["unrelated text"]) == "MEP-803A"
 
@@ -476,11 +477,25 @@ def test_equipment_resolver_prefers_filename_then_uses_body_as_fallback():
     assert resolve("2026-11-17_MEP-803A", ["PUMP-01 occurs in the body"]) == "MEP-803A"
 
     # PDF body matching keeps stricter boundaries to avoid matches inside identifiers.
-    assert resolve("maintenance_v1", ["SN_803A"]) == "공통"
-    assert resolve("maintenance_v1", ["TAG_PUMP-01"]) == "공통"
-    assert resolve("maintenance_v1", ["803A-정비 PUMP-01 점검"]) == "PUMP-01"
-    assert resolve("maintenance_v1", [{"text": "PUMP-01 service procedure"}]) == "PUMP-01"
-    assert resolve("803A-REV_v1", ["PUMP-01 service procedure"]) == "PUMP-01"
+    assert resolve("maintenance", ["SN_803A"]) == "공통"
+    assert resolve("maintenance", ["TAG_PUMP-01"]) == "공통"
+    assert resolve("maintenance", ["803A-정비 PUMP-01 점검"]) == "PUMP-01"
+    assert resolve("maintenance", [{"text": "PUMP-01 service procedure"}]) == "PUMP-01"
+    assert resolve("803A-REV", ["PUMP-01 service procedure"]) == "PUMP-01"
+
+
+def test_equipment_resolver_ignores_case_in_filename_and_body():
+    from ondevice_rag.server.run import _equipment_resolver
+
+    resolve = _equipment_resolver({
+        "MEP-803A": {"aliases": ["803A"]},
+        "PUMP-01": {"aliases": []},
+    })
+    # Filename: a lower-case code or alias still wins over the body equipment.
+    assert resolve("mep-803a_maintenance", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    assert resolve("정비-803a", ["PUMP-01 occurs in the body"]) == "MEP-803A"
+    # Body fallback: a lower-case code in the body is still found.
+    assert resolve("maintenance", ["pump-01 service procedure"]) == "PUMP-01"
 
 
 def test_ollama_readiness_retries_without_failing_the_api_startup(monkeypatch):
