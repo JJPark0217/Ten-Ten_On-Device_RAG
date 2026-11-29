@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import re
 
-# Qwen/ChatML control tokens use the visible ``<|name|>`` form. Inserting a
-# zero-width space prevents tokenizers from treating user-provided text as a
-# control token while preserving its readable spelling in generated content.
-_SPECIAL_MARK = re.compile(r"<\\|(?=[^<>|\\s]{1,64}\\|>)")
-_SPECIAL_MARK_BREAK = "<\\u200b|"
+# Insert a zero-width space so content cannot be parsed as a ChatML control token.
+_SPECIAL_MARK = re.compile(r"<\|(?=[^<>|\s]{1,64}\|>)")
+_SPECIAL_MARK_BREAK = "<\u200b|"
 
 
 def neutralize_special_marks(text: str) -> str:
