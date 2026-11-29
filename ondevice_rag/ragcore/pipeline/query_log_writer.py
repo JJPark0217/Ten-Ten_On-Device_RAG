@@ -36,9 +36,10 @@ class QueryLogWriter:
         self.folder = base / "logs"
 
     def build_record(self, ctx) -> dict:
-        confidence = _jsonable(ctx.confidence) if ctx.confidence else None
-        if confidence is not None:
-            confidence["second_score"] = getattr(ctx, "second_score", None)
+        confidence = _jsonable(ctx.confidence) if ctx.confidence is not None else {
+            key: None for key in ("s1", "mean_s", "ec", "sq", "score", "level")
+        }
+        confidence["second_score"] = getattr(ctx, "second_score", None)
         risk = _jsonable(ctx.risk)
         check = _jsonable(ctx.answer_check)
         if check is not None:

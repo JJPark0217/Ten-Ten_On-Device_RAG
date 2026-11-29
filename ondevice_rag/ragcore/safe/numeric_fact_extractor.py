@@ -293,6 +293,17 @@ class NumericFactExtractor:
                         later_label = any(label_start >= match.end() for label_start, _, _ in labels)
                         suffix_end = (match.end() if later_label else
                                       values[i + 1].start() if i + 1 < len(values) else len(section))
+                        if i + 1 < len(values) and suffix_end > match.end():
+                            gap = section[match.end():suffix_end]
+                            # An isolated state word before the next value belongs
+                            # to that value. Conditional suffixes (e.g. 에서 경보)
+                            # remain with the current value.
+                            states = (word for group, words in self.qualifier_groups.items()
+                                      if group in ("운전값", "경보값", "상한", "하한", "설정값", "차단값")
+                                      for word in words)
+                            if any(re.fullmatch(r"\s*" + re.escape(word) + r"(?:값)?\s*[:=]?\s*",
+                                                gap, re.IGNORECASE) for word in states):
+                                suffix_end = match.end()
                         context = self._context(section, start, end, match.start(), match.end(),
                                                 suffix_end=suffix_end, is_range=range_pair)
                         facts.append(NumericFact(term, value, unit, context))
