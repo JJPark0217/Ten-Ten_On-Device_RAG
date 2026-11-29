@@ -28,8 +28,10 @@ def _judge():
     return AnswerAgreementJudge(equipment_dictionary=EQUIPMENT, measured_terms=["압력"])
 
 
-def _primary(text=GOOD, mode=ProcessingMode.NORMAL, logprobs=(-0.1, -0.2)):
-    return GeneratedAnswer(text, (), mode, 6, "primary", "프롬프트", logprobs, 7)
+def _primary(text=GOOD, mode=ProcessingMode.NORMAL, logprobs=(-0.1, -0.2), system_prompt=None):
+    return GeneratedAnswer(
+        text, (), mode, 6, "primary", "프롬프트", logprobs, 7, system_prompt=system_prompt
+    )
 
 
 def _ctx():
@@ -206,3 +208,82 @@ def test_생성자_검증():
         EnsembleAnswerVerifier([Fake("a")], timeout_s=True)
     with pytest.raises(ValueError):
         EnsembleAnswerVerifier([Fake("a")], max_workers=0)
+
+
+def test_보조_모델에도_system_prompt와_user_prompt를_분리해_전달한다():
+    class ChatAware:
+        model_id = "chat-aware"
+
+        def __init__(self):
+            self.calls = []
+
+        def generate(
+            self, prompt, options, *, system_prompt=None, cancel_requested=None, timeout_s=None
+        ):
+            self.calls.append((prompt, system_prompt))
+            return LlmOutput(GOOD, None, 1.0)
+
+    engine = ChatAware()
+    verifier = _verifier([engine])
+    check = verifier.check(_ctx(), _primary(system_prompt="시스템 지침"))
+    verifier.close()
+
+    assert engine.calls == [("프롬프트", "시스템 지침")]
+    assert check.method is AnswerCheckMethod.ENSEMBLE
+    assert check.total == 2
+
+
+def test_system_prompt를_못_받는_보조_모델에는_지시문을_합쳐_전달한다():
+    # 지시문이 빠지지 않고 한 덩어리 프롬프트 모양으로 들어가며, system_prompt 인자는 넘기지 않는다(#126 후속).
+    engine = Fake("plain")
+    verifier = _verifier([engine])
+    verifier.check(_ctx(), _primary(system_prompt="시스템 지침"))
+    verifier.close()
+    assert [prompt for prompt, _options in engine.calls] == ["[시스템] 시스템 지침\n프롬프트"]
+
+
+def test_system_prompt가_없으면_보조_모델에_프롬프트를_그대로_전달한다():
+    engine = Fake("plain")
+    verifier = _verifier([engine])
+    verifier.check(_ctx(), _primary())
+    verifier.close()
+    assert [prompt for prompt, _options in engine.calls] == ["프롬프트"]
+
+
+def test_시그니처를_못_읽는_보조_모델에도_지시문을_합쳐_전달한다():
+    class UnreadableGenerate:
+        __signature__ = 1   # inspect.signature가 TypeError를 낸다
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, prompt, options, **kwargs):
+            self.calls.append((prompt, kwargs))
+            return LlmOutput(GOOD, None, 1.0)
+
+    class Engine:
+        model_id = "unreadable"
+
+        def __init__(self):
+            self.generate = UnreadableGenerate()
+
+    engine = Engine()
+    verifier = _verifier([engine])
+    verifier.check(_ctx(), _primary(system_prompt="시스템 지침"))
+    verifier.close()
+    assert engine.generate.calls == [("[시스템] 시스템 지침\n프롬프트", {})]
+
+
+def test_보조_결과에는_실제로_보낸_프롬프트를_남긴다():
+    class ChatAware:
+        model_id = "chat-aware"
+
+        def generate(self, prompt, options, *, system_prompt=None):
+            return LlmOutput(GOOD, None, 1.0)
+
+    primary = _primary(system_prompt="시스템 지침")
+    output = LlmOutput(GOOD, None, 1.0)
+    joined = EnsembleAnswerVerifier._to_answer(output, Fake("plain"), primary)
+    split = EnsembleAnswerVerifier._to_answer(output, ChatAware(), primary)
+    assert (joined.prompt, joined.system_prompt) == ("[시스템] 시스템 지침\n프롬프트", None)
+    assert (split.prompt, split.system_prompt) == ("프롬프트", "시스템 지침")

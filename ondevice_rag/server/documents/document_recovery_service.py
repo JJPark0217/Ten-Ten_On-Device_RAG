@@ -82,6 +82,11 @@ class DocumentRecoveryService:
             connection.close()
 
         queued = deleted = failed = 0
+        processing_paths = {
+            str(Path(row["original_path"]).resolve())
+            for row in rows
+            if row["status"] == "PROCESSING"
+        }
         for row in rows:
             try:
                 if row["status"] == "DELETING":
@@ -95,8 +100,10 @@ class DocumentRecoveryService:
             except Exception:
                 failed += 1
 
-        # Re-read the catalog after PROCESSING recovery: if a retry failed after its
-        # row was removed, that original is now an orphan and is handled in this pass.
+        # Re-read the catalog after PROCESSING recovery. A PROCESSING original whose retry
+        # failed is not retried again in this pass (it was counted once above). On the next
+        # startup it is handled by what is left: a PROCESSING row is retried as PROCESSING,
+        # an original without a row is retried as an orphan.
         connection = self.db_connect()
         try:
             known = {
@@ -106,7 +113,13 @@ class DocumentRecoveryService:
         finally:
             connection.close()
 
-        orphans = self.original_store.find_orphans(known)
+        # A PROCESSING original was already counted in the first recovery pass.
+        # If its catalog row was removed before re-queueing failed, do not retry it
+        # as an orphan and count the same failed document a second time.
+        orphans = [
+            path for path in self.original_store.find_orphans(known)
+            if str(path.resolve()) not in processing_paths
+        ]
         orphan_queued = 0
         if not self._adapters_ready():
             failed += len(orphans)

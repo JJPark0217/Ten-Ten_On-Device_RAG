@@ -50,7 +50,7 @@ async function loadDevices(){
   if(x.status==="PENDING"||x.status==="SUSPENDED"){
    actions='<button type="button" data-action="approve" data-id="'+id+'" data-name="'+esc(x.device_name||x.device_id)+'">승인</button>';
   }else if(x.status==="ACTIVE"){
-   actions='<button type="button" data-action="level" data-id="'+id+'">권한 변경</button> <button type="button" class="danger" data-action="suspend" data-id="'+id+'">사용 중지</button>';
+   actions='<button type="button" data-action="level" data-id="'+id+'">권한 변경</button> <button type="button" class="danger" data-action="suspend" data-id="'+id+'">사용 중지</button> <button type="button" data-action="reset-credential" data-id="'+id+'">토큰 재설정</button>';
   }
   return '<tr><td>'+esc(x.device_name||x.device_id)+'</td><td>'+esc(x.status)+'</td><td>'+(x.access_level??"-")+'</td><td>'+(x.sync_pending?"대기":"완료")+'</td><td>'+esc(x.last_seen_at||"-")+'</td><td>'+(x.synced_db_version??"-")+'</td><td>'+Number(x.pending_verification_count||0)+'</td><td>'+actions+'</td></tr>';
  }).join("")||'<tr><td colspan="8">등록된 단말기가 없습니다.</td></tr>';
@@ -70,6 +70,10 @@ document.getElementById("device-rows").addEventListener("click",async e=>{
   if(!["1","2","3"].includes(level))return;
   const password=await requestAdminPassword();if(password===null)return;
   endpoint+="/access-level";body={access_level:Number(level),admin_password:password};
+ }else if(action==="reset-credential"){
+  if(!window.confirm("이 단말기의 인증 토큰을 재설정할까요? 기존 토큰은 더 이상 사용할 수 없습니다."))return;
+  const password=await requestAdminPassword();if(password===null)return;
+  endpoint+="/reset-credential";body={admin_password:password};
  }else{
   if(!window.confirm("이 단말기를 사용 중지할까요?"))return;
   const password=await requestAdminPassword();if(password===null)return;

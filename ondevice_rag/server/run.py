@@ -32,7 +32,7 @@ logger = logging.getLogger("ondevice_rag.server.run")
 
 
 def _ensure_ollama_ready(engine, *, attempts: int = 5, retry_delay_s: float = 2.0) -> bool:
-    """Warm the primary model with bounded retries without blocking API availability forever."""
+    """Warm one configured model with bounded retries without blocking API availability forever."""
     for attempt in range(1, attempts + 1):
         try:
             engine.ensure_ready()
@@ -273,7 +273,6 @@ def build_runtime_app(config_dir: str | Path | None = None):
                     model_id=model_id,
                     base_url=ollama_url,
                     timeout_s=float(server_config.get("ollama_timeout_s", 60)),
-                    tokenizer=tokenizer,
                     num_ctx=num_ctx,
                 )
                 secondary_engines.append(engine)
@@ -290,9 +289,11 @@ def build_runtime_app(config_dir: str | Path | None = None):
         else:
             raise ValueError(f"Unsupported answer_check.server setting: {answer_check_mode}")
 
-        # Ollama is optional for the management API. Retry the primary model, but
-        # continue startup after the bounded retries so administrator endpoints stay available.
-        _ensure_ollama_ready(primary, attempts=5, retry_delay_s=2.0)
+        # Ollama is optional for the management API. Prepare every configured model
+        # (including ensemble auxiliaries), but keep administrator endpoints available
+        # when a local model is temporarily unavailable.
+        for engine in engines:
+            _ensure_ollama_ready(engine, attempts=5, retry_delay_s=2.0)
 
         risk_classifier_value = models.get("risk_classifier_path")
         risk_classifier_path = _resolve(root, risk_classifier_value) if risk_classifier_value else None

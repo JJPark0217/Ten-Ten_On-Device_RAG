@@ -7,6 +7,12 @@ from pathlib import Path
 from typing import Iterator
 
 
+def get_user_version(connection: sqlite3.Connection) -> int:
+    """Read SQLite's application-managed schema version (PRAGMA user_version)."""
+    row = connection.execute("PRAGMA user_version").fetchone()
+    return int(row[0])
+
+
 def connect_database(
     database_path: str | Path,
     *,

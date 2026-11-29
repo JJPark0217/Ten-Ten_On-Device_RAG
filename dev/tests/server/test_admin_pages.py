@@ -206,3 +206,19 @@ def test_upload_page_has_a_message_for_every_failure_reason(admin):
     assert server_codes <= set(messages), server_codes - set(messages)
     for code, message in _FAILURE_MESSAGES.items():
         assert messages[code] == message, code
+
+
+def test_devices_page_exposes_token_reset_action_for_active_devices(admin):
+    text = _page(admin, "/admin/devices", "단말기 관리")
+    assert 'data-action="reset-credential"' in text
+    assert 'endpoint+="/reset-credential"' in text
+    assert 'action==="reset-credential"' in text
+    assert "requestAdminPassword()" in text
+
+
+def test_upload_page_prefers_server_result_over_reason_code_message(admin):
+    # 서버의 result는 늘 사용자용 한국어 문구다. 사유 코드 문구를 먼저 쓰면 처리 중인 중복
+    # ('이미 등록 처리 중인 문서입니다.')도 '이미 등록된 문서입니다.'로 보인다(ISS-168).
+    text = _page(admin, "/admin/upload", "문서 등록")
+    assert 'file.result||failureMessages[file.reason]||""' in text
+    assert 'failureMessages[file.reason]||file.result' not in text

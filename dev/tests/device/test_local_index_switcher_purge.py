@@ -554,7 +554,7 @@ def test_잠금을_기다리는_동안_지울_것이_사라지면_아무것도_�
 
 
 def test_잠금을_기다리는_동안_다른_연결이_쓰기_트랜잭션을_시작할_수_있다(switcher, connect, store, db_path):
-    """롤백 저널 파일 DB. 쓰기 잠금을 기다리는 동안 SQLite 트랜잭션·연결을 쥐고 있지 않다."""
+    """WAL 파일 DB. 쓰기 잠금을 기다리는 동안 SQLite 트랜잭션·연결을 쥐고 있지 않다."""
     _scenario(connect, store)
     holder, release = hold_read_lock(switcher.index_lock)
     try:
@@ -562,7 +562,7 @@ def test_잠금을_기다리는_동안_다른_연결이_쓰기_트랜잭션을_�
         assert wait_until(lambda: switcher.index_lock.writers_waiting == 1)
         other = sqlite3.connect(str(db_path), timeout=0, isolation_level=None)
         try:
-            assert other.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            assert other.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             other.execute("BEGIN IMMEDIATE")
             other.execute("INSERT INTO device_settings (key, value) VALUES ('probe', '1')")
             other.execute("DELETE FROM device_settings WHERE key = 'probe'")

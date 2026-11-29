@@ -147,3 +147,77 @@ def test_non_integer_seed_is_rejected(seed):
 def test_nonpositive_token_limit_is_rejected():
     with pytest.raises(ValueError):
         AnswerGenerator(tokens_by_mode={"NORMAL": 0}).regenerate(_answer(), 5, _Engine(), temperature=0.7)
+
+
+# ---------------------------------------------------------------- 시스템 지시문 (ISS-014, #126 후속)
+
+class _SystemEngine(_Engine):
+    def generate(self, prompt, options, *, system_prompt=None):
+        self.calls.append((prompt, options, system_prompt))
+        return LlmOutput("새 답변", None, 1.0)
+
+
+def _chat_answer():
+    return dataclasses.replace(_answer(prompt="[근거]\n[1] 근거\n[질문] 질문"), system_prompt="지시문")
+
+
+def test_regenerate_passes_system_prompt_separately_when_engine_accepts_it():
+    engine = _SystemEngine()
+    AnswerGenerator().regenerate(_chat_answer(), 5, engine, temperature=0.7)
+    prompt, _options, system_prompt = engine.calls[0]
+    assert (prompt, system_prompt) == ("[근거]\n[1] 근거\n[질문] 질문", "지시문")
+
+
+def test_regenerate_joins_system_prompt_for_engine_without_system_message():
+    # 지시문을 따로 받지 못하는 엔진에서도 지시문이 빠지지 않고, 한 덩어리 프롬프트 모양으로 들어간다.
+    engine = _Engine()
+    new = AnswerGenerator().regenerate(_chat_answer(), 5, engine, temperature=0.7)
+    prompt, _options = engine.calls[0]
+    assert prompt == "[시스템] 지시문\n[근거]\n[1] 근거\n[질문] 질문"
+    # 결과에는 실제로 보낸 프롬프트를 남긴다.
+    assert (new.prompt, new.system_prompt) == ("[시스템] 지시문\n[근거]\n[1] 근거\n[질문] 질문", None)
+
+
+def test_regenerate_without_system_prompt_keeps_prompt_as_is():
+    engine = _Engine()
+    AnswerGenerator().regenerate(_answer(), 5, engine, temperature=0.7)
+    assert engine.calls[0][0] == "근거와 질문이 든 프롬프트"
+
+
+class _UnreadableGenerate:
+    """inspect.signature가 TypeError를 내는 호출 객체(시그니처를 못 읽는 엔진)."""
+    __signature__ = 1
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, prompt, options, **kwargs):
+        self.calls.append((prompt, kwargs))
+        return LlmOutput("새 답변", None, 1.0)
+
+
+def test_regenerate_joins_system_prompt_when_engine_signature_is_unreadable():
+    # 시그니처를 못 읽으면 system_prompt를 넘기지 못하므로, 지시문을 합쳐서라도 지킨다.
+    engine = dataclasses.make_dataclass("UnreadableEngine", ["model_id", "generate"])("x", _UnreadableGenerate())
+    AnswerGenerator().regenerate(_chat_answer(), 5, engine, temperature=0.7)
+    prompt, kwargs = engine.generate.calls[0]
+    assert prompt == "[시스템] 지시문\n[근거]\n[1] 근거\n[질문] 질문"
+    assert kwargs == {}
+
+
+def test_regenerate_keeps_split_prompt_when_engine_takes_system_message():
+    new = AnswerGenerator().regenerate(_chat_answer(), 5, _SystemEngine(), temperature=0.7)
+    assert (new.prompt, new.system_prompt) == ("[근거]\n[1] 근거\n[질문] 질문", "지시문")
+
+
+def test_first_generation_sends_one_block_prompt_to_engine_without_system_message():
+    # 시스템 메시지를 받지 못하는 엔진(단말기 LlamaCppEngine 같은 꼴)에는 지시문이 든 한 덩어리를 보내고,
+    # 결과에도 system_prompt를 남기지 않는다.
+    from types import SimpleNamespace
+    from ondevice_rag.ragcore.generation.evidence_prompt_builder import EvidencePromptBuilder
+    hit = SimpleNamespace(doc_name="매뉴얼", version="1.0", page=1, section="점검", chunk_id="c1", text="압력 3 bar")
+    engine = _Engine()
+    answer = AnswerGenerator(prompt_builder=EvidencePromptBuilder(n_ctx=4096, reserve_tokens=0)).generate(
+        "압력은?", [hit], ProcessingMode.NORMAL, engine)
+    assert answer.system_prompt is None
+    assert engine.calls[0][0].startswith(EvidencePromptBuilder.HEADER)
