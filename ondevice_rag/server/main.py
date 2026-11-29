@@ -6,7 +6,12 @@ import logging
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+from ondevice_rag.ragcore.domain.api_schemas import ErrorResponse
+from ondevice_rag.ragcore.domain.enums import ErrorCode
 
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database import connect_database
@@ -194,6 +199,19 @@ def create_app(
             settings_connection.close()
 
     app = FastAPI(title="Ten-Ten On-Device RAG Management Server", version="0.2.0", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error_handler(request, exc: RequestValidationError):
+        # Keep FastAPI's 422 responses consistent with the public API error contract.
+        body = ErrorResponse(
+            code=ErrorCode.INVALID_INPUT,
+            message="요청 형식이 올바르지 않습니다.",
+        )
+        return JSONResponse(
+            status_code=422,
+            content=body.model_dump(mode="json"),
+        )
+
     app.state.config = config
     app.state.data_root = resolved_data_root
     app.state.database_path = db_path
