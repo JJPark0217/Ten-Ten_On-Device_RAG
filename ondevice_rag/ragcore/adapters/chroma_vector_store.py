@@ -9,7 +9,7 @@ _FIELDS = ("doc_id", "doc_name", "version", "page", "section", "access_level", "
 
 
 class ChromaVectorStore:
-    def __init__(self, path: str | Path, collection_name: str = "manual_chunks", client=None):
+    def __init__(self, path: str | Path, collection_name: str | None = "manual_chunks", client=None):
         if client is None:
             import chromadb
             client = chromadb.PersistentClient(path=str(path))
@@ -19,7 +19,9 @@ class ChromaVectorStore:
         self._cache_lock = RLock()
 
     def _collection(self, name=None, create=False):
-        name = name or self.collection_name
+        name = self.collection_name if name is None else name
+        if not name:
+            raise ValueError("collection must be specified")
         if create:
             return self.client.get_or_create_collection(name=name, metadata={"hnsw:space": "cosine"})
         try:
@@ -30,6 +32,8 @@ class ChromaVectorStore:
             raise
 
     def add_chunks(self, chunks, vectors, collection: str | None = None) -> None:
+        if collection is None and self.collection_name is None:
+            raise ValueError("collection must be specified")
         if not chunks:
             return
         vectors = np.asarray(vectors, dtype=np.float32)
@@ -111,3 +115,11 @@ class ChromaVectorStore:
 
     def list_collections(self) -> list[str]:
         return sorted(item if isinstance(item, str) else item.name for item in self.client.list_collections())
+
+    def get_texts(self, chunk_ids: list[str], collection: str | None = None) -> dict[str, str]:
+        coll = self._collection(collection)
+        if coll is None or not chunk_ids:
+            return {}
+        result = coll.get(ids=list(dict.fromkeys(chunk_ids)), include=["documents"])
+        return {uid: text for uid, text in zip(result["ids"], result["documents"] or [])
+                if text is not None}
