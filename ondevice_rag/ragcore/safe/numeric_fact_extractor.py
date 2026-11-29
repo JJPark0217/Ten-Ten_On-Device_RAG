@@ -203,12 +203,6 @@ class NumericFactExtractor:
             return val, "A"
         return val, unit
 
-    def _state_words(self):
-        """Words of every operating/alarm-like group: not a location, 범위 or 허용값 (as post_states)."""
-        return [word for group, words in self.qualifier_groups.items()
-                if group not in _LOCATION_GROUPS and group not in ("범위", "허용값")
-                for word in words]
-
     def _context(self, section: str, start: int, end: int, number_start: int,
                  number_end: int, *, suffix_end: int, is_range: bool = False,
                  clause_start: int = 0, tolerance_follows: bool = False) -> str:
@@ -422,20 +416,6 @@ class NumericFactExtractor:
                                     found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
                                     if found:
                                         suffix_end = min(suffix_end, match.end() + found.start(1))
-                            # '압력 100 kPa 경보 150 kPa': a lone state word between two values
-                            # (ISS-153 N6) also belongs to the next value. Only the bare word
-                            # moves; a conditional suffix such as '에서 경보' stays with this value.
-                            # A sentence that also puts a state word after its last value
-                            # ('100 kPa 경보 150 kPa 정지') writes states after values, so
-                            # nothing moves there (moving would turn 100 into an operating value).
-                            states_after_values = any(
-                                re.match(r"\s*" + re.escape(word), section[values[-1].end():], re.IGNORECASE)
-                                for word in self._state_words())
-                            if not states_after_values and any(
-                                    re.fullmatch(r"\s*" + re.escape(word) + r"(?:값)?\s*[:=]?\s*",
-                                                 tail, re.IGNORECASE)
-                                    for word in self._state_words()):
-                                suffix_end = min(suffix_end, match.end())
                         # The previous measurement is a hard left boundary.
                         prior_end = values[i - 1].end() if i else 0
                         prior_label_end = max((le for ls, le, _ in labels

@@ -531,21 +531,3 @@ def test_tolerance_interval_is_not_an_operating_range(tolerance):
 
 def test_tolerance_intervals_differing_from_each_other_conflict():
     assert _result("압력 허용 오차 -5~+5 kPa", "압력 허용 오차 -2 kPa 이상 +2 kPa 이하").reason is AbstainReason.VALUE_CONFLICT
-
-
-# ISS-153 N6 (#125 검토): 값 뒤에 상태를 쓰는 문장은 앞 값을 운전값으로 바꾸지 않는다.
-@pytest.mark.parametrize("left,right", [
-    ("압력 100 kPa 경보 150 kPa 정지", "정상 압력 120 kPa"),
-    ("압력 100 kPa 경보 150 kPa 정지", "압력 100 kPa 경보, 150 kPa 정지"),
-])
-def test_states_after_values_do_not_create_operating_conflict(left, right):
-    assert _result(left, right).passed
-
-
-def test_temperature_trip_sentence_does_not_conflict_with_normal_value():
-    assert _result("온도 80 °C 경보 90 °C 트립", "정상 온도 60 °C", terms=("온도",)).passed
-
-
-def test_state_before_next_value_still_finds_real_operating_conflict():
-    # 상태 앞 꼴('경보 150 kPa')은 옮겨지므로, 두 문서의 운전값 120과 100은 충돌이다.
-    assert _result("정상 압력 120 kPa 경보 150 kPa", "정상 압력 100 kPa").reason is AbstainReason.VALUE_CONFLICT
