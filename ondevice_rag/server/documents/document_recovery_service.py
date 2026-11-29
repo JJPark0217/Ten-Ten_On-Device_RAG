@@ -100,8 +100,10 @@ class DocumentRecoveryService:
             except Exception:
                 failed += 1
 
-        # Re-read the catalog after PROCESSING recovery: if a retry failed after its
-        # row was removed, that original is now an orphan and is handled in this pass.
+        # Re-read the catalog after PROCESSING recovery. A PROCESSING original whose retry
+        # failed is not retried again in this pass (it was counted once above). On the next
+        # startup it is handled by what is left: a PROCESSING row is retried as PROCESSING,
+        # an original without a row is retried as an orphan.
         connection = self.db_connect()
         try:
             known = {
