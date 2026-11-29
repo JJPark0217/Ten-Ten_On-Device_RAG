@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ondevice_rag.ragcore.domain.exceptions import GenerationCancelled
+from ondevice_rag.ragcore.adapters.special_tokens import neutralize_special_marks
 from ondevice_rag.ragcore.domain.objects import GenerationOptions, LlmOutput
 
 
@@ -51,10 +52,11 @@ class OllamaEngine:
             raise TypeError("text must be a string")
         if self.tokenizer is None:
             raise RuntimeError("OllamaEngine requires the configured local tokenizer for token counting")
+        safe_text = neutralize_special_marks(text)
         try:
-            encoded = self.tokenizer.encode(text, add_special_tokens=False)
+            encoded = self.tokenizer.encode(safe_text, add_special_tokens=False)
         except TypeError:
-            encoded = self.tokenizer.encode(text)
+            encoded = self.tokenizer.encode(safe_text)
         return len(encoded)
 
     def generate(
@@ -86,7 +88,7 @@ class OllamaEngine:
             ollama_options["seed"] = int(options.seed)
         payload = {
             "model": self.model_id,
-            "prompt": prompt,
+            "prompt": neutralize_special_marks(prompt),
             "stream": True,
             "keep_alive": self.keep_alive,
             "options": ollama_options,
