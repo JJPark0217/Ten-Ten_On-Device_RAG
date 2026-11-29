@@ -36,7 +36,7 @@
 알아 둘 것:
     - 원문 창: 출처(SourceRef)에는 본문이 없어서 source_text(chunk_id → 본문)로 찾는다. 단말기 보류 안내는 근거
       chunk 본문을 결과에 담아 오므로 그것을 먼저 쓴다. 찾지 못하면 text는 None이고 화면은 '원문을 찾지 못했습니다'를
-      보인다. VectorStore에 chunk_id로 본문을 읽는 메서드가 아직 없다(조립 D-40에서 넘길 것이 없음, ISS-133).
+      보인다. 조립(D-40)은 활성 컬렉션에서 본문을 읽는 SourceTextLookup(VectorStore.get_texts)을 넘긴다(ISS-133).
     - 다음 행동 문구: AbstainNotice.next_action이 화면 문구인지 화면에 대한 지시(4.8절 표의 '충돌 문서의 출처 표시')인지
       정해지지 않아(ISS-134), 문장으로 안내하는 두 사유(NO_RESULT·LOW_CONFIDENCE)만 이 모듈의 문구를 쓴다. 나머지
       사유는 장비 후보 버튼·문서별 값·출처 버튼이 다음 행동이다.
@@ -657,7 +657,8 @@ class UiEndpoints:
     sync        DeviceSyncAgent. None이면 '지금 동기화'를 쓸 수 없다(503).
     connect     DB 연결을 여는 함수(`with connect() as conn:`, 정상 종료면 commit). 오프라인 모드 고정 값을 쓴다.
     monitor     ConnectionMonitor. 고정을 켜면 pause(), 끄면 start()로 heartbeat를 다시 시작한다(6.3절).
-    source_text chunk_id로 원문을 찾는 함수(없으면 원문 창이 '찾지 못했습니다'를 보인다, ISS-133).
+    source_text chunk_id로 원문을 찾는 함수(없으면 원문 창이 '찾지 못했습니다'를 보인다, ISS-133). many(chunk_ids)
+                -> dict도 있으면(SourceTextLookup) 말풍선 하나의 출처를 그것으로 한 번에 찾는다.
     verifications PostVerificationInbox(P-10). 사후 검증 결과 화면의 목록·확인과 알림 건수에 쓴다. None이면
                 /ui/verifications가 503이고, unread_count를 따로 넘기지 않았으면 배지를 보이지 않는다.
     unread_count  사후 검증 알림 건수 함수(P-10). 예전 조립과의 호환용이다. verifications를 넘기면 이 값은 쓰지
@@ -704,7 +705,7 @@ class UiEndpoints:
         # seq는 이 객체(단말기 앱 프로세스)마다 0부터 센다. 앱만 다시 시작하고 화면은 그대로면 seq가 줄어드므로,
         # 화면이 알아차리게 프로세스마다 다른 값을 함께 보낸다
         self._sync_epoch = uuid.uuid4().hex
-        self._source_warned = False
+        self._source_warned: set[str] = set()   # 원문 조회에서 이미 경고한 예외 종류
         if sync is not None:
             first = self._sync_progress()
             if first is not None:
@@ -804,14 +805,16 @@ class UiEndpoints:
         evidence: tuple[RetrievedChunk, ...] = abstain.evidence if abstain is not None else ()
         evidence_text = {c.chunk_id: c.text for c in evidence}
 
-        def text_of(chunk_id: str) -> str | None:
-            if chunk_id in evidence_text:
-                return evidence_text[chunk_id]
-            return self._lookup_source(chunk_id)
-
         refs = [_Ref(s.no, s.doc_name, s.version, s.page, s.section, s.chunk_id) for s in result.sources]
         if not refs and evidence:     # 단말기 보류 안내: 출처 대신 근거 chunk가 온다
             refs = [_Ref(i, c.doc_name, c.version, c.page, c.section, c.chunk_id) for i, c in enumerate(evidence, 1)]
+        # 말풍선 하나의 원문은 한 번에 찾는다(출처마다 잠금을 기다리면 정리 중에 응답이 출처 수만큼 늦어진다, ISS-133)
+        found = self._lookup_sources([r.chunk_id for r in refs if r.chunk_id not in evidence_text])
+
+        def text_of(chunk_id: str) -> str | None:
+            if chunk_id in evidence_text:
+                return evidence_text[chunk_id]
+            return found.get(chunk_id)
 
         # DB 버전과 동기화 시각(I-38, 시안 'DB v57 · 11-11 09:20'). 동기화 시각은 단말기가 그 DB 버전을 받은 시각이라,
         # 서버 답변은 서버 DB 버전이 단말기 DB 버전과 같을 때만 붙인다(다르면 단말기 시각이 서버 DB의 시각처럼 보인다)
@@ -869,17 +872,38 @@ class UiEndpoints:
             }
         return payload
 
-    def _lookup_source(self, chunk_id: str) -> str | None:
-        if self._source_text is None:
-            return None
+    def _lookup_sources(self, chunk_ids: list[str]) -> dict[str, str]:
+        """chunk_id들의 원문. 찾은 것만 돌려준다(빈 문자열·문자열이 아닌 값은 못 찾은 것).
+
+        source_text에 묶음 조회(many(chunk_ids) -> dict)가 있으면 한 번만 부른다(SourceTextLookup: 잠금 한 번).
+        없으면 하나씩 부르되, 예외가 나면 나머지는 찾지 않는다. 같은 원인으로 출처마다 기다리지 않게 하려는 것이다.
+        """
+        ids = list(dict.fromkeys(chunk_ids))
+        if self._source_text is None or not ids:
+            return {}
+        found: dict[str, Any] = {}
+        many = getattr(self._source_text, "many", None)
         try:
-            text = self._source_text(chunk_id)
-        except Exception:
-            if not self._source_warned:   # 원문 창마다 같은 경고가 쌓이지 않게 한 번만
-                self._source_warned = True
-                logger.warning("원문을 찾지 못했습니다: chunk_id=%s", chunk_id, exc_info=True)
-            return None
-        return text if isinstance(text, str) and text else None
+            if callable(many):
+                found = dict(many(ids))
+            else:
+                for chunk_id in ids:
+                    found[chunk_id] = self._source_text(chunk_id)
+        except Exception as error:
+            self._note_source_failure(error, ids)
+        return {cid: text for cid, text in found.items() if cid in ids and isinstance(text, str) and text}
+
+    def _note_source_failure(self, error: Exception, chunk_ids: list[str]) -> None:
+        """원문 조회 실패를 남긴다. 읽기 잠금 대기 초과(정리·전체 삭제 중, 예상된 상황)는 INFO로 매번 남기고,
+        그 밖의 예외는 종류마다 한 번만 경고한다(원문 창마다 같은 경고가 쌓이지 않게. 대기 초과가 경고 한 번을
+        먼저 써 버려 나중의 진짜 오류가 묻히지 않게)."""
+        if isinstance(error, TimeoutError):
+            logger.info("동기화 정리 중이라 원문을 읽지 못했습니다(다시 질문하면 보입니다): chunk_id=%s", chunk_ids)
+            return
+        kind = type(error).__name__
+        if kind not in self._source_warned:
+            self._source_warned.add(kind)
+            logger.warning("원문을 찾지 못했습니다: chunk_id=%s", chunk_ids, exc_info=True)
 
     # ------------------------------------------------------------ 상태 (I-27)
 

@@ -52,7 +52,10 @@
 
 알아 둘 것:
     - QueryResult.risk_level은 파이프라인이 담는다(ISS-124). 서버 응답 본문(8.2절 result)에는 이 칸이 없어서
-      result_from_body로 만든 결과와 전송 실패 결과는 None이다. 아직 record_offline에 넘기지 않아 offline_history.risk_level은 지금 NULL로 남는다. 질문 원문·시각·당시 권한 등급은 이 클래스가 넘긴다.
+      result_from_body로 만든 결과와 전송 실패 결과는 None이다. 이력에는 단말기가 처리한 결과만 남으므로, 이 클래스가
+      그 값을 record_offline에 넘겨 offline_history.risk_level에 적는다(파이프라인이 담지 않았으면 NULL). 값이
+      RiskLevel로 읽히지 않으면 경고를 남기고 NULL로 적는다(위험도 하나 때문에 이력을 잃지 않게). 질문 원문·시각·당시
+      권한 등급도 이 클래스가 넘긴다.
     - 파이프라인이 run()에서 운용 모드를 받지 않는 모양이어도 맞도록, 단말기에서 처리한 결과의 operating_mode·
       processed_by는 이 클래스가 실제 값으로 고친다(받는 파이프라인에는 OPTIONAL_RUN_ARGS로 넘긴다).
     - 403으로 SUSPENDED를 저장할 때 이미 보낸 heartbeat가 있어도, 연결 모니터는 요청을 보내는 사이 저장된
@@ -101,6 +104,7 @@ from ondevice_rag.ragcore.domain.enums import (
     QueryJobFailReason,
     QueryJobStatus,
     QueryStatus,
+    RiskLevel,
 )
 from ondevice_rag.ragcore.domain.exceptions import GenerationCancelled
 from ondevice_rag.ragcore.domain.objects import AbstainNotice, QueryResult, ResourceSnapshot, SearchScope
@@ -263,6 +267,21 @@ def result_from_body(body: QueryResultBody) -> QueryResult:
         abstain=abstain,
         answer_check=body.answer_check,
     )
+
+
+def _history_risk_level(result: QueryResult) -> RiskLevel | None:
+    """이력에 적을 위험도(ISS-124). 결과의 risk_level을 RiskLevel로 읽고, 없으면 None.
+
+    문자열 값('HIGH')도 RiskLevel로 바꾼다. 읽을 수 없는 값이면 경고를 남기고 None이다. record_offline은
+    RiskLevel이 아니면 TypeError를 내는데, 그러면 위험도 하나 때문에 이력 한 건을 통째로 잃기 때문이다."""
+    value = getattr(result, "risk_level", None)
+    if value is None or isinstance(value, RiskLevel):
+        return value
+    try:
+        return RiskLevel(value)
+    except (ValueError, TypeError):
+        logger.warning("위험도 값 %r를 읽을 수 없어 이력에는 비워 둡니다: query_id=%s", value, result.query_id)
+        return None
 
 
 class DeviceQueryCoordinator:
@@ -547,12 +566,15 @@ class DeviceQueryCoordinator:
     def _record(
         self, result: QueryResult, switched: bool, question: str, asked_at: datetime, access_level: int
     ) -> None:
-        """오프라인 이력을 남긴다. 실패해도 사용자에게 답은 보여 줘야 하므로 기록만 하고 넘어간다."""
+        """오프라인 이력을 남긴다. 실패해도 사용자에게 답은 보여 줘야 하므로 기록만 하고 넘어간다.
+        위험도는 파이프라인이 결과에 담은 값을 넘긴다(ISS-124). 단말기 사후 검증 수신함(P-10)이 HIGH 위험 불일치를
+        먼저 보이는 정렬에 쓰고, 이력 업로드에도 실린다."""
         try:
             with self._connect() as conn:
                 self.history.record_offline(
                     conn, result, switched,
                     question=question, asked_at=asked_at, access_level_at_query=access_level,
+                    risk_level=_history_risk_level(result),
                 )
         except Exception:
             logger.exception("오프라인 이력을 남기지 못했습니다: query_id=%s", result.query_id)

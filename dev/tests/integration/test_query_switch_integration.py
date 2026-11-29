@@ -35,6 +35,7 @@ def assert_switched(w, result, notice: str) -> None:
     history, = w.stack.history_rows()
     assert history["question"] == QUESTION and history["upload_status"] == "PENDING"
     assert history["switched_to_offline"] == 1 and history["access_level_at_query"] == 2
+    assert result.risk_level is not None and history["risk_level"] == result.risk_level.value   # 질의 경로가 위험도를 넘긴다(ISS-124)
     assert w.stack.progress.snapshot().notice == notice
 
 

@@ -33,6 +33,7 @@ from ondevice_rag.device.models import ServerApiError
 from ondevice_rag.device.sync.offline_history_uploader import OfflineHistoryUploader
 from ondevice_rag.device.storage.device_settings_repository import DeviceSettingsRepository
 from ondevice_rag.device.sync.local_index_switcher import LocalIndexSwitcher
+from ondevice_rag.device.ui.source_text_lookup import SourceTextLookup
 from ondevice_rag.device.ui.ui_routes import JobState
 from ondevice_rag.ragcore.domain.enums import FinalProcessingMode, OperatingMode, ProcessedBy, QueryStatus
 from ondevice_rag.ragcore.domain.objects import QueryResult
@@ -296,6 +297,10 @@ def test_start_wires_components_as_promised(app_factory):
     assert isinstance(app.sync_agent._uploader, OfflineHistoryUploader) and app.sync_agent._uploader._api is app.api
     assert app.sync_agent._inbox is app.verification_inbox and app.verification_inbox._api is app.api
     assert app.endpoints._verifications is app.verification_inbox
+    # 원문 창(ISS-133): 같은 Vector DB·index_lock으로 활성 컬렉션의 본문을 읽는다
+    lookup = app.endpoints._source_text
+    assert isinstance(lookup, SourceTextLookup)
+    assert lookup._store is core.store and lookup._index_lock is app.index_lock and lookup._connect is app.connect
     status = app.endpoints.get_status()
     assert status.status == 200 and status.body["sync"]["available"] is True
 
@@ -412,6 +417,58 @@ def test_offline_question_runs_through_real_switcher_and_records_history(app_fac
     assert rows == [("비상 정지 절차는?", "PENDING", 2)]
 
 
+def test_offline_answer_shows_source_text_and_records_risk(app_factory):
+    # ISS-133: 출처의 원문 창은 활성 컬렉션의 chunk 본문을 보인다(실제 조립: SourceTextLookup → Vector DB get_texts).
+    # ISS-124: 파이프라인이 담은 위험도가 이력에 남는다
+    import numpy as np
+    from ondevice_rag.ragcore.domain.enums import RiskLevel
+    from ondevice_rag.ragcore.domain.objects import ChunkRecord, SourceRef
+
+    store = FakeVectorStore()
+    text = "주 차단기를 내린 뒤 연료 밸브를 잠근다."
+    store.add_chunks([ChunkRecord(chunk_id="7-00000", doc_id=7, doc_name="운용교범", version="2", page=4,
+                                  section="비상 정지", access_level=1, equipment="MEP-803A", text=text, chunk_seq=0)],
+                     np.eye(1, 4, dtype=np.float32), "chunks_57_x")
+
+    class SourcesPipeline(FakePipeline):
+        def run(self, question, scope, resource) -> QueryResult:
+            self.calls.append((question, scope, resource))
+            return QueryResult(query_id="dev-1", status=QueryStatus.ANSWERED,
+                               processing_mode=FinalProcessingMode.NORMAL, processed_by=ProcessedBy.DEVICE,
+                               operating_mode=OperatingMode.OFFLINE, db_version=scope.db_version,
+                               answer="주 차단기를 내린다 [1][2]", risk_level=RiskLevel.HIGH,
+                               sources=(SourceRef(1, "운용교범", "2", 4, "비상 정지", "7-00000"),
+                                        SourceRef(2, "운용교범", "2", 5, "점검", "7-00099")))   # 없는 chunk
+
+    class Core(FakeCore):
+        def pipeline(self, parts):
+            self._check("pipeline")
+            self.pipeline_obj = SourcesPipeline(parts)
+            return self.pipeline_obj
+
+    app = app_factory(Core(store=store))
+    m.open_device_database(app.config.paths)
+    write_settings(app, {"device_status": "ACTIVE", "applied_level": 2, "db_version": 57,
+                         "active_collection": "chunks_57_x"})
+    conn = sqlite3.connect(app.config.paths.db)
+    conn.execute("INSERT INTO local_documents (doc_id, collection, doc_name, version, access_level, equipment, "
+                 "chunk_count, status, staged_at, activated_at) VALUES (7, 'chunks_57_x', '운용교범', '2', 1, "
+                 "'MEP-803A', 1, 'ACTIVE', '2026-11-13T00:00:00+00:00', '2026-11-13T00:00:00+00:00')")
+    conn.commit()
+    conn.close()
+    app.start()
+    job_id = app.endpoints.post_query({"question": "비상 정지 절차는?"}).body["job_id"]
+    deadline = time.monotonic() + 10
+    while app.worker.view(job_id).state is JobState.RUNNING and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert app.worker.view(job_id).state is JobState.DONE
+    sources = app.endpoints.get_query(job_id).body["result"]["sources"]
+    assert [s["text"] for s in sources] == [text, None]      # 활성 컬렉션의 본문, 없는 chunk는 None
+    conn = sqlite3.connect(app.config.paths.db)
+    assert conn.execute("SELECT risk_level FROM offline_history").fetchall() == [("HIGH",)]
+    conn.close()
+
+
 def test_missing_core_stops_start_by_default(app_factory):
     app = app_factory(FakeCore(missing={"pipeline"}))
     with pytest.raises(DeviceStartError) as raised:
@@ -433,6 +490,7 @@ def test_missing_core_allowed_for_development(app_factory, caplog):
     assert sum("없이 시작합니다" in r.message for r in caplog.records) == 2
     # Vector DB가 없으면 시작 정리를 건너뛰고 동기화 워커를 시작하지 않는다(전체 삭제가 30초마다 실패하지 않게)
     assert app.sync_agent is None and app.endpoints._sync is None
+    assert app.endpoints._source_text is None                  # 원문 창은 '찾지 못했습니다'(ISS-133)
     assert app.endpoints.post_sync().status == 503
     assert any("동기화 워커를 시작하지 않습니다" in r.message for r in caplog.records)
     assert any("시작 정리" in r.message and r.levelno == logging.WARNING for r in caplog.records)
@@ -541,20 +599,42 @@ def test_default_core_builds_store_with_path(tmp_path, monkeypatch):
     class Store:
         def __init__(self, path, collection_name="manual_chunks", client=None):
             self.path = path
+            self.collection_name = collection_name
 
     class Module:
         ChromaVectorStore = Store
 
     monkeypatch.setattr(m.importlib, "import_module", lambda name: Module)
     cfg = config_for(tmp_path)
-    assert DefaultDeviceCore().vector_store(cfg).path == cfg.paths.chroma
+    store = DefaultDeviceCore().vector_store(cfg)
+    assert store.path == cfg.paths.chroma
+    assert store.collection_name is None      # 기본 컬렉션 없음: 컬렉션을 빠뜨린 호출은 오류가 된다(ISS-084 ①)
 
 
 def test_default_core_vector_store_matches_real_chroma_constructor():
-    """실제 ChromaVectorStore(C-26~C-29)의 생성자가 D-40이 넘기는 path를 받는다(chromadb 없이 서명만 본다)."""
+    """실제 ChromaVectorStore(C-26~C-29)의 생성자가 D-40이 넘기는 인자를 받는다(chromadb 없이 서명만 본다)."""
     import inspect
     from ondevice_rag.ragcore.adapters.chroma_vector_store import ChromaVectorStore
-    inspect.signature(ChromaVectorStore).bind(path="var/chroma")
+    inspect.signature(ChromaVectorStore).bind(path="var/chroma", collection_name=None)
+
+
+def test_device_store_without_default_collection_refuses_calls_without_collection():
+    """ISS-084 ①: 단말기 조립과 같이 collection_name=None으로 만든 실제 ChromaVectorStore는 컬렉션을 빠뜨린 호출을
+    기본 컬렉션(manual_chunks)으로 조용히 처리하지 않고 ValueError를 낸다(chromadb 없이 가짜 client로 본다)."""
+    import numpy as np
+    from ondevice_rag.ragcore.adapters.chroma_vector_store import ChromaVectorStore
+
+    class Client:                                       # 부르면 안 된다: 컬렉션 이름을 고르기 전에 막혀야 한다
+        def __getattr__(self, name):
+            raise AssertionError(f"client.{name}을 부르면 안 됩니다")
+
+    store = ChromaVectorStore("var/chroma", collection_name=None, client=Client())
+    with pytest.raises(ValueError):
+        store.search_similar(np.zeros(4, dtype=np.float32), 3, {})
+    with pytest.raises(ValueError):
+        store.get_texts(["c1"])
+    with pytest.raises(ValueError):
+        store.count_chunks_of_document(1)
 
 
 # ---------------------------------------------------------------- 공통 코어 연결 (D-40 pipeline, 실제 QueryPipeline)
@@ -1175,11 +1255,11 @@ def test_broken_sensor_stops_at_step_4(app_factory):
 
 def test_construct_keeps_real_errors_inside_constructor(tmp_path, monkeypatch):
     class Buggy:
-        def __init__(self, path):
+        def __init__(self, path, collection_name=None):
             len(None)                           # 생성자 안의 진짜 결함
 
     class Missing:
-        def __init__(self, path):
+        def __init__(self, path, collection_name=None):
             raise FileNotFoundError("chroma.sqlite3")
 
     for cls, expected in ((Buggy, TypeError), (Missing, MissingComponent)):
