@@ -690,3 +690,48 @@ def test_ollama_engine_sends_separate_chat_messages_and_marks_length_truncation(
     assert result.text == "partial answer"
     assert result.truncated is True
     engine.close()
+
+
+def test_answer_generator_preserves_chat_roles_and_truncation_on_regeneration():
+    from ondevice_rag.ragcore.domain.enums import ProcessingMode
+    from ondevice_rag.ragcore.domain.objects import LlmOutput
+    from ondevice_rag.ragcore.generation.answer_generator import AnswerGenerator
+    from ondevice_rag.ragcore.generation.evidence_prompt_builder import EvidencePromptBuilder
+
+    class _ChatEngine:
+        model_id = "qwen2.5:7b"
+
+        def __init__(self):
+            self.calls = []
+
+        def count_tokens(self, text):
+            return len(text.split())
+
+        def generate(self, prompt, options, *, system_prompt=None, cancel_requested=None):
+            self.calls.append((prompt, system_prompt, options.seed))
+            return LlmOutput("answer", None, 1.0, truncated=True)
+
+    engine = _ChatEngine()
+    builder = EvidencePromptBuilder(n_ctx=4096, reserve_tokens=0)
+    generator = AnswerGenerator(prompt_builder=builder)
+    evidence = [
+        SimpleNamespace(
+            doc_name="Manual",
+            version="1.0",
+            page=1,
+            section="Safety",
+            chunk_id="1-00001",
+            text="Wear protective equipment.",
+        )
+    ]
+
+    answer = generator.generate("How should I inspect it?", evidence, ProcessingMode.NORMAL, engine)
+    assert answer.system_prompt == builder.SYSTEM_PROMPT
+    assert "[근거]" in answer.prompt
+    assert "[질문]" in answer.prompt
+    assert answer.truncated is True
+
+    regenerated = generator.regenerate(answer, 43, engine, temperature=0.2)
+    assert engine.calls[1][0] == answer.prompt
+    assert engine.calls[1][1] == builder.SYSTEM_PROMPT
+    assert regenerated.truncated is True
