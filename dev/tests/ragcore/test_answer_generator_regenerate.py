@@ -208,3 +208,16 @@ def test_regenerate_joins_system_prompt_when_engine_signature_is_unreadable():
 def test_regenerate_keeps_split_prompt_when_engine_takes_system_message():
     new = AnswerGenerator().regenerate(_chat_answer(), 5, _SystemEngine(), temperature=0.7)
     assert (new.prompt, new.system_prompt) == ("[근거]\n[1] 근거\n[질문] 질문", "지시문")
+
+
+def test_first_generation_sends_one_block_prompt_to_engine_without_system_message():
+    # 시스템 메시지를 받지 못하는 엔진(단말기 LlamaCppEngine 같은 꼴)에는 지시문이 든 한 덩어리를 보내고,
+    # 결과에도 system_prompt를 남기지 않는다.
+    from types import SimpleNamespace
+    from ondevice_rag.ragcore.generation.evidence_prompt_builder import EvidencePromptBuilder
+    hit = SimpleNamespace(doc_name="매뉴얼", version="1.0", page=1, section="점검", chunk_id="c1", text="압력 3 bar")
+    engine = _Engine()
+    answer = AnswerGenerator(prompt_builder=EvidencePromptBuilder(n_ctx=4096, reserve_tokens=0)).generate(
+        "압력은?", [hit], ProcessingMode.NORMAL, engine)
+    assert answer.system_prompt is None
+    assert engine.calls[0][0].startswith(EvidencePromptBuilder.HEADER)
