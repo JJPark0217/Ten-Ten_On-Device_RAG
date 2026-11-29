@@ -248,3 +248,27 @@ def test_system_prompt가_없으면_보조_모델에_프롬프트를_그대로_�
     verifier.check(_ctx(), _primary())
     verifier.close()
     assert [prompt for prompt, _options in engine.calls] == ["프롬프트"]
+
+
+def test_시그니처를_못_읽는_보조_모델에도_지시문을_합쳐_전달한다():
+    class UnreadableGenerate:
+        __signature__ = 1   # inspect.signature가 TypeError를 낸다
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, prompt, options, **kwargs):
+            self.calls.append((prompt, kwargs))
+            return LlmOutput(GOOD, None, 1.0)
+
+    class Engine:
+        model_id = "unreadable"
+
+        def __init__(self):
+            self.generate = UnreadableGenerate()
+
+    engine = Engine()
+    verifier = _verifier([engine])
+    verifier.check(_ctx(), _primary(system_prompt="시스템 지침"))
+    verifier.close()
+    assert engine.generate.calls == [("[시스템] 시스템 지침\n프롬프트", {})]

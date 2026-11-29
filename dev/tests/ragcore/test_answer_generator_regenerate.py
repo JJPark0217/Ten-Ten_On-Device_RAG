@@ -181,3 +181,24 @@ def test_regenerate_without_system_prompt_keeps_prompt_as_is():
     engine = _Engine()
     AnswerGenerator().regenerate(_answer(), 5, engine, temperature=0.7)
     assert engine.calls[0][0] == "근거와 질문이 든 프롬프트"
+
+
+class _UnreadableGenerate:
+    """inspect.signature가 TypeError를 내는 호출 객체(시그니처를 못 읽는 엔진)."""
+    __signature__ = 1
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, prompt, options, **kwargs):
+        self.calls.append((prompt, kwargs))
+        return LlmOutput("새 답변", None, 1.0)
+
+
+def test_regenerate_joins_system_prompt_when_engine_signature_is_unreadable():
+    # 시그니처를 못 읽으면 system_prompt를 넘기지 못하므로, 지시문을 합쳐서라도 지킨다.
+    engine = dataclasses.make_dataclass("UnreadableEngine", ["model_id", "generate"])("x", _UnreadableGenerate())
+    AnswerGenerator().regenerate(_chat_answer(), 5, engine, temperature=0.7)
+    prompt, kwargs = engine.generate.calls[0]
+    assert prompt == "[시스템] 지시문\n[근거]\n[1] 근거\n[질문] 질문"
+    assert kwargs == {}
