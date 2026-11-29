@@ -276,7 +276,8 @@ class QueryPipeline:
         ctx.processing_mode = FinalProcessingMode.ERROR
         self._write_log(ctx)
         return QueryResult(ctx.query_id, QueryStatus.FAILED, FinalProcessingMode.ERROR,
-                           ctx.processed_by, ctx.operating_mode, ctx.db_version)
+                           ctx.processed_by, ctx.operating_mode, ctx.db_version,
+                           risk_level=ctx.risk.final_level if ctx.risk is not None else None)
 
     def _write_log(self, ctx):
         ctx.timing_ms["total"] = round((time.perf_counter() - ctx._started) * 1000, 3)
@@ -304,7 +305,9 @@ class QueryPipeline:
         if is_abstain:
             return QueryResult(ctx.query_id, QueryStatus.ABSTAINED, ctx.processing_mode,
                                ctx.processed_by, ctx.operating_mode, ctx.db_version, abstain=ctx.abstain,
-                               answer_check=ctx.answer_check)
+                               answer_check=ctx.answer_check,
+                               risk_level=ctx.risk.final_level if ctx.risk is not None else None)
         return QueryResult(ctx.query_id, QueryStatus.ANSWERED, ctx.processing_mode,
                            ctx.processed_by, ctx.operating_mode, ctx.db_version, answer=ctx.answer.text,
-                           sources=ctx.answer.sources, answer_check=ctx.answer_check)
+                           sources=ctx.answer.sources, answer_check=ctx.answer_check,
+                           risk_level=ctx.risk.final_level if ctx.risk is not None else None)
