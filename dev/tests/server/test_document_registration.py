@@ -117,3 +117,41 @@ def test_upload_with_missing_adapters_fails_explicitly_and_cleans_processing_row
     finally:
         check.close()
     assert not list((tmp_path / "originals").rglob("*.pdf"))
+
+
+def test_upload_treats_equivalent_and_fullwidth_version_digits_as_duplicates(server_database, tmp_path):
+    connect = _connect_to_fixture_db(server_database)
+    server_database.execute(
+        """INSERT INTO documents(
+            doc_name, version, access_level, equipment, status, chunk_count,
+            original_path, file_hash, uploaded_at
+        ) VALUES ('Manual', '1.2', 1, '공통', 'REGISTERED', 0,
+                  'originals/1/Manual_v1.2.pdf', 'existing-hash', CURRENT_TIMESTAMP)"""
+    )
+    server_database.commit()
+
+    class Worker:
+        def enqueue(self, *args, **kwargs):
+            raise AssertionError("an equivalent version must not be queued")
+
+    batches = UploadBatchStore()
+    service = DocumentRegistrationService(
+        db_connect=connect,
+        original_store=OriginalFileStore(tmp_path),
+        ingestion_worker=Worker(),
+        batch_store=batches,
+    )
+
+    parsed = service.parse_doc_key("Manual_v１.２.０.pdf")
+    assert parsed.doc_name == "Manual"
+    assert parsed.version == "１.２.０"
+
+    batch_id = service.accept_uploads([("Manual_v１.２.０.pdf", b"duplicate-pdf")], 1)
+    batch = service.get_batch(batch_id)
+
+    assert batch is not None and batch.completed
+    assert batch.duplicate_count == 1
+    assert batch.failure_count == 0
+    assert batch.files[0].status == "DUPLICATE"
+    assert server_database.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+    assert not list((tmp_path / "originals").rglob("*.pdf"))

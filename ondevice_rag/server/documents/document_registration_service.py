@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Iterable
 
+from ondevice_rag.ragcore.domain.versions import version_key
 from ondevice_rag.server.models import DocKey, UploadBatchResponse, UploadFileProgress
 
 _FILENAME = re.compile(r"^(.+)_v(\d+(?:\.\d+)*)\.pdf$", re.IGNORECASE)
@@ -103,12 +104,21 @@ class DocumentRegistrationService:
                     doc_name, version = self.parse_doc_key(filename)
                     connection = self.db_connect()
                     try:
-                        existing = connection.execute(
-                            "SELECT status FROM documents WHERE doc_name = ? AND version = ?",
-                            (doc_name, version),
-                        ).fetchone()
+                        candidates = connection.execute(
+                            "SELECT version, status FROM documents WHERE doc_name = ?",
+                            (doc_name,),
+                        ).fetchall()
                     finally:
                         connection.close()
+                    requested_version = version_key(version)
+                    existing = next(
+                        (
+                            row for row in candidates
+                            if requested_version is not None
+                            and version_key(row["version"]) == requested_version
+                        ),
+                        None,
+                    )
                     if existing is not None:
                         if existing["status"] == "DELETING":
                             self.batch_store.update_file(

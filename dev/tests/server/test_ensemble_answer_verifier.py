@@ -28,8 +28,10 @@ def _judge():
     return AnswerAgreementJudge(equipment_dictionary=EQUIPMENT, measured_terms=["압력"])
 
 
-def _primary(text=GOOD, mode=ProcessingMode.NORMAL, logprobs=(-0.1, -0.2)):
-    return GeneratedAnswer(text, (), mode, 6, "primary", "프롬프트", logprobs, 7)
+def _primary(text=GOOD, mode=ProcessingMode.NORMAL, logprobs=(-0.1, -0.2), system_prompt=None):
+    return GeneratedAnswer(
+        text, (), mode, 6, "primary", "프롬프트", logprobs, 7, system_prompt=system_prompt
+    )
 
 
 def _ctx():
@@ -206,3 +208,26 @@ def test_생성자_검증():
         EnsembleAnswerVerifier([Fake("a")], timeout_s=True)
     with pytest.raises(ValueError):
         EnsembleAnswerVerifier([Fake("a")], max_workers=0)
+
+
+def test_보조_모델에도_system_prompt와_user_prompt를_분리해_전달한다():
+    class ChatAware:
+        model_id = "chat-aware"
+
+        def __init__(self):
+            self.calls = []
+
+        def generate(
+            self, prompt, options, *, system_prompt=None, cancel_requested=None, timeout_s=None
+        ):
+            self.calls.append((prompt, system_prompt))
+            return LlmOutput(GOOD, None, 1.0)
+
+    engine = ChatAware()
+    verifier = _verifier([engine])
+    check = verifier.check(_ctx(), _primary(system_prompt="시스템 지침"))
+    verifier.close()
+
+    assert engine.calls == [("프롬프트", "시스템 지침")]
+    assert check.method is AnswerCheckMethod.ENSEMBLE
+    assert check.total == 2

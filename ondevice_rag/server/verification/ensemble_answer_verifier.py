@@ -60,10 +60,12 @@ class EnsembleAnswerVerifier:
             prompt=primary.prompt,
             token_logprobs=tuple(output.token_logprobs) if output.token_logprobs is not None else None,
             seed=primary.seed,
+            system_prompt=primary.system_prompt,
+            truncated=output.truncated,
         )
 
     @staticmethod
-    def _generate_secondary(engine, prompt, options, *, deadline, cancel_event):
+    def _generate_secondary(engine, prompt, system_prompt, options, *, deadline, cancel_event):
         if cancel_event.is_set():
             raise GenerationCancelled("Query cancelled")
         generate = engine.generate
@@ -73,6 +75,8 @@ class EnsembleAnswerVerifier:
             accepts_kwargs = any(
                 item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
             )
+            if "system_prompt" in parameters or accepts_kwargs:
+                kwargs["system_prompt"] = system_prompt
             if "cancel_requested" in parameters or accepts_kwargs:
                 kwargs["cancel_requested"] = cancel_event.is_set
             if "timeout_s" in parameters or accepts_kwargs:
@@ -99,6 +103,7 @@ class EnsembleAnswerVerifier:
                 self._generate_secondary,
                 engine,
                 primary.prompt,
+                primary.system_prompt,
                 options,
                 deadline=deadline,
                 cancel_event=cancel_event,

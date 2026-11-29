@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ondevice_rag.ragcore.domain.exceptions import GenerationCancelled
+from ondevice_rag.ragcore.adapters.special_tokens import neutralize_special_marks
 from ondevice_rag.ragcore.domain.objects import GenerationOptions, LlmOutput
 
 
@@ -51,10 +52,11 @@ class OllamaEngine:
             raise TypeError("text must be a string")
         if self.tokenizer is None:
             raise RuntimeError("OllamaEngine requires the configured local tokenizer for token counting")
+        safe_text = neutralize_special_marks(text)
         try:
-            encoded = self.tokenizer.encode(text, add_special_tokens=False)
+            encoded = self.tokenizer.encode(safe_text, add_special_tokens=False)
         except TypeError:
-            encoded = self.tokenizer.encode(text)
+            encoded = self.tokenizer.encode(safe_text)
         return len(encoded)
 
     def generate(
@@ -64,9 +66,12 @@ class OllamaEngine:
         *,
         cancel_requested: Callable[[], bool] | None = None,
         timeout_s: float | None = None,
+        system_prompt: str | None = None,
     ) -> LlmOutput:
         if not isinstance(prompt, str):
             raise TypeError("prompt must be a string")
+        if system_prompt is not None and not isinstance(system_prompt, str):
+            raise TypeError("system_prompt must be a string or None")
         if not isinstance(options, GenerationOptions):
             raise TypeError("options must be GenerationOptions")
         if isinstance(options.max_tokens, bool) or options.max_tokens <= 0:
@@ -84,9 +89,13 @@ class OllamaEngine:
         }
         if options.seed is not None:
             ollama_options["seed"] = int(options.seed)
+        messages: list[dict[str, str]] = []
+        if system_prompt is not None:
+            messages.append({"role": "system", "content": neutralize_special_marks(system_prompt)})
+        messages.append({"role": "user", "content": neutralize_special_marks(prompt)})
         payload = {
             "model": self.model_id,
-            "prompt": prompt,
+            "messages": messages,
             "stream": True,
             "keep_alive": self.keep_alive,
             "options": ollama_options,
@@ -99,7 +108,7 @@ class OllamaEngine:
         # Streaming lets this request observe its own cancellation flag between
         # response chunks and close the HTTP response instead of leaving Ollama busy.
         with self._client.stream(
-            "POST", "/api/generate", json=payload, timeout=effective_timeout
+            "POST", "/api/chat", json=payload, timeout=effective_timeout
         ) as response:
             response.raise_for_status()
             for line in response.iter_lines():
@@ -112,7 +121,12 @@ class OllamaEngine:
                     raise RuntimeError("Ollama returned an invalid streaming response")
                 if chunk.get("error"):
                     raise RuntimeError(f"Ollama generation failed: {chunk['error']}")
-                fragment = chunk.get("response", "")
+                message = chunk.get("message")
+                fragment = (
+                    message.get("content", "")
+                    if isinstance(message, dict)
+                    else chunk.get("response", "")
+                )
                 if isinstance(fragment, str):
                     pieces.append(fragment)
                 raw_logprobs = chunk.get("logprobs")
@@ -141,6 +155,7 @@ class OllamaEngine:
             text=generated,
             token_logprobs=logprob_values if options.want_logprobs and logprob_values else None,
             elapsed_ms=duration_ms,
+            truncated=final_chunk.get("done_reason") == "length",
         )
 
     def ensure_ready(self) -> None:
