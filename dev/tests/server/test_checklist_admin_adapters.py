@@ -131,6 +131,17 @@ def test_admin_device_mutations_require_admin_session(tmp_path):
         assert response.json()["code"] == "SESSION_EXPIRED"
 
 
+def test_fastapi_validation_errors_use_shared_error_response(tmp_path):
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        response = client.post("/admin/api/login", json={})
+    assert response.status_code == 422
+    assert response.json() == {
+        "code": "INVALID_INPUT",
+        "message": "요청 형식이 올바르지 않습니다.",
+    }
+
+
 def test_document_registration_parse_doc_key_returns_named_fields():
     doc_key = DocumentRegistrationService.parse_doc_key("Manual_v1.2.pdf")
     assert doc_key.doc_name == "Manual"
