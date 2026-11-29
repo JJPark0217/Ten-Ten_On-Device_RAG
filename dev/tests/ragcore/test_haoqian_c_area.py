@@ -165,3 +165,30 @@ def test_real_sklearn_classifier_with_temporary_model(tmp_path):
     assert classifier.predict_level(np.array([0.0, 0.0])) in (RiskLevel.LOW, RiskLevel.MEDIUM)
     with pytest.raises(ValueError):
         SklearnRiskClassifier(file, expected_dimension=384)
+
+def test_classifier_none_and_empty_directory(tmp_path):
+    assert SklearnRiskClassifier(None).model is None
+    assert SklearnRiskClassifier(tmp_path).model is None
+    with pytest.raises(RuntimeError):
+        SklearnRiskClassifier(None).predict_level(np.ones(2))
+
+
+def test_classifier_directory_and_invalid_labels(tmp_path):
+    import joblib
+    from sklearn.linear_model import LogisticRegression
+    x = [[0, 0], [1, 1]]
+    valid = LogisticRegression().fit(x, ['LOW', 'HIGH'])
+    path = tmp_path / 'risk_classifier.joblib'
+    joblib.dump(valid, path)
+    clf = SklearnRiskClassifier(tmp_path, expected_dimension=2)
+    assert clf.model_path == path
+    assert clf.predict_level(np.zeros(2)) in (RiskLevel.LOW, RiskLevel.HIGH)
+    with pytest.raises(ValueError):
+        SklearnRiskClassifier(path, expected_dimension=3)
+    joblib.dump(valid, tmp_path / 'another.joblib')
+    with pytest.raises(ValueError):
+        SklearnRiskClassifier(tmp_path)
+    invalid = LogisticRegression().fit(x, ['LOW', 'INVALID'])
+    joblib.dump(invalid, path)
+    with pytest.raises(ValueError, match='labels'):
+        SklearnRiskClassifier(path)
