@@ -520,6 +520,7 @@ class _FakeEngine:
 
     def __init__(self, **kwargs):
         self.model_id = kwargs.get("model_id")
+        self.kwargs = kwargs
         self.closed = False
         _FakeEngine.instances.append(self)
 
@@ -735,3 +736,26 @@ def test_answer_generator_preserves_chat_roles_and_truncation_on_regeneration():
     assert engine.calls[1][0] == answer.prompt
     assert engine.calls[1][1] == builder.SYSTEM_PROMPT
     assert regenerated.truncated is True
+
+
+def test_runtime_prepares_all_ensemble_models_without_reusing_primary_tokenizer_for_secondaries(
+    monkeypatch, tmp_path
+):
+    server_run, _created = _wire_runtime(
+        monkeypatch, tmp_path, agreement={"semantic_min": 0.9}, answer_check="ENSEMBLE"
+    )
+    tokenizer = object()
+    monkeypatch.setattr(server_run, "_load_tokenizer", lambda root, config: tokenizer)
+    prepared = []
+    monkeypatch.setattr(
+        server_run,
+        "_ensure_ollama_ready",
+        lambda engine, **kwargs: prepared.append(engine) or True,
+    )
+
+    server_run.build_runtime_app()
+
+    assert len(_FakeEngine.instances) == 2
+    assert _FakeEngine.instances[0].kwargs["tokenizer"] is tokenizer
+    assert _FakeEngine.instances[1].kwargs.get("tokenizer") is None
+    assert prepared == _FakeEngine.instances
