@@ -1,4 +1,4 @@
-"""Utilities for neutralizing ChatML control-token spellings in user content."""
+'''Utilities for neutralizing ChatML control-token spellings in user content.'''
 from __future__ import annotations
 
 import re
@@ -11,7 +11,7 @@ _SPECIAL_MARK_BREAK = "<\\u200b|"
 
 
 def neutralize_special_marks(text: str) -> str:
-    """Make ChatML token-looking strings ordinary text without changing other text."""
+    '''Make ChatML token-looking strings ordinary text without changing other text.'''
     if not isinstance(text, str):
         raise TypeError("text must be a string")
     return _SPECIAL_MARK.sub(_SPECIAL_MARK_BREAK, text)
