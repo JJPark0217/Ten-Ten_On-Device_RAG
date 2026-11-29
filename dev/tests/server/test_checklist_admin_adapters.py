@@ -92,6 +92,12 @@ def test_admin_device_approve_change_level_and_suspend_routes(tmp_path):
         )
         assert changed.status_code == 204
 
+        reset = client.post(
+            f"/admin/api/devices/{DEVICE_ID}/reset-credential",
+            json={"admin_password": ADMIN_PASSWORD},
+        )
+        assert reset.status_code == 204
+
         suspended = client.post(
             f"/admin/api/devices/{DEVICE_ID}/suspend",
             json={"admin_password": ADMIN_PASSWORD},
