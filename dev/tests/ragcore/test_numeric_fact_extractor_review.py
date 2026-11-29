@@ -116,3 +116,29 @@ def test_partial_custom_qualifiers_keep_unmodified_location_groups():
 def test_unsafe_word_is_not_shutdown_qualifier_in_current_default():
     facts = NumericFactExtractor().extract_facts("안전 압력 100 kPa", ("압력",))
     assert facts and facts[0].context == "운전값"
+
+
+# ISS-153 N6 뒤쪽 (#124): 두 값 사이에 홀로 놓인 상태 낱말은 뒤 값의 것이다.
+@pytest.mark.parametrize('word,context', [('경보','경보값'),('경고','경보값'),('알람','경보값'),('정지','차단값'),('차단','차단값'),('트립','차단값'),('설정','설정값'),('목표','설정값'),('상한','상한'),('최대','상한'),('하한','하한'),('최소','하한'),('정상','운전값'),('운전','운전값')])
+def test_state_belongs_to_following_value(word,context):
+    facts=NumericFactExtractor().extract_facts(f'압력 100 kPa {word} 150 kPa',('압력',))
+    assert [(f.value,f.context) for f in facts] == [(100,'운전값'),(150,context)]
+
+@pytest.mark.parametrize('text,expected', [
+ ('정상 압력 100 kPa 경보 150 kPa 정지 200 kPa',[(100,'운전값'),(150,'경보값'),(200,'차단값')]),
+ ('압력 100 kPa 이상이면 경보',[(100,'경보값')]),
+ ('압력 100 kPa에서 경보',[(100,'경보값')]),
+ ('압력 100~150 kPa',[(100,'운전값/범위'),(150,'운전값/범위')]),
+ ('압력 100 kPa 경보값: 150 kPa',[(100,'운전값'),(150,'경보값')]),
+ ('압력 100 kPa 경보 압력 150 kPa',[(100,'운전값'),(150,'경보값')]),
+])
+def test_numeric_context_regressions(text,expected):
+    facts=NumericFactExtractor().extract_facts(text,('압력',))
+    assert [(f.value,f.context) for f in facts] == expected
+
+
+def test_trailing_state_after_last_value_is_known_limit():
+    # 알려진 한계: 값 뒤에 상태를 쓰는 문장('100 kPa 경보 150 kPa 정지')은 '경보'가 150으로 가고
+    # 마지막 '정지'는 어느 값에도 붙지 않는다. 앞 문장 꼴('경보 150 kPa')을 우선했다.
+    facts = NumericFactExtractor().extract_facts('압력 100 kPa 경보 150 kPa 정지', ('압력',))
+    assert [(f.value, f.context) for f in facts] == [(100, '운전값'), (150, '경보값')]

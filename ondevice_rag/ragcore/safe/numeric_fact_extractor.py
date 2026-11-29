@@ -416,6 +416,14 @@ class NumericFactExtractor:
                                     found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
                                     if found:
                                         suffix_end = min(suffix_end, match.end() + found.start(1))
+                            # '압력 100 kPa 경보 150 kPa': a lone state word between two values
+                            # (ISS-153 N6) also belongs to the next value. Only the bare word
+                            # moves; a conditional suffix such as '에서 경보' stays with this value.
+                            for g in ("운전값", "경보값", "설정값", "차단값"):
+                                for word in self.qualifier_groups.get(g, ()):
+                                    if re.fullmatch(r"\s*" + re.escape(word) + r"(?:값)?\s*[:=]?\s*",
+                                                    tail, re.IGNORECASE):
+                                        suffix_end = min(suffix_end, match.end())
                         # The previous measurement is a hard left boundary.
                         prior_end = values[i - 1].end() if i else 0
                         prior_label_end = max((le for ls, le, _ in labels
