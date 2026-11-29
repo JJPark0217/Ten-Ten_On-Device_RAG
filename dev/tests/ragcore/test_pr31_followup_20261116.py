@@ -38,7 +38,8 @@ def test_equivalent_unknown_codes(code, evidence):
 
 @pytest.mark.parametrize('question', ['LED 3번 깜빡임', 'STEP 3 실행', 'kPa 150 압력', 'MPa 1',
                                       'rpm 1800', 'RPM 1800', 'Hz 60', 'hZ 60', 'kHz 2', 'kW 15', 'kWh 10',
-                                      'bar 10', 'mbar 5', 'psi 150', 'psig 100'])
+                                      'bar 10', 'mbar 5', 'psi 150', 'psig 100',
+                                      'rpm 1500-1800 범위 맞아?', 'Hz 50-60', 'bar 5-10 사이'])
 def test_common_words_not_unknown_codes(question):
     assert not QueryMetadataExtractor().extract(question).unknown_codes
 
@@ -48,7 +49,8 @@ def test_units_do_not_hide_actual_unknown_codes(code):
     assert QueryMetadataExtractor().extract(f'rpm 1800 {code}').unknown_codes == (code,)
 
 
-@pytest.mark.parametrize('code', ['BAR-01', 'RPM-01', 'KW-15', 'PSI-200', 'HZ-3', 'RPM1800', 'BAR2'])
+@pytest.mark.parametrize('code', ['BAR-01', 'RPM-01', 'KW-15', 'PSI-200', 'HZ-3', 'RPM1800', 'BAR2',
+                                  'bar 10A', 'rpm 1800rpm'])
 def test_unit_like_codes_without_space_stay_unknown(code):
     # 단위와 숫자를 띄어 쓴 꼴만 단위로 본다. 하이픈·붙여 쓴 꼴은 센서·경보 코드일 수 있다(#125 검토).
     assert QueryMetadataExtractor().extract(f'{code} 고장').unknown_codes == (code,)
