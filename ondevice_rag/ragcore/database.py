@@ -7,6 +7,19 @@ from pathlib import Path
 from typing import Iterator
 
 
+def get_user_version(connection: sqlite3.Connection) -> int:
+    """Read SQLite's application-managed schema version (PRAGMA user_version)."""
+    row = connection.execute("PRAGMA user_version").fetchone()
+    return int(row[0])
+
+
+def set_user_version(connection: sqlite3.Connection, version: int) -> None:
+    """Set SQLite's schema version after validating its signed 32-bit range."""
+    if isinstance(version, bool) or not isinstance(version, int) or not 0 <= version <= 2**31 - 1:
+        raise ValueError("SQLite user_version must be an integer between 0 and 2147483647")
+    connection.execute(f"PRAGMA user_version = {version}")
+
+
 def connect_database(
     database_path: str | Path,
     *,
