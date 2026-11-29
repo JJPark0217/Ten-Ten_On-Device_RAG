@@ -40,20 +40,38 @@ class AnswerGenerator:
         counter = getattr(engine, "count_tokens", None)
         if not callable(counter):
             counter = None
-        prompt, actual_hits = self.prompt_builder.build_with_evidence(
-            question, chosen, reserve_tokens=limit + self.CHAT_TEMPLATE_RESERVE,
-            token_counter=counter)
+        try:
+            parameters = inspect.signature(engine.generate).parameters
+            supports_system_prompt = (
+                "system_prompt" in parameters
+                or any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+            )
+        except (TypeError, ValueError):
+            supports_system_prompt = False
+
+        system_prompt = None
+        if supports_system_prompt and callable(getattr(self.prompt_builder, "build_chat_with_evidence", None)):
+            system_prompt, prompt, actual_hits = self.prompt_builder.build_chat_with_evidence(
+                question, chosen, reserve_tokens=limit + self.CHAT_TEMPLATE_RESERVE,
+                token_counter=counter)
+        else:
+            prompt, actual_hits = self.prompt_builder.build_with_evidence(
+                question, chosen, reserve_tokens=limit + self.CHAT_TEMPLATE_RESERVE,
+                token_counter=counter)
         options = GenerationOptions(max_tokens=limit, temperature=0, seed=self.seed,
                                    want_logprobs=self.want_logprobs)
-        kwargs = self._engine_kwargs(engine, cancel_requested)
+        kwargs = self._engine_kwargs(engine, cancel_requested, system_prompt=system_prompt)
         generate = engine.generate
         response = generate(prompt, options, **kwargs)
         if cancel_requested is not None and cancel_requested():
             raise GenerationCancelled("Query cancelled")
         sources = tuple(SourceRef(i, hit.doc_name, hit.version, hit.page, hit.section, hit.chunk_id)
                         for i, hit in enumerate(actual_hits, 1))
-        return GeneratedAnswer(str(response.text), sources, mode, len(actual_hits), engine.model_id, prompt,
-                               tuple(response.token_logprobs) if response.token_logprobs is not None else None, self.seed)
+        return GeneratedAnswer(
+            str(response.text), sources, mode, len(actual_hits), engine.model_id, prompt,
+            tuple(response.token_logprobs) if response.token_logprobs is not None else None,
+            self.seed, system_prompt=system_prompt, truncated=bool(getattr(response, "truncated", False)),
+        )
 
     @staticmethod
     def _engine_kwargs(engine, cancel_requested, **optional) -> dict:
@@ -97,10 +115,15 @@ class AnswerGenerator:
             raise GenerationCancelled("Query cancelled")
         options = GenerationOptions(max_tokens=limit, temperature=temperature, seed=seed,
                                     want_logprobs=self.want_logprobs)
-        kwargs = self._engine_kwargs(engine, cancel_requested, reuse_prompt_cache=True)
+        kwargs = self._engine_kwargs(
+            engine, cancel_requested, reuse_prompt_cache=True, system_prompt=answer.system_prompt
+        )
         response = engine.generate(answer.prompt, options, **kwargs)
         if cancel_requested is not None and cancel_requested():
             raise GenerationCancelled("Query cancelled")
         logprobs = tuple(response.token_logprobs) if response.token_logprobs is not None else None
-        return dataclasses.replace(answer, text=str(response.text), token_logprobs=logprobs,
-                                   seed=seed, model_id=engine.model_id)
+        return dataclasses.replace(
+            answer, text=str(response.text), token_logprobs=logprobs,
+            seed=seed, model_id=engine.model_id,
+            truncated=bool(getattr(response, "truncated", False)),
+        )
