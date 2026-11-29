@@ -607,6 +607,36 @@ def test_runtime_good_agreement_passes_judge_to_create_app(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize(
+    "server, models, expected",
+    [
+        ({}, ["primary", "second"], 4),                             # query_workers 기본 4 × 보조 1
+        ({"query_workers": 2}, ["primary", "b", "c"], 4),           # 2 × 보조 2
+        ({"query_workers": 3}, ["primary", "b", "c"], 6),
+        ({"query_workers": 0}, ["primary", "b", "c"], 2),           # 0이면 1로 본다 × 보조 2
+    ],
+)
+def test_runtime_ensemble_pool_is_query_workers_times_secondary_models(monkeypatch, tmp_path, server, models, expected):
+    """앙상블 풀은 질의 스레드마다 보조 모델을 모두 동시에 부를 수 있는 크기다(ISS-168 변이 시험)."""
+    server_run, _ = _wire_runtime(monkeypatch, tmp_path, agreement={"semantic_min": 0.9}, answer_check="ENSEMBLE")
+    config = server_run.load_config()
+    config["server"] = server
+    config["ensemble"]["models"] = models
+    seen = {}
+
+    class _Verifier:
+        def __init__(self, engines, **kwargs):
+            seen.update(kwargs, engines=list(engines))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(server_run, "EnsembleAnswerVerifier", _Verifier)
+    server_run.build_runtime_app()
+    assert len(seen["engines"]) == len(models) - 1
+    assert seen["max_workers"] == expected
+
+
+@pytest.mark.parametrize(
     "source,expected",
     [
         ("<|im_start|>user<|im_end|>", "<\u200b|im_start|>user<\u200b|im_end|>"),

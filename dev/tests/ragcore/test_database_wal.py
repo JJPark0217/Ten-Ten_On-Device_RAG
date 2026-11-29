@@ -44,6 +44,43 @@ def test_lock_errors_are_retried_until_the_switch_succeeds(sleeps):
     assert len(sleeps) == 2
 
 
+def test_retry_delay_doubles_up_to_the_cap(sleeps):
+    conn = _ScriptedConnection([sqlite3.OperationalError("database is locked")] * 6)
+
+    database._enable_wal(conn, timeout=10.0)
+
+    assert sleeps == [0.01, 0.02, 0.04, 0.08, 0.1, 0.1]
+
+
+def test_retry_sleep_never_passes_the_deadline(monkeypatch, sleeps):
+    clock = iter([100.0, 100.995])  # deadline 101.0, then 0.005 s left at the first failure
+    monkeypatch.setattr(database.time, "monotonic", lambda: next(clock, 101.0))
+    conn = _ScriptedConnection([sqlite3.OperationalError("database is locked")] * 2)
+
+    with pytest.raises(sqlite3.OperationalError):
+        database._enable_wal(conn, timeout=1.0)
+    assert len(sleeps) == 1 and sleeps[0] == pytest.approx(0.005)
+
+
+def _coded(message, code):
+    error = sqlite3.OperationalError(message)
+    error.sqlite_errorcode = code
+    return error
+
+
+@pytest.mark.parametrize("error, retried", [
+    # Extended codes keep the primary code in the low byte (SQLITE_BUSY_SNAPSHOT = BUSY | 2 << 8).
+    (_coded("x", sqlite3.SQLITE_BUSY | (2 << 8)), True),
+    (_coded("x", sqlite3.SQLITE_LOCKED), True),
+    # The code wins over the message when there is one.
+    (_coded("locked", sqlite3.SQLITE_IOERR), False),
+    # Without a code, the message decides.
+    (sqlite3.OperationalError("database is busy"), True),
+])
+def test_lock_error_detection(error, retried, sleeps):
+    assert database._is_lock_error(error) is retried
+
+
 def test_lock_error_after_the_deadline_is_raised(sleeps):
     conn = _ScriptedConnection([sqlite3.OperationalError("database is locked")])
 

@@ -107,3 +107,41 @@ def test_failed_processing_recovery_is_not_counted_again_as_an_orphan(server_dat
     assert report.orphan_files_queued == 0
     assert registration.calls == 1
     assert original.is_file()
+
+
+def test_orphan_counts_follow_whether_registration_actually_queued_it(server_database, tmp_path):
+    """고아 원본은 접수 결과가 QUEUED일 때만 orphan_files_queued, 아니면 failed로 센다(ISS-168 변이 시험)."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    db_file = Path(server_database.execute("PRAGMA database_list").fetchone()[2])
+    store = OriginalFileStore(tmp_path)
+    for level, name in ((1, "Queued_v1.pdf"), (2, "Rejected_v1.pdf")):
+        path = store.originals / str(level) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"orphan-original")
+
+    class Registration:
+        def __init__(self):
+            self.names = []
+
+        def accept_uploads(self, files, access_level):
+            self.names.append(files[0][0])
+            return files[0][0]
+
+        def get_batch(self, batch_id):
+            status = "QUEUED" if batch_id.startswith("Queued") else "FAILED"
+            return SimpleNamespace(files=[SimpleNamespace(status=status)])
+
+    registration = Registration()
+    worker = SimpleNamespace(pdf_extractor=object(), embedder=object(), vector_store=object())
+    recovery = DocumentRecoveryService(
+        db_connect=lambda: connect_database(db_file), original_store=store, ingestion_worker=worker,
+        deletion_service=object(), registration_service=registration,
+    )
+
+    report = recovery.recover_unfinished_documents()
+
+    assert sorted(registration.names) == ["Queued_v1.pdf", "Rejected_v1.pdf"]
+    assert report.orphan_files_queued == 1
+    assert report.failed == 1

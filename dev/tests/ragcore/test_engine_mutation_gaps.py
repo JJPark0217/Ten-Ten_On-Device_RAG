@@ -57,3 +57,14 @@ def test_로짓_배열을_나중에_덮어써도_이미_보관한_값을_쓴다_
     row[:] = 0.0                                          # llama-cpp-python이 같은 배열을 이어 쓰는 상황
     collector(np.array([5, 6, 7, 2]), np.array([0.0, 1.0, 2.0], dtype=np.float64))
     assert collector.result() == [expected]
+
+
+def test_engine_taking_var_kwargs_receives_cancel_and_optional_values():
+    """**kwargs로 받는 엔진에도 cancel_requested와 선택 인자를 넘긴다(ISS-168 변이 시험)."""
+    class Engine:
+        def generate(self, prompt, options, **kwargs):
+            raise AssertionError("not called")
+
+    cancel = lambda: False  # noqa: E731
+    kwargs = AnswerGenerator._engine_kwargs(Engine(), cancel, reuse_prompt_cache=True)
+    assert kwargs == {"cancel_requested": cancel, "reuse_prompt_cache": True}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from ondevice_rag.ragcore.domain.objects import ChunkRecord
 from ondevice_rag.ragcore.database import connect_database
@@ -155,3 +156,53 @@ def test_upload_treats_equivalent_and_fullwidth_version_digits_as_duplicates(ser
     assert batch.files[0].status == "DUPLICATE"
     assert server_database.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
     assert not list((tmp_path / "originals").rglob("*.pdf"))
+
+
+class _PagesExtractor:
+    def __init__(self, pages):
+        self.pages = pages
+
+    def extract_pages(self, path):
+        return self.pages
+
+
+class _NoChunks:
+    def split_pages(self, pages):
+        return []
+
+
+_LONG_PAGE = {"page": 1, "text": "Check the main power switch before starting the pump. " * 3}
+
+
+@pytest.mark.parametrize("pages, no_chunks", [
+    ([], False),                                               # 추출된 페이지 없음
+    ([{"page": 1, "text": "short"}, {"page": 2, "text": "x"}], False),  # 페이지당 평균 20자 미만
+    ([_LONG_PAGE], True),                                      # 청킹 결과 없음
+])
+def test_upload_without_usable_text_fails_as_no_text(server_database, tmp_path, pages, no_chunks):
+    """세 NO_TEXT 경로 모두 사유 NO_TEXT로 실패하고 문서 행·원본을 남기지 않는다(ISS-168 변이 시험)."""
+    connect = _connect_to_fixture_db(server_database)
+    store = OriginalFileStore(tmp_path)
+    batches = UploadBatchStore()
+    vector = FakeVectorStore()
+    worker = IngestionWorker(
+        db_connect=connect, original_store=store, vector_store=vector, embedder=FakeEmbedder(),
+        pdf_extractor=_PagesExtractor(pages), batch_store=batches, min_chars_per_page=20,
+    )
+    if no_chunks:
+        worker.chunker = _NoChunks()
+    service = DocumentRegistrationService(
+        db_connect=connect, original_store=store, ingestion_worker=worker, batch_store=batches
+    )
+
+    batch_id = service.accept_uploads([("Manual_v1.pdf", b"pdf-data")], 1)
+    assert worker.process_next()
+    batch = service.get_batch(batch_id)
+    assert batch is not None and batch.failure_count == 1
+    assert (batch.files[0].status, batch.files[0].reason) == ("FAILED", "NO_TEXT")
+    check = connect()
+    try:
+        assert check.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 0
+    finally:
+        check.close()
+    assert not vector.chunks
