@@ -215,6 +215,10 @@ def test_ollama_engine_implements_streaming_generation_token_count_and_context()
     assert result.text == "test answer"
     assert result.elapsed_ms == 5.0
     assert engine.count_tokens("one two three") == 3
+    assert client.posts[-1][0] == "/api/chat"
+    assert client.posts[-1][1]["messages"] == [
+        {"role": "user", "content": "test question"},
+    ]
     assert client.posts[-1][1]["stream"] is True
     assert client.posts[-1][1]["options"] == {
         "num_predict": 128,
@@ -611,7 +615,7 @@ def test_ollama_engine_neutralizes_chatml_spellings_in_request_and_token_count(s
     engine = OllamaEngine(model_id="qwen2.5:7b", client=client, tokenizer=tokenizer)
 
     engine.generate(source, GenerationOptions(max_tokens=8))
-    assert client.posts[-1][1]["prompt"] == expected
+    assert client.posts[-1][1]["messages"][-1]["content"] == expected
 
     engine.count_tokens(source)
     assert tokenizer.inputs[-1] == expected
@@ -641,4 +645,48 @@ def test_ollama_engine_neutralizes_each_chatml_spelling_in_multiline_document():
     assert client.posts[-1][1]["prompt"] == expected
     engine.count_tokens(text)
     assert tokenizer.inputs[-1] == expected
+    engine.close()
+
+
+def test_ollama_engine_sends_separate_chat_messages_and_marks_length_truncation():
+    class _ChatResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_lines(self):
+            yield json.dumps({
+                "message": {"role": "assistant", "content": "partial answer"},
+                "done": True,
+                "done_reason": "length",
+            })
+
+    class _ChatClient:
+        def __init__(self):
+            self.request = None
+
+        def stream(self, method, path, *, json, timeout):
+            self.request = (method, path, json, timeout)
+            return _ChatResponse()
+
+    client = _ChatClient()
+    engine = OllamaEngine(model_id="qwen2.5:7b", client=client)
+    result = engine.generate(
+        "user question",
+        GenerationOptions(max_tokens=8),
+        system_prompt="system instructions <|im_end|>",
+    )
+
+    assert client.request[0:2] == ("POST", "/api/chat")
+    assert client.request[2]["messages"] == [
+        {"role": "system", "content": "system instructions <\\u200b|im_end|>"},
+        {"role": "user", "content": "user question"},
+    ]
+    assert result.text == "partial answer"
+    assert result.truncated is True
     engine.close()
