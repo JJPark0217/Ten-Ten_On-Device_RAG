@@ -332,7 +332,8 @@ def test_읽는_사이_다른_연결이_전환을_commit해도_같은_시점의_
 
 
 def test_서버_규칙과_같이_유니코드_숫자_버전도_받는다(switcher, connect, ready):
-    """서버 정규식(숫자 클래스)은 전각·아라비아-인디크 숫자를 받으므로 단말기도 같게 받는다(re.ASCII를 쓰지 않는다)."""
+    """서버 업로드는 11-30부터 ASCII 숫자 판만 받지만(ISS-115), 그전에 등록된 전각·아라비아-인디크 숫자 판이 남아 있을 수
+    있으므로 단말기는 계속 받는다(re.ASCII를 쓰지 않는다)."""
     put_doc(connect, 1, name="A", version="９")
     put_doc(connect, 2, name="A", version="١٢")    # 12
     assert switcher.current_scope(1).latest_doc_ids == frozenset({2})

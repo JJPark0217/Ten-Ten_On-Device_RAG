@@ -117,3 +117,17 @@ def test_primary_is_not_representative_when_it_is_outside_largest_clique():
     assert result.passed
     assert result.size == 2
     assert result.representative.model_id == "B"
+
+
+def test_allowed_and_plain_values_with_different_numbers_disagree_by_unit_rule():
+    """ISS-195 ③: '허용 압력 200 kPa'와 '압력 300 kPa'는 맥락이 달라 규칙 2(같은 항목·맥락 수치)로는 비교되지 않지만,
+    규칙 2-1(숫자+단위 대조)이 불일치로 잡는다. 의미 유사도가 늘 일치여도 일치로 넘어가지 않는다."""
+    embedding = _SameEmbedding()
+    judge = AnswerAgreementJudge(embedder=embedding, measured_terms=["압력"])
+    for left, right in [("허용 압력은 200 kPa입니다.", "압력은 300 kPa입니다."),
+                        ("허용 압력은 200 kPa입니다.", "운전 압력은 300 kPa입니다.")]:
+        assert not judge.agrees(_answer(left, "a"), _answer(right, "b"))
+    assert not embedding.called
+    # 같은 값을 순서만 바꿔 말한 답은 일치한다(대조군)
+    assert judge.agrees(_answer("허용 압력은 200 kPa이고 운전 압력은 150 kPa입니다.", "a"),
+                        _answer("운전 압력은 150 kPa, 허용 압력은 200 kPa입니다.", "b"))

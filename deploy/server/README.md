@@ -53,6 +53,8 @@ Keep hyphens that are part of an official equipment code, such as `MEP-803A` and
 
 The filename matcher does not treat an ASCII-alphanumeric prefix joined to the equipment code by a hyphen as a separator. For example, `maintenance-MEP-803A_v1.pdf` and `2026-11-17-MEP-803A_v1.pdf` do not identify `MEP-803A` from the filename; use `maintenance_MEP-803A_v1.pdf` or `2026-11-17_MEP-803A_v1.pdf` instead. This avoids treating arbitrary identifier suffixes as equipment aliases.
 
+Do not join a unit number, a version-like label, or a second equipment code to the code with an ASCII hyphen. `MEP-803A-1호기_v1.pdf`, `MEP-803A-v2_v1.pdf` and `MEP-803A-PUMP-01_v1.pdf` do not identify `MEP-803A` from the filename, so the PDF body decides instead: a body that mentions only `PUMP-01` registers the document as `PUMP-01`, and a body without equipment codes registers it as `공통`. Use `MEP-803A_1호기_v1.pdf` (identified as `MEP-803A`) or `MEP-803A_PUMP-01_v1.pdf` (two codes, `공통`) instead.
+
 Filename and PDF-body matching intentionally use different boundaries. In a parsed filename, an underscore separates tokens, so `SN_803A_v1.pdf` can be identified as `MEP-803A` through the `803A` alias. In PDF text, identifiers such as `SN_803A` and `TAG_PUMP-01` remain intact and are not treated as equipment names.
 
 ## Self-signed certificate (A-03)
