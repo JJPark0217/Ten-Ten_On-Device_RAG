@@ -351,6 +351,92 @@ def test_stop_ends_thread(running):
     assert not thread.is_alive()
 
 
+class _SlowPickupIdentity(_Identity):
+    """토큰이 없고, 토큰 수령 요청이 release될 때까지 걸려 있는 신원 저장소."""
+
+    def __init__(self) -> None:
+        super().__init__(token=None)
+        self.entered, self.release, self.finished = threading.Event(), threading.Event(), threading.Event()
+
+    def try_pickup_credential(self) -> bool:
+        self.entered.set()
+        self.release.wait(5.0)
+        self.token = "new"            # 서버가 토큰을 내려줬다
+        self.finished.set()
+        return True
+
+
+def test_stop_waits_for_an_in_flight_credential_request_beyond_its_timeout(running):
+    """ISS-154 ⑥: 토큰 요청이 걸려 있으면 그 응답을 받도록 더 기다린다(받은 토큰을 잃지 않게)."""
+    identity = _SlowPickupIdentity()
+    monitor = running(_monitor(identity=identity, interval_s=FAST_S))
+    assert identity.entered.wait(1.0)
+    assert monitor._credential_busy.is_set()
+    threading.Timer(0.3, identity.release.set).start()
+    started = time.monotonic()
+    monitor.stop(timeout_s=0.05, credential_wait_s=2.0)
+    assert identity.finished.is_set() and identity.token == "new"
+    assert 0.2 < time.monotonic() - started < 2.0
+    assert monitor._thread is None and not monitor._credential_busy.is_set()
+
+
+def test_stop_extra_wait_is_bounded(running, caplog):
+    identity = _SlowPickupIdentity()
+    monitor = running(_monitor(identity=identity, interval_s=FAST_S))
+    assert identity.entered.wait(1.0)
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor.stop(timeout_s=0.05, credential_wait_s=0.1)
+    assert time.monotonic() - started < 1.0
+    assert "끝나지 않았습니다" in caplog.text
+    identity.release.set()
+    monitor._thread.join(2.0)
+
+
+class _SlowHeartbeatApi(_Api):
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def heartbeat(self, *, db_version, applied_level):
+        self.entered.set()
+        self.release.wait(5.0)
+        return super().heartbeat(db_version=db_version, applied_level=applied_level)
+
+
+def test_stop_does_not_wait_extra_for_a_heartbeat(running):
+    api = _SlowHeartbeatApi()
+    monitor = running(_monitor(api=api, interval_s=FAST_S))
+    assert api.entered.wait(1.0)
+    assert not monitor._credential_busy.is_set()
+    started = time.monotonic()
+    monitor.stop(timeout_s=0.05, credential_wait_s=3.0)
+    assert time.monotonic() - started < 1.0
+    api.release.set()
+    monitor._thread.join(2.0)
+
+
+def test_credential_busy_is_cleared_when_the_request_raises():
+    identity = _Identity(token=None)
+
+    def boom():
+        raise ServerUnreachable("down")
+
+    identity.try_pickup_credential = boom
+    monitor = _monitor(identity=identity)
+    monitor._check_once()
+    assert not monitor._credential_busy.is_set()
+
+
+def test_credential_stop_wait_outlasts_the_credential_request_timeouts():
+    from ondevice_rag.device.remote.device_identity_store import RECOVERY_TIMEOUT_S
+    from ondevice_rag.device.remote.server_api_client import TIMEOUT_DEFAULT
+    from ondevice_rag.device.runtime.connection_monitor import CREDENTIAL_STOP_WAIT_S
+
+    assert CREDENTIAL_STOP_WAIT_S > RECOVERY_TIMEOUT_S and CREDENTIAL_STOP_WAIT_S > TIMEOUT_DEFAULT
+    assert 3.0 + CREDENTIAL_STOP_WAIT_S + 3.0 + 2.0 < 30.0      # 종료 전체가 systemd TimeoutStopSec 안
+
+
 def test_pause_during_a_notification_is_announced_after_it():
     # 확인 스레드가 '연결됨'을 알리는 도중에 다른 스레드가 pause()를 불러도,
     # '끊김' 알림이 '연결됨' 알림을 앞지르면 안 된다(마지막 알림 = 실제 상태)

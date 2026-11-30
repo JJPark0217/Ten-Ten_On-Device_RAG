@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout, ServerUnreachable
 from ondevice_rag.device.storage.device_settings_repository import STALE_WARNING_DAYS_MAX
@@ -35,6 +35,13 @@ logger = logging.getLogger(__name__)
 
 LinkListener = Callable[[LinkStatus, LinkStatus], None]  # (이전 상태, 새 상태)
 
+# 토큰 수령·복구 요청이 걸려 있을 때 stop()이 더 기다리는 시간(초). 복구 요청 제한 시간(DeviceIdentityStore의
+# RECOVERY_TIMEOUT_S, 12초)보다 길다. 서버가 토큰을 저장한 뒤 응답을 받기 전에 프로그램이 끝나면 단말기는 그 토큰을
+# 잃어 관리자 토큰 재설정이 다시 필요하므로, 걸려 있는 토큰 요청만은 끝까지 기다린다(ISS-154 ⑥). 종료 전체(동기화
+# 워커 3초 + 이 값 + 3초 + 자원 모니터 2초)는 systemd TimeoutStopSec(30초) 안이다. 순환 import를 피하려고 값을 둔다.
+CREDENTIAL_STOP_WAIT_S = 13.0
+
+_T = TypeVar("_T")
 _UNKNOWN = object()  # 저장된 단말기 상태를 읽지 못했다는 표시(None은 "저장된 값 없음")
 
 # 서버가 단말기 토큰을 거절했고 스스로 다시 받지도 못했을 때 남기는 문구(관리자 토큰 재설정 필요)
@@ -139,6 +146,7 @@ class ConnectionMonitor:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._credential_busy = threading.Event()   # 토큰 수령·복구 요청을 보내는 중(stop()이 더 기다린다)
 
     # ------------------------------------------------------------ 바깥에서 쓰는 메서드 (D-07, D-09)
 
@@ -171,10 +179,12 @@ class ConnectionMonitor:
             self._failure_kinds.clear()
             self._notify(self._swap(self._disconnected()))
 
-    def stop(self, timeout_s: float = 3.0) -> None:
+    def stop(self, timeout_s: float = 3.0, credential_wait_s: float = CREDENTIAL_STOP_WAIT_S) -> None:
         """확인 스레드를 끝낸다. 프로그램 종료와 시험에서 쓴다.
 
-        timeout_s 안에 끝나지 않으면(요청이 걸려 있음) 경고를 남기고 스레드를 계속 기억해 둔다.
+        timeout_s 안에 끝나지 않으면(요청이 걸려 있음) 경고를 남기고 스레드를 계속 기억해 둔다. 그때 토큰 수령·복구
+        요청이 걸려 있으면 그 응답을 받도록 credential_wait_s만큼 더 기다린다(받은 토큰을 잃지 않게, ISS-154 ⑥).
+        heartbeat처럼 다른 요청은 더 기다리지 않는다.
         """
         self._stop.set()
         self._wake.set()
@@ -182,6 +192,10 @@ class ConnectionMonitor:
         if thread is None:
             return
         thread.join(timeout_s)
+        if thread.is_alive() and self._credential_busy.is_set():
+            logger.info("토큰 요청의 응답을 받으려고 최대 %.1f초 더 기다립니다", credential_wait_s)
+            thread.join(credential_wait_s)
+            timeout_s += credential_wait_s
         if thread.is_alive():
             logger.warning("연결 확인 스레드가 %.1f초 안에 끝나지 않았습니다", timeout_s)
         else:
@@ -235,7 +249,7 @@ class ConnectionMonitor:
         token_missing = False  # 서버는 ACTIVE라는데 단말기에 토큰이 없다(이미 수령했는데 잃음)
         try:
             # 토큰 확인은 신원 저장소에 맡긴다(토큰이 있어도 매번 불러야 저장하지 못한 토큰을 다시 저장한다).
-            if not self._identity.try_pickup_credential():
+            if not self._credential_request(self._identity.try_pickup_credential):
                 # 서버가 토큰 없이 알려 준 상태. 없으면(상태를 알려 주지 않는 신원 저장소) 승인 전으로 본다(5.5절)
                 status = DeviceStatus(getattr(self._identity, "last_pickup_status", None) or DeviceStatus.PENDING)
                 token_missing = status is DeviceStatus.ACTIVE
@@ -354,6 +368,14 @@ class ConnectionMonitor:
                 changed = self._swap(replace(self._current, **changes))
             self._notify(changed)
 
+    def _credential_request(self, call: Callable[[], _T]) -> _T:
+        """토큰 수령·복구 요청을 부르는 동안 '토큰 요청 중' 표시를 켠다(stop()이 응답을 기다린다, ISS-154 ⑥)."""
+        self._credential_busy.set()
+        try:
+            return call()
+        finally:
+            self._credential_busy.clear()
+
     def _recover(self, rejected: ServerApiError, sent: str) -> None:
         """서버가 heartbeat의 토큰(sent)을 거절했을 때 새 토큰을 한 번 요청한다. 확인 스레드에서 잠금 밖에서 부른다.
 
@@ -369,7 +391,8 @@ class ConnectionMonitor:
         reply = None
         try:
             # 수령 요청 뒤 404면 다시 등록까지 이어진다. 그사이 stop()이 오면 다시 등록은 보내지 않는다(ISS-154 ⑥)
-            reply = self._identity.recover_credential(sent, should_stop=self._stop.is_set)
+            reply = self._credential_request(
+                lambda: self._identity.recover_credential(sent, should_stop=self._stop.is_set))
         except (ServerUnreachable, ServerTimeout, ServerApiError) as error:
             logger.debug("토큰 복구 요청이 실패했습니다: %s", error)
         except Exception:

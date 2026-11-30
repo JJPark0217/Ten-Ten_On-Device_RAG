@@ -224,9 +224,10 @@ JOB_ERROR_MESSAGES = {
 # 오프라인 모드 고정 중에는 '지금 동기화'가 거절되므로 고정을 먼저 풀라고 안내한다
 EMPTY_INDEX_LOCKED = ("아직 동기화한 문서가 없어 단말기에서 답할 수 없습니다. 오프라인 모드 고정을 풀고 서버에 연결되면 "
                       "위쪽의 '지금 동기화'를 눌러 문서를 받아 주세요.")
-# 서버가 단말기 토큰을 거절 중이다(관리자 토큰 재설정 필요). 화면에는 '토큰' 대신 '인증'이라고 쓴다
-LINK_BANNER_TOKEN_REJECTED = ("서버 인증이 풀렸습니다. 관리자에게 인증 재설정을 요청하세요. "
-                              "그동안은 단말기에 저장된 문서로 답합니다.")
+# 서버가 단말기 토큰을 거절 중이다(관리자 토큰 재설정 필요). 화면에는 '토큰' 대신 '인증'이라고 쓴다.
+# 뒤 문장은 동기화한 적이 있을 때만 붙인다. 첫 동기화 전에는 단말기에 문서가 없어 틀린 말이다(ISS-154 ⑧)
+LINK_BANNER_TOKEN_REJECTED_NO_DOCS = "서버 인증이 풀렸습니다. 관리자에게 인증 재설정을 요청하세요."
+LINK_BANNER_TOKEN_REJECTED = LINK_BANNER_TOKEN_REJECTED_NO_DOCS + " 그동안은 단말기에 저장된 문서로 답합니다."
 SYNC_TOKEN_REJECTED = "서버 인증이 풀려 동기화할 수 없습니다. 관리자에게 인증 재설정을 요청하세요."
 EMPTY_INDEX_SYNCED = "이 단말기의 권한 등급으로 볼 수 있는 문서가 단말기에 없습니다. 관리자에게 문의하세요."
 
@@ -933,9 +934,11 @@ class UiEndpoints:
                             else "마지막 동기화 시각을 확인할 수 없습니다. 최신 문서가 아닐 수 있습니다")
         notice = DEVICE_NOTICES.get(view.device_status)
         # 승인 대기·사용 중지 안내가 우선이고, 오프라인 모드 고정 중에는 heartbeat가 멈춰 있어 알릴 것이 없다
-        link_banner = (LINK_BANNER_TOKEN_REJECTED
-                       if view.token_rejected and view.device_status is DeviceStatus.ACTIVE
-                       and view.offline_locked is not True else None)
+        link_banner = None
+        if view.token_rejected and view.device_status is DeviceStatus.ACTIVE and view.offline_locked is not True:
+            # 동기화 기록(db_version)이 없으면(첫 동기화 전, 설정을 읽지 못함) 문서로 답한다고 하지 않는다
+            link_banner = (LINK_BANNER_TOKEN_REJECTED if view.db_version is not None
+                           else LINK_BANNER_TOKEN_REJECTED_NO_DOCS)
         return {
             "operating_mode": view.operating_mode.value if view.operating_mode is not None else None,
             "mode_label": MODE_LABELS.get(view.operating_mode) if view.operating_mode is not None else None,
