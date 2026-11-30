@@ -54,3 +54,20 @@ def test_units_do_not_hide_actual_unknown_codes(code):
 def test_unit_like_codes_without_space_stay_unknown(code):
     # 단위와 숫자를 띄어 쓴 꼴만 단위로 본다. 하이픈·붙여 쓴 꼴은 센서·경보 코드일 수 있다(#125 검토).
     assert QueryMetadataExtractor().extract(f'{code} 고장').unknown_codes == (code,)
+
+
+@pytest.mark.parametrize('question,code', [
+    # 번호가 앞에 오고 이름이 붙은 꼴, 펌프·모터 밖의 설비 종류도 장비 코드다(다른 호기 문서로 답하지 않게)
+    ('2호기 급수펌프 점검 주기는?', '2호기 급수펌프'),
+    ('2번 컨베이어 점검 주기는?', '2번 컨베이어'),
+    ('냉각탑 2호기 점검 주기는?', '냉각탑 2호기'),
+])
+def test_korean_device_codes_beyond_pump_and_motor(question, code):
+    assert QueryMetadataExtractor().extract(question).unknown_codes == (code,)
+
+
+@pytest.mark.parametrize('question', ['2번 펌프실 점검?', '2번 탱크로리 점검?', '3호 보일러실 환기는?', '2번 스팬 길이는?',
+                                      '펌프 2호기실 환기는?'])
+def test_code_followed_by_other_hangul_is_not_a_device_code(question):
+    # 근거 쪽 확인(_code_in_chunks)과 같은 경계: 조사가 아닌 한글이 붙으면 다른 것(방·차량·길이)이다
+    assert not QueryMetadataExtractor().extract(question).unknown_codes
