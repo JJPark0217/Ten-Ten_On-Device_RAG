@@ -404,6 +404,111 @@ def test_source_lookup_failure_is_logged_once(caplog):
     assert sum("원문을 찾지 못했습니다" in r.message for r in caplog.records) == 1
 
 
+def test_source_lookup_uses_batch_once_per_bubble():
+    # ISS-133: many()가 있으면 말풍선 하나의 출처를 한 번에 찾는다(중복 없이, 근거 본문이 있는 chunk는 빼고)
+    class Lookup:
+        def __init__(self):
+            self.batches, self.singles = [], []
+
+        def __call__(self, chunk_id):
+            self.singles.append(chunk_id)
+            return "하나씩"
+
+        def many(self, chunk_ids):
+            self.batches.append(list(chunk_ids))
+            return {"803-34": "본문 34", "x-12": "", "803-35": 35, "other": "묻지 않은 것"}
+
+    lookup = Lookup()
+    payload = make(source_text=lookup).result_payload(answer(sources=[SRC1, SRC2, SRC3, SRC1]))
+    assert lookup.batches == [["803-34", "803-35", "x-12"]] and lookup.singles == []
+    assert [s["text"] for s in payload["sources"]] == ["본문 34", None, None, "본문 34"]
+
+
+def test_source_lookup_stops_after_first_failure():
+    # many()가 없는 조회 함수: 예외가 나면 나머지 출처는 찾지 않는다(같은 원인으로 출처마다 기다리지 않게)
+    calls = []
+
+    def slow_then_broken(chunk_id):
+        calls.append(chunk_id)
+        raise TimeoutError("잠금 대기 초과")
+
+    payload = make(source_text=slow_then_broken).result_payload(answer(sources=[SRC1, SRC2, SRC3]))
+    assert calls == ["803-34"] and [s["text"] for s in payload["sources"]] == [None, None, None]
+
+
+def test_source_lookup_keeps_texts_found_before_failure():
+    def first_only(chunk_id):
+        if chunk_id == "803-34":
+            return "본문 34"
+        raise sqlite3.OperationalError("database is locked")
+
+    payload = make(source_text=first_only).result_payload(answer(sources=[SRC1, SRC2, SRC3]))
+    assert [s["text"] for s in payload["sources"]] == ["본문 34", None, None]
+
+
+def test_source_lookup_timeout_is_info_and_does_not_hide_later_errors(caplog):
+    # 정리 중의 잠금 대기 초과는 예상된 상황이라 INFO. 경고 한 번을 먼저 써 버려 나중의 진짜 오류가 묻히면 안 된다
+    errors = [TimeoutError("잠금 대기 초과"), TimeoutError("잠금 대기 초과"), RuntimeError("Chroma 오류"),
+              RuntimeError("Chroma 오류"), sqlite3.OperationalError("database is locked")]
+
+    def broken(chunk_id):
+        raise errors.pop(0)
+
+    ep = make(source_text=broken)
+    caplog.set_level(logging.INFO)
+    for _ in range(5):
+        ep.result_payload(answer(sources=[SRC1]))
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "원문을 찾지 못했습니다" in r.message]
+    infos = [r for r in caplog.records if r.levelno == logging.INFO and "원문을 읽지 못했습니다" in r.message]
+    assert len(infos) == 2 and len(warnings) == 2            # RuntimeError 한 번, OperationalError 한 번
+    assert {r.exc_info[0] for r in warnings} == {RuntimeError, sqlite3.OperationalError}
+
+
+def test_source_lookup_waits_once_per_bubble_while_cleanup_holds_lock(connect):
+    # 필수(교차 검토): 정리(purge)가 쓰기 잠금을 쥔 동안 출처 10개짜리 답변을 열어도 응답은 잠금 대기 한 번(wait_s)만 늦는다
+    import threading
+    import time
+
+    import numpy as np
+
+    from ondevice_rag.device.sync.index_lock import IndexLock
+    from ondevice_rag.device.ui.source_text_lookup import SourceTextLookup
+    from ondevice_rag.ragcore.domain.objects import ChunkRecord
+
+    from .fake_vector_store import FakeVectorStore
+
+    store = FakeVectorStore()
+    ids = [f"7-{i:05d}" for i in range(10)]
+    store.add_chunks([ChunkRecord(chunk_id=cid, doc_id=7, doc_name="운용교범", version="2", page=i + 1, section="s",
+                                  access_level=1, equipment="공통", text=f"본문 {i}", chunk_seq=i)
+                      for i, cid in enumerate(ids)], np.eye(10, 4, dtype=np.float32), "chunks_57_x")
+    with connect() as conn:
+        DeviceSettingsRepository().set(conn, "active_collection", "chunks_57_x")
+    lock = IndexLock()
+    ep = make(source_text=SourceTextLookup(store, connect, lock, wait_s=0.2))
+    many = answer(sources=[SourceRef(i + 1, "운용교범", "2", i + 1, "s", cid) for i, cid in enumerate(ids)])
+    held, release = threading.Event(), threading.Event()
+
+    def cleanup():
+        with lock.writing():
+            held.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=cleanup)
+    thread.start()
+    try:
+        assert held.wait(5)
+        started = time.monotonic()
+        payload = ep.result_payload(many)
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        thread.join(5)
+    assert [s["text"] for s in payload["sources"]] == [None] * 10
+    assert elapsed < 1.0, elapsed                            # 출처마다 기다리면 10 × 0.2초 = 2초
+    assert [s["text"] for s in ep.result_payload(many)["sources"]] == [f"본문 {i}" for i in range(10)]
+
+
 @pytest.mark.parametrize("found", ["", None, b"bytes", 3])
 def test_source_lookup_non_text_is_missing(found):
     payload = make(source_text=lambda cid: found).result_payload(answer(sources=[SRC1]))

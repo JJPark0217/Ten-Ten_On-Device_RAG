@@ -46,6 +46,7 @@ from ondevice_rag.ragcore.domain.enums import (
     QueryJobStatus,
     QueryStatus,
     ResourceLevel,
+    RiskLevel,
 )
 from ondevice_rag.ragcore.domain.exceptions import GenerationCancelled
 from ondevice_rag.ragcore.domain.objects import (
@@ -767,6 +768,34 @@ def test_이력은_잠금을_푼_뒤에_남긴다(connect):
     c.history = SpyRepo()
     c.ask("질문")
     assert readers_at_record == [0]
+
+
+@pytest.mark.parametrize("status", [QueryStatus.ANSWERED, QueryStatus.ABSTAINED])
+@pytest.mark.parametrize("risk, stored", [
+    (RiskLevel.HIGH, "HIGH"),
+    (RiskLevel.LOW, "LOW"),
+    ("MEDIUM", "MEDIUM"),              # 문자열로 담겨 와도 RiskLevel로 읽는다
+    (None, None),                      # 위험도 평가 전에 끝난 결과
+])
+def test_이력에_파이프라인이_담은_위험도를_적는다(connect, status, risk, stored):
+    # ISS-124: 서버 사후 검증이 HIGH 위험부터 처리하려면 이력에 위험도가 있어야 한다
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, device_result(status, risk_level=risk)))
+    c.ask("질문")
+    [row] = history_rows(connect)
+    assert row["risk_level"] == stored
+
+
+@pytest.mark.parametrize("risk", ["VERY_HIGH", 3, ["HIGH"]])
+def test_읽을_수_없는_위험도는_비워_두고_이력은_남긴다(connect, caplog, risk):
+    index = FakeIndex()
+    c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, device_result(risk_level=risk)))
+    with caplog.at_level(logging.WARNING):
+        assert c.ask("질문").status is QueryStatus.ANSWERED
+    [row] = history_rows(connect)
+    assert row["risk_level"] is None and row["question"] == "질문"
+    assert any("위험도 값" in r.getMessage() for r in caplog.records)
+    assert "이력을 남기지 못했습니다" not in caplog.text
 
 
 def test_오프라인_고정이면_운용_모드를_그대로_적는다(connect):

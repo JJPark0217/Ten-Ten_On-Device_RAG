@@ -24,6 +24,8 @@
     - 엔진의 model_id는 파일 이름이 아니라 models.device_llm 값 (config.yaml 주석)
     - 질문 처리와 동기화가 같은 LocalIndexSwitcher(같은 index_lock)를 쓴다 (D-31, LocalIndexSwitcher·DeviceSyncAgent 문서)
     - 실제 앱의 LocalIndexSwitcher에는 vector_store를 넘긴다 (LocalIndexSwitcher 문서)
+    - 원문 창(UiEndpoints source_text)은 같은 vector_store·index_lock으로 활성 컬렉션의 본문을 읽는다 (ISS-133,
+      SourceTextLookup 문서)
     - DeviceSyncAgent settle_s = heartbeat 간격 + TIMEOUT_HEARTBEAT + 3초, ConnectionMonitor와 같은 설정값에서 계산
       (DeviceSyncAgent 문서). embedding_model_id는 단말기 임베더의 model_id
     - 연결 모니터와 신원 저장소(토큰 재저장)에는 DB 대기 시간이 짧은 연결을 넘긴다 (ConnectionMonitor 문서, ISS-075)
@@ -94,6 +96,7 @@ from ondevice_rag.device.sync.device_sync_agent import DeviceSyncAgent
 from ondevice_rag.device.sync.index_lock import IndexLock
 from ondevice_rag.device.sync.local_index_switcher import LocalIndexSwitcher
 from ondevice_rag.device.ui.device_status_presenter import DeviceStatusPresenter
+from ondevice_rag.device.ui.source_text_lookup import SourceTextLookup
 from ondevice_rag.device.ui.ui_routes import QueryWorker, UiEndpoints
 from ondevice_rag.ragcore.config import load_config
 from ondevice_rag.ragcore.database import database_connection
@@ -435,7 +438,9 @@ def _load_class(module: str, name: str, component: str) -> Any:
 class DefaultDeviceCore:
     """실제 부품을 불러와 만든다. 팀원 부품의 생성 방법은 아래처럼 가정하며, 다르면 MissingComponent로 알린다(ISS-141).
 
-        ChromaVectorStore(path)                   단말기 컬렉션 이름은 호출마다 넘긴다(vector_store 포트 문서)
+        ChromaVectorStore(path, collection_name=None)  기본 컬렉션 없음. 단말기는 컬렉션 이름을 호출마다 넘기고
+                                                  (vector_store 포트 문서), 빠뜨리면 다른 컬렉션을 조용히 쓰는 대신
+                                                  ValueError가 난다(ISS-084 ①)
         SentenceTransformerEmbedder(model_path, model_id)
         SklearnRiskClassifier(model_path)         models.risk_classifier_path(파일, 또는 .joblib·.pkl 하나가 든 폴더).
                                                   생성자가 expected_embedding_model_id를 받으면 models.embedding을 넘겨
@@ -452,7 +457,8 @@ class DefaultDeviceCore:
     def vector_store(self, config: DeviceConfig) -> Any:
         cls = _load_class("ondevice_rag.ragcore.adapters.chroma_vector_store", "ChromaVectorStore",
                           "ChromaVectorStore(C-26~C-29)")
-        return self._construct(cls, "ChromaVectorStore(C-26~C-29)", libraries=("chromadb",), path=config.paths.chroma)
+        return self._construct(cls, "ChromaVectorStore(C-26~C-29)", libraries=("chromadb",), path=config.paths.chroma,
+                               collection_name=None)
 
     def embedder(self, config: DeviceConfig) -> Any:
         cls = _load_class("ondevice_rag.ragcore.adapters.sentence_transformer_embedder",
@@ -887,11 +893,18 @@ class DeviceApp:
         self.worker = QueryWorker(self.coordinator, snapshot=self.presenter.snapshot)
         self.endpoints = UiEndpoints(worker=self.worker, presenter=self.presenter, connect=self.connect,
                                      monitor=self.connection_monitor, sync=self.sync_agent,
-                                     source_text=None,       # VectorStore에 본문 조회가 생기면 넘긴다(ISS-133)
+                                     source_text=self._source_text(),   # 원문 창: 활성 컬렉션의 chunk 본문(ISS-133)
                                      verifications=self.verification_inbox)   # 사후 검증 결과 패널·알림 배지(P-10·P-19)
         if self.sync_agent is not None:
             self.sync_agent.start()
             self._stoppers.append(("동기화 워커", self.sync_agent.stop))
+
+    def _source_text(self) -> SourceTextLookup | None:
+        """원문 창의 본문 조회(ISS-133). 질문 처리·동기화와 같은 index_lock으로 활성 컬렉션을 읽는다.
+        Vector DB 없이 시작했으면 None이고, 화면은 출처의 원문을 '찾지 못했습니다'로 보인다."""
+        if self.vector_store is None:
+            return None
+        return SourceTextLookup(self.vector_store, self.connect, self.index_lock)
 
     # ------------------------------------------------------------ 종료
 
