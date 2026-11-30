@@ -94,7 +94,7 @@ class _Identity:
             self.token = result.device_token
         return result
 
-    def try_pickup_credential(self) -> bool:
+    def try_pickup_credential(self, *, should_stop=None) -> bool:
         self.calls += 1
         if self.token is not None:  # 저장하지 못한 토큰이 있으면 실제 구현은 이때 다시 저장한다
             return True
@@ -358,7 +358,7 @@ class _SlowPickupIdentity(_Identity):
         super().__init__(token=None)
         self.entered, self.release, self.finished = threading.Event(), threading.Event(), threading.Event()
 
-    def try_pickup_credential(self) -> bool:
+    def try_pickup_credential(self, *, should_stop=None) -> bool:
         self.entered.set()
         self.release.wait(5.0)
         self.token = "new"            # 서버가 토큰을 내려줬다
@@ -378,6 +378,41 @@ def test_stop_waits_for_an_in_flight_credential_request_beyond_its_timeout(runni
     assert identity.finished.is_set() and identity.token == "new"
     assert 0.2 < time.monotonic() - started < 2.0
     assert monitor._thread is None and not monitor._credential_busy.is_set()
+
+
+def test_no_heartbeat_or_state_change_after_the_credential_request_when_stopping():
+    """리뷰 후속: 토큰 요청이 끝났을 때 멈추는 중이면 heartbeat를 보내지 않고(종료가 더 늦어지지 않게)
+    결과도 반영하지 않는다(건너뛴 요청 때문의 False를 '승인 전'으로 저장하지 않게)."""
+    settings = _Settings(device_status="ACTIVE")
+    api = _Api()
+    identity = _Identity(token=None)
+    monitor = _monitor(settings, api, identity)
+
+    def pickup_then_stop(*, should_stop=None):
+        monitor._stop.set()
+        return False
+
+    identity.try_pickup_credential = pickup_then_stop
+    before = monitor.current()
+    monitor._check_once()
+    assert api.calls == [] and monitor.current() == before
+    assert settings.device_status == "ACTIVE" and monitor._failures == 0
+
+
+def test_pickup_is_given_the_stop_flag():
+    identity = _Identity(token=None)
+    seen = {}
+
+    def pickup(*, should_stop=None):
+        seen["should_stop"] = should_stop
+        return False
+
+    identity.try_pickup_credential = pickup
+    monitor = _monitor(identity=identity)
+    monitor._check_once()
+    assert seen["should_stop"]() is False
+    monitor._stop.set()
+    assert seen["should_stop"]() is True
 
 
 def test_stop_extra_wait_is_bounded(running, caplog):
@@ -419,7 +454,7 @@ def test_stop_does_not_wait_extra_for_a_heartbeat(running):
 def test_credential_busy_is_cleared_when_the_request_raises():
     identity = _Identity(token=None)
 
-    def boom():
+    def boom(**kwargs):
         raise ServerUnreachable("down")
 
     identity.try_pickup_credential = boom
@@ -1073,7 +1108,7 @@ class _PickupStatusIdentity(_Identity):
         self._pickup_statuses = list(pickup_statuses)
         self.last_pickup_status = None
 
-    def try_pickup_credential(self) -> bool:
+    def try_pickup_credential(self, *, should_stop=None) -> bool:
         self.calls += 1
         if self.token is not None:
             return True
@@ -1235,7 +1270,7 @@ def test_missing_token_still_fails_without_recovery(caplog):
     """try_pickup이 True인데 토큰이 없어 클라이언트가 401을 낸 경우(보낸 토큰 없음)는 복구하지 않는다."""
 
     class _NoToken(_Identity):
-        def try_pickup_credential(self) -> bool:
+        def try_pickup_credential(self, *, should_stop=None) -> bool:
             return True
 
     identity = _NoToken(token=None)

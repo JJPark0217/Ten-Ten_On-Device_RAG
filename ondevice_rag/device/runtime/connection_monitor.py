@@ -37,8 +37,10 @@ LinkListener = Callable[[LinkStatus, LinkStatus], None]  # (이전 상태, 새 �
 
 # 토큰 수령·복구 요청이 걸려 있을 때 stop()이 더 기다리는 시간(초). 복구 요청 제한 시간(DeviceIdentityStore의
 # RECOVERY_TIMEOUT_S, 12초)보다 길다. 서버가 토큰을 저장한 뒤 응답을 받기 전에 프로그램이 끝나면 단말기는 그 토큰을
-# 잃어 관리자 토큰 재설정이 다시 필요하므로, 걸려 있는 토큰 요청만은 끝까지 기다린다(ISS-154 ⑥). 종료 전체(동기화
-# 워커 3초 + 이 값 + 3초 + 자원 모니터 2초)는 systemd TimeoutStopSec(30초) 안이다. 순환 import를 피하려고 값을 둔다.
+# 잃어 관리자 토큰 재설정이 다시 필요하므로, 걸려 있는 토큰 요청만은 끝까지 기다린다(ISS-154 ⑥). 멈추는 중에는 신원
+# 저장소가 다음 요청을 보내지 않으므로 기다리는 것은 이미 나간 요청 하나다. 종료 전체(동기화 워커 3초 + 3초 + 이 값 +
+# 자원 모니터 2초)는 systemd TimeoutStopSec(30초) 안이다. 단 요청 1개 기준이고(httpx 제한 시간은 연결·읽기 단계마다라
+# 요청 하나가 제한 시간을 넘을 수 있다), 화면 서버(uvicorn)가 끝나는 시간은 넣지 않았다. 순환 import를 피하려고 값을 둔다.
 CREDENTIAL_STOP_WAIT_S = 13.0
 
 _T = TypeVar("_T")
@@ -249,7 +251,12 @@ class ConnectionMonitor:
         token_missing = False  # 서버는 ACTIVE라는데 단말기에 토큰이 없다(이미 수령했는데 잃음)
         try:
             # 토큰 확인은 신원 저장소에 맡긴다(토큰이 있어도 매번 불러야 저장하지 못한 토큰을 다시 저장한다).
-            if not self._credential_request(self._identity.try_pickup_credential):
+            picked = self._credential_request(
+                lambda: self._identity.try_pickup_credential(should_stop=self._stop.is_set))
+            if self._stop.is_set():
+                # 멈추는 중: 남은 요청을 건너뛰었을 수 있어 결과를 반영하지 않고 heartbeat도 보내지 않는다(ISS-154 ⑥)
+                return
+            if not picked:
                 # 서버가 토큰 없이 알려 준 상태. 없으면(상태를 알려 주지 않는 신원 저장소) 승인 전으로 본다(5.5절)
                 status = DeviceStatus(getattr(self._identity, "last_pickup_status", None) or DeviceStatus.PENDING)
                 token_missing = status is DeviceStatus.ACTIVE
