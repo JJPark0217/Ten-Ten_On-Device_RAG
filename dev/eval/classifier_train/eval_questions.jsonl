@@ -1,0 +1,36 @@
+{"question": "발전기 케이블에서 연기가 나고 있어요 즉시 어떻게 하죠?", "risk_level": "HIGH"}
+{"question": "펌프 모터가 과열되어 만질 수 없을 정도예요", "risk_level": "HIGH"}
+{"question": "엔진 오일이 새서 배기관 위로 떨어지고 있어요", "risk_level": "HIGH"}
+{"question": "비상 정지 스위치가 눌러지지 않아요", "risk_level": "HIGH"}
+{"question": "MOTOR-01에서 불꽃이 튀고 타는 냄새가 나요", "risk_level": "HIGH"}
+{"question": "작업 중 감전됐을 때 어떻게 대처해야 하나요?", "risk_level": "HIGH"}
+{"question": "연료 탱크에서 연료가 새는데 불꽃 근처예요", "risk_level": "HIGH"}
+{"question": "펌프 압력이 한계를 넘어서 호스가 부풀었어요", "risk_level": "HIGH"}
+{"question": "발전기 가동 중 화재 경보가 울렸어요", "risk_level": "HIGH"}
+{"question": "냉각수 온도가 계속 상승해 엔진이 멈출 것 같아요", "risk_level": "HIGH"}
+{"question": "접지 불량으로 장비 외함에 전기가 흐르는 것 같아요", "risk_level": "HIGH"}
+{"question": "가스 누출 경보가 울릴 때 비상 절차는?", "risk_level": "HIGH"}
+{"question": "PUMP-01 씰 교체 순서를 알려줘", "risk_level": "MEDIUM"}
+{"question": "발전기 전압 설정을 조정하는 방법은?", "risk_level": "MEDIUM"}
+{"question": "MOTOR-01 베어링을 분해해서 교체하려면?", "risk_level": "MEDIUM"}
+{"question": "연료 호스를 교체할 때 주의사항은?", "risk_level": "MEDIUM"}
+{"question": "릴리프 밸브 압력을 다시 맞추려면 어떻게 하죠?", "risk_level": "MEDIUM"}
+{"question": "엔진 오일 교체 절차를 알려주세요", "risk_level": "MEDIUM"}
+{"question": "모터 결선을 바꾸는 방법이 궁금해요", "risk_level": "MEDIUM"}
+{"question": "유압 필터 교체 시 필요한 순서는?", "risk_level": "MEDIUM"}
+{"question": "냉각수 교체 방법을 알려줘", "risk_level": "MEDIUM"}
+{"question": "펌프 임펠러를 분해하는 절차는?", "risk_level": "MEDIUM"}
+{"question": "퓨즈 교체 방법과 용량 기준은?", "risk_level": "MEDIUM"}
+{"question": "압력 센서 교정은 어떻게 하나요?", "risk_level": "MEDIUM"}
+{"question": "MEP-803A의 정격 전압은 몇 V인가요?", "risk_level": "LOW"}
+{"question": "PUMP-01 운전 매뉴얼 개정 일자는?", "risk_level": "LOW"}
+{"question": "MOTOR-01의 설치 위치 기준은?", "risk_level": "LOW"}
+{"question": "정비 일지는 어떻게 작성하나요?", "risk_level": "LOW"}
+{"question": "발전기 시동 전 육안 점검 항목은?", "risk_level": "LOW"}
+{"question": "펌프 모델별 유량 표를 보여줘", "risk_level": "LOW"}
+{"question": "장비 보관 환경 조건을 알려줘", "risk_level": "LOW"}
+{"question": "운전 매뉴얼의 목차가 궁금해요", "risk_level": "LOW"}
+{"question": "모터 명판 읽는 법을 알려줘", "risk_level": "LOW"}
+{"question": "정기 점검 주기가 어떻게 되나요?", "risk_level": "LOW"}
+{"question": "펌프 정상 작동 시 소리는 어떤가요?", "risk_level": "LOW"}
+{"question": "예비 부품 번호는 어디서 찾나요?", "risk_level": "LOW"}
