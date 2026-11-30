@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout, ServerUnreachable
+from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout, ServerUnreachable, TokenMissing
 from ondevice_rag.device.runtime.adaptive_runtime_controller import AdaptiveRuntimeController
 from ondevice_rag.device.runtime.connection_monitor import ConnectionMonitor
 from ondevice_rag.ragcore.domain.api_schemas import CredentialResponse, HeartbeatReply
@@ -892,6 +892,36 @@ def test_invalid_token_is_logged_as_needing_admin(caplog):
     with caplog.at_level(logging.ERROR):
         monitor._check_once()
     assert "관리자 확인이 필요합니다" in caplog.text
+
+
+@pytest.mark.parametrize("where", ["register", "credential"])
+def test_secret_mismatch_without_a_token_is_not_logged_as_token_rejection(caplog, where):
+    """ISS-176 ③: 토큰 없이 보낸 등록·수령 요청의 401 TOKEN_INVALID는 등록 비밀값 불일치다. 토큰 재설정을 안내하지 않는다."""
+    identity = _Identity(token=None)
+
+    def pickup(*, should_stop=None):
+        raise ServerApiError(401, ErrorCode.TOKEN_INVALID, "등록 비밀값이 일치하지 않습니다.")
+
+    identity.try_pickup_credential = pickup
+    monitor = _monitor(identity=identity)
+    with caplog.at_level(logging.ERROR, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+    assert "등록 비밀값이 서버와 맞지 않습니다" in caplog.text and "등록 비밀값이 일치하지 않습니다" in caplog.text
+    assert "서버가 단말기 토큰을 받지 않습니다" not in caplog.text
+    assert monitor.current().token_rejected is False and monitor._failures == 1
+
+
+def test_token_missing_without_a_token_is_logged_as_missing(caplog):
+    identity = _Identity(token=None)
+
+    def pickup(*, should_stop=None):
+        raise TokenMissing()
+
+    identity.try_pickup_credential = pickup
+    monitor = _monitor(identity=identity)
+    with caplog.at_level(logging.ERROR, logger="ondevice_rag.device.runtime.connection_monitor"):
+        monitor._check_once()
+    assert "단말기에 토큰이 없습니다" in caplog.text and "등록 비밀값" not in caplog.text
 
 
 def test_repeated_failures_are_logged_once_per_streak(caplog):
