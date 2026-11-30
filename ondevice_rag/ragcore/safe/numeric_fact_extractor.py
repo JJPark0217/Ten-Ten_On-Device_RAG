@@ -14,7 +14,8 @@ from collections.abc import Mapping
 
 _NUMBER = r"[-+]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
 _UNIT = r"°[FC]|℃|℉|kgf/cm(?:²|2)|MPa|kPa|psi|bar|m³/h|m3/h|L/min|N·m|Nm|mm/s|rpm|Hz|sec|min|초|분|s|V|A"
-_VALUE = re.compile(rf"(?<![\w.])({_NUMBER})\s*({_UNIT})(?![A-Za-z])", re.IGNORECASE)
+# A number glued to a model code ('MEP-803A' is not 803 A) is not a measurement; '100-150 kPa' still is.
+_VALUE = re.compile(rf"(?<![\w.])(?<![A-Za-z]-)({_NUMBER})\s*({_UNIT})(?![A-Za-z])", re.IGNORECASE)
 # Paragraph/semicolon boundaries always reset the measurement label. A period
 # permits chained continuation only when EACH following sentence explicitly
 # describes an alarm/normal/shutdown threshold and has a compatible unit.
@@ -37,7 +38,7 @@ _POST_VALUE_CONDITION = re.compile(r"\s*(?:에서|에\s*도달하면|가\s*되�
 # A condition that ties the following state to the value right before it ('150 kPa 시 정지',
 # '150 kPa에서 정지', '150 kPa 초과 시 정지', '150 kPa 도달 시 정지').
 _BOUND_STATE_AFTER = re.compile(
-    r"\s*(?:(?:초과|이상|이하|미만|도달)\s*)?(?:시(?![가-힣])|에서|에\s*도달하면|가\s*되면|이\s*되면|이면|일\s*때)\s*(?:에는|에|는)?\s*")
+    r"\s*(?:(?:초과|이상|이하|미만|도달)\s*)?(?:시(?:에는|에|는)?(?![가-힣])|(?:에서|에\s*도달하면|가\s*되면|이\s*되면|이면|일\s*때)(?:에는|에|는)?)\s*")
 _THRESHOLD_FOLLOWUP = re.compile(
     rf"(?:{_THRESHOLD_PREDICATE}).{{0,35}}(?:{_SAFETY_STATE})|"
     rf"(?:{_SAFETY_STATE}).{{0,35}}(?:{_THRESHOLD_PREDICATE})|"
@@ -118,6 +119,21 @@ _SPOKEN_RANGE_OPEN_END = re.compile(
     rf"(?:{_UNIT})\s*(?:이상|초과)(?:이고|이며)?\s*$", re.IGNORECASE)
 _SPOKEN_RANGE_CLOSE_START = re.compile(
     rf"\s*{_NUMBER}\s*(?:{_UNIT})\s*(?:이하|미만)", re.IGNORECASE)
+
+
+# 'bare' (ISS-228 A-1) is kept narrow: a rated value is compared with it, so a value carrying any word the
+# qualifier list does not know ('무부하 전류', '전원 전압', '베어링 온도', '측정 전류', '전류 6 A 이하') is not bare.
+# Before the label only nothing or a device name ('모터 전류', '모터의 전류', 'MEP-803A 전류') may stand;
+# between the label and the value only a particle or ':'; after the value no direction or tolerance.
+_BARE_DEVICE = (r"(?:모터|펌프|전동기|압축기|송풍기|보일러|발전기|설비|장비|"
+                r"[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)(?:의)?")
+_BARE_LOCATION = r"(?:흡입|토출|입력|출력)"
+# Start, punctuation, a device name, then an optional measurement location ('흡입 압력', '모터 입력 전압').
+_BARE_BEFORE_LABEL = re.compile(
+    rf"(?:(?:^|[(\[:·,.])\s*|(?:^|[\s(\[:·,.]){_BARE_DEVICE}\s*)(?:{_BARE_LOCATION}\s*)?$|"
+    rf"(?:^|[\s(\[:·,.]){_BARE_LOCATION}\s*$")
+_BARE_BETWEEN = re.compile(r"\s*(?:은|는|이|가|의)?\s*[:=]?\s*")
+_NOT_BARE_AFTER = re.compile(r"\s*(?:이하|미만|이상|초과|±|까지|부터|에서|정도|내외|이내)")
 
 
 def _soft_clauses(sentence: str) -> list[str]:
@@ -617,7 +633,12 @@ class NumericFactExtractor:
                             # An item opening with any other word ('평상시 온도 80 °C') may name its own
                             # state in words outside the list, so it keeps its reading.
                             context = header_state
-                        bare = (context == "운전값" or context in _LOCATION_GROUPS) and bool(bare_out) and bare_out[0]
+                        label_start, label_end, _ = nearest[i]
+                        bare = ((context == "운전값" or context in _LOCATION_GROUPS) and bool(bare_out) and bare_out[0]
+                                and label_end <= match.start()
+                                and _BARE_BEFORE_LABEL.search(section[:label_start]) is not None
+                                and _BARE_BETWEEN.fullmatch(section[label_end:match.start()]) is not None
+                                and not _NOT_BARE_AFTER.match(section, match.end()))
                         facts.append(NumericFact(term, value, unit, context, range_ids.get(i), bare))
                         if labels:
                             has_explicit_fact = True

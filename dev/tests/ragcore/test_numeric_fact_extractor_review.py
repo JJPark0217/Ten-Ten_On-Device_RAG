@@ -172,6 +172,9 @@ def test_state_bound_to_last_value_by_condition(text, expected):
     ("흡입 압력 100 kPa", [True]),
     ("전류가 6 A이면 정상", [False]),
     ("압력 100~150 kPa", [False, False]),
+    ("모터의 전류는 6 A", [True]),
+    ("무부하 전류 2 A", [False]),
+    ("전류 6 A 이하", [False]),
 ])
 def test_bare_marks_values_without_any_qualifier(text, bare):
     facts = NumericFactExtractor().extract_facts(text, ("전류", "압력"))
@@ -240,3 +243,9 @@ def test_manual_style_alarm_and_trip_sentences(text):
 def test_manual_style_trip_value_sentence_keeps_temperature_trip():
     facts = NumericFactExtractor().extract_facts("정지 값은 온도 90 ℃, 진동 11.2 mm/s이다", ("온도", "진동"))
     assert (90, "차단값") in [(f.value, f.context) for f in facts if f.term == "온도"]
+
+
+def test_model_code_digits_are_not_a_measurement():
+    # 'MEP-803A'의 803A는 전류 803 A가 아니다. 하이픈 범위('100-150 kPa')는 그대로 값이다
+    facts = NumericFactExtractor().extract_facts("MEP-803A 전류 6 A, 압력 100-150 kPa", ("전류", "압력"))
+    assert [(f.term, f.value) for f in facts] == [("전류", 6), ("압력", 100), ("압력", 150)]
