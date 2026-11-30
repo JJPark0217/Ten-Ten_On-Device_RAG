@@ -24,6 +24,18 @@ class _Measurement:
     upper_source: ConflictingValue
 
 
+def _rated_or_operating(context: str):
+    """('rated' | 'operating', location) for a scalar's context, or None for other states."""
+    parts = context.split("/")
+    location = parts[0] if parts[0] in _LOCATION_GROUPS else ""
+    rest = parts[1:] if location else parts
+    if rest == ["정격값"]:
+        return "rated", location
+    if rest in ([], ["운전값"]) and (rest or location):
+        return "operating", location
+    return None
+
+
 def _bundle(context: str):
     """Split a fact context into (kind, location): kind is 'allowed', 'upper', 'lower' or 'operating'.
 
@@ -158,6 +170,36 @@ class ChunkConsistencyChecker:
                 already = already | {term}
         return conflicts
 
+    def _rated_against_bare(self, rated_vs_bare, already):
+        """A rated value is compared with another document's value only when that is all each has.
+
+        '정격 전류 5 A' vs '운전 전류 4 A' is normal (rated and operating differ). But one version
+        may write the rated value without '정격': '정격 전류 5 A' vs '전류 6 A' must not pass silently.
+        So a document whose only values for the measurement are rated ones meets a document whose
+        only values are unqualified ones ('전류 6 A', no '운전'), and they are compared as one set.
+        """
+        conflicts = []
+        for (term, _unit, _location), documents in rated_vs_bare.items():
+            if term in already:
+                continue
+            rated_only = [e["rated"] for e in documents.values() if e["rated"] and not e["operating"]]
+            bare_only = [e["operating"] for e in documents.values()
+                         if e["operating"] and e["bare"] and not e["rated"]]
+            found = None
+            for rated in rated_only:
+                for bare in bare_only:
+                    left = next((v for v in rated if not any(self._matches(v, w) for w in bare)), None)
+                    right = next((v for v in bare if not any(self._matches(v, w) for w in rated)), None)
+                    if left is not None and right is not None:
+                        found = ValueConflict(term, (left, right))
+                        break
+                if found:
+                    break
+            if found:
+                conflicts.append(found)
+                already = already | {term}
+        return conflicts
+
     def check(self, hits, meta) -> ConsistencyReport:
         hits = tuple(hits)
         equipment = tuple(sorted({h.equipment for h in hits if h.equipment and h.equipment != "공통"}))
@@ -177,6 +219,9 @@ class ChunkConsistencyChecker:
                                         "upper": defaultdict(list),
                                         "lower": defaultdict(list),
                                         "operating": defaultdict(list)})
+        # (term, unit, location) -> doc_id -> {'rated': [...], 'operating': [...], 'bare': bool}
+        # for a rated value in one document against an unqualified value in another (ISS-228 A-1).
+        rated_vs_bare = defaultdict(lambda: defaultdict(lambda: {"rated": [], "operating": [], "bare": True}))
         terms = (tuple(meta.measured_terms) if meta.measured_terms else
              self.numeric_extractor.discover_evidence_terms(hit.text for hit in hits))
         for hit in hits:
@@ -222,6 +267,12 @@ class ChunkConsistencyChecker:
                 else:
                     measurement = _Measurement("scalar", fact.value, fact.value, source, source)
                 by_term[key][hit.doc_id].append(measurement)
+                kind = _rated_or_operating(fact.context) if fact.range_id is None else None
+                if kind is not None:
+                    entry = rated_vs_bare[(fact.term, fact.unit, kind[1])][hit.doc_id]
+                    entry[kind[0]].append(source)
+                    if kind[0] == "operating" and not getattr(fact, "bare", False):
+                        entry["bare"] = False
                 bundle = _bundle(fact.context)
                 if bundle is not None and measurement.kind != "incomplete":
                     by_limit[(fact.term, fact.unit, bundle[1])][bundle[0]][hit.doc_id].append(
@@ -255,6 +306,7 @@ class ChunkConsistencyChecker:
                     continue
                 break
         conflicts.extend(self._containment_conflicts(by_limit, {c.term for c in conflicts}))
+        conflicts.extend(self._rated_against_bare(rated_vs_bare, {c.term for c in conflicts}))
         if conflicts:
             return ConsistencyReport(False, AbstainReason.VALUE_CONFLICT, conflicts=tuple(conflicts))
         return ConsistencyReport(True)

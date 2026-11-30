@@ -154,6 +154,34 @@ def test_state_after_last_value_is_known_limit(text):
 
 
 @pytest.mark.parametrize("text,expected", [
+    # 마지막 값에 조건으로 묶인 상태는 그 값의 것이라 값 앞 상태 꼴로 읽는다(ISS-228 B-1)
+    ("압력 100 kPa 경보 150 kPa 시 정지", [(100, "운전값"), (150, "차단값")]),
+    ("압력 100 kPa 경보 150 kPa에서 정지", [(100, "운전값"), (150, "차단값")]),
+    # '도달 시'는 값 뒤 조건 목록에 없어 150은 앞의 '경보'를 따른다(예전부터). 100이 운전값인지만 본다
+    ("압력 100 kPa 경보 150 kPa 도달 시 정지", [(100, "운전값"), (150, "경보값")]),
+])
+def test_state_bound_to_last_value_by_condition(text, expected):
+    facts = NumericFactExtractor().extract_facts(text, ("압력",))
+    assert [(f.value, f.context) for f in facts] == expected
+
+
+@pytest.mark.parametrize("text,bare", [
+    ("전류 6 A", [True]),
+    ("운전 전류 6 A", [False]),
+    ("정격 전류 6 A", [False]),
+    ("흡입 압력 100 kPa", [True]),
+    ("전류가 6 A이면 정상", [False]),
+    ("압력 100~150 kPa", [False, False]),
+    ("모터의 전류는 6 A", [True]),
+    ("무부하 전류 2 A", [False]),
+    ("전류 6 A 이하", [False]),
+])
+def test_bare_marks_values_without_any_qualifier(text, bare):
+    facts = NumericFactExtractor().extract_facts(text, ("전류", "압력"))
+    assert [f.bare for f in facts] == bare
+
+
+@pytest.mark.parametrize("text,expected", [
     ("압력 100 kPa에서 경보 150 kPa", [(100, "경보값"), (150, "경보값")]),
     ("압력 100 kPa에서 경보, 150 kPa에서 정지", [(100, "경보값"), (150, "차단값")]),
 ])
@@ -215,3 +243,9 @@ def test_manual_style_alarm_and_trip_sentences(text):
 def test_manual_style_trip_value_sentence_keeps_temperature_trip():
     facts = NumericFactExtractor().extract_facts("정지 값은 온도 90 ℃, 진동 11.2 mm/s이다", ("온도", "진동"))
     assert (90, "차단값") in [(f.value, f.context) for f in facts if f.term == "온도"]
+
+
+def test_model_code_digits_are_not_a_measurement():
+    # 'MEP-803A'의 803A는 전류 803 A가 아니다. 하이픈 범위('100-150 kPa')는 그대로 값이다
+    facts = NumericFactExtractor().extract_facts("MEP-803A 전류 6 A, 압력 100-150 kPa", ("전류", "압력"))
+    assert [(f.term, f.value) for f in facts] == [("전류", 6), ("압력", 100), ("압력", 150)]
