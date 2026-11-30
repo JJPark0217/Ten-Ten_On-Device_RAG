@@ -270,7 +270,7 @@ def test_trigger_body_is_allowed_in_migration(tmp_path):
 
 def test_unversioned_schema_ignores_migrations(tmp_path):
     schema = _write(tmp_path / "device" / "schema.sql", "CREATE TABLE IF NOT EXISTS s (v TEXT);")
-    _write(tmp_path / "device" / "migrations" / "0002_x.sql", "this is not sql;")
+    _write(tmp_path / "device" / "migrations" / "not-a-migration.sql", "BEGIN;\n")   # 읽으면 이름 규칙 오류
     database = tmp_path / "device.sqlite3"
 
     initialize_database(database, schema)
@@ -288,3 +288,45 @@ def test_server_schema_matches_its_migration_folder():
     target = _schema_version((storage / "schema.sql").read_text(encoding="utf-8"))
     migrations = _load_migrations(storage / "migrations")
     assert sorted(migrations) == list(range(2, target + 1))
+
+
+V3 = V2.replace("user_version = 2", "user_version = 3")
+
+
+def test_migrations_run_in_version_order(tmp_path):
+    database = _v1_database(tmp_path)
+    schema = _write(tmp_path / "v3" / "schema.sql", V3)
+    _write(tmp_path / "v3" / "migrations" / "0002_add_note.sql", ADD_NOTE)
+    _write(tmp_path / "v3" / "migrations" / "0003_fill_note.sql", "UPDATE parent SET note = 'x';\n")
+
+    initialize_database(database, schema)
+
+    assert _version(database) == 3
+    assert _query(database, "SELECT note FROM parent") == [("x",)]
+
+
+def test_declared_version_not_applied_is_refused_and_rolled_back(tmp_path):
+    """스키마의 버전 줄이 주석 안에 있어 실행되지 않으면 커밋하지 않는다."""
+    schema = _write(tmp_path / "schema.sql",
+                    "/*\nPRAGMA user_version = 2;\n*/\nCREATE TABLE IF NOT EXISTS t (v TEXT);\n")
+    database = tmp_path / "s.sqlite3"
+
+    with pytest.raises(RuntimeError, match="did not apply"):
+        initialize_database(database, schema)
+    assert _query(database, "SELECT name FROM sqlite_master WHERE name = 't'") == []
+
+
+def test_database_with_only_sqlite_internal_tables_is_fresh(tmp_path):
+    database = tmp_path / "s.sqlite3"
+    conn = sqlite3.connect(database)
+    conn.execute("CREATE TABLE tmp (v)")
+    conn.execute("CREATE INDEX tmp_v ON tmp(v)")
+    conn.execute("INSERT INTO tmp VALUES (1)")
+    conn.execute("ANALYZE")
+    conn.execute("DROP TABLE tmp")
+    conn.commit()
+    conn.close()
+    assert _query(database, "SELECT name FROM sqlite_master WHERE type = 'table'") == [("sqlite_stat1",)]
+
+    initialize_database(database, _write(tmp_path / "v3" / "schema.sql", V3))   # 이관 폴더 없음: 새 DB로 본다
+    assert _version(database) == 3
