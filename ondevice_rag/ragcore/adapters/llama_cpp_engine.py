@@ -25,6 +25,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from ondevice_rag.ragcore.adapters.special_tokens import neutralize_special_marks
 from ondevice_rag.ragcore.domain.exceptions import GenerationCancelled
 from ondevice_rag.ragcore.domain.objects import GenerationOptions, LlmOutput
 
@@ -36,19 +37,13 @@ _SPLIT_PART = re.compile(r"-(\d{5})-of-\d{5}$")  # 여러 조각으로 나뉜 GG
 # 프롬프트 본문에 든 ChatML 특수 토큰 표기(<|im_end|>, <|im_start|>, <|endoftext|> 등, ISS-163).
 # llama-cpp-python은 채팅 템플릿을 적용한 프롬프트를 특수 토큰을 읽는 방식(special=True)으로 토큰화하므로,
 # 문서나 질문에 이 글자가 그대로 있으면 제어 토큰이 되어 대화 구조(역할·끝 표시)를 흔들 수 있다.
-# '<'와 '|' 사이에 폭 없는 공백(U+200B)을 넣어 일반 글자로 만든다. 템플릿이 붙이는 진짜 제어 토큰은
-# 본문 밖에서 들어가므로 영향이 없다.
+# 서버 OllamaEngine과 같은 공용 규칙(ragcore/adapters/special_tokens.py, ISS-169)으로 '<'와 '|' 사이에 폭 없는
+# 공백(U+200B)을 넣어 일반 글자로 만든다. 템플릿이 붙이는 진짜 제어 토큰은 본문 밖에서 들어가므로 영향이 없다.
 # 전제: 단말기 모델 Qwen2.5(ChatML)의 제어 토큰은 모두 '<|이름|>' 꼴이다(im_start·im_end·endoftext·vision_*·fim_* 등).
 # '<tool_call>' 같은 사용자 정의 토큰은 special=False여도 한 토큰으로 읽히지만 역할·턴 구조와는 관계없어 그대로 둔다.
 # 다른 형식의 모델(예: '</s>', '<start_of_turn>')로 바꾸면 이 규칙도 함께 바꿔야 한다.
-# 생성은 _stream_text 한 곳에서만 하며, 메시지를 여러 개 보내거나 create_completion을 쓰게 되면 그 경로에도 건다.
-_SPECIAL_MARK = re.compile(r"<\|(?=[^<>|\s]{1,64}\|>)")
-_SPECIAL_MARK_BREAK = "<\u200b|"
-
-
-def _neutralize_special_marks(text: str) -> str:
-    """본문의 ChatML 특수 토큰 표기를 일반 글자로 바꾼다(ISS-163). 그 밖의 글자는 그대로 둔다."""
-    return _SPECIAL_MARK.sub(_SPECIAL_MARK_BREAK, text)
+# 생성은 _stream_text 한 곳에서만 하며, 시스템·사용자 메시지 모두에 건다(ISS-014).
+_neutralize_special_marks = neutralize_special_marks
 
 # llama.cpp 로그 등급(ggml.h의 ggml_log_level). llama-cpp-python 0.3.36의 _logger.py는 옛 번호표를 써서
 # verbose=False일 때 경고는 stderr에 찍고 오류는 숨긴다. 그래서 이 모듈이 콜백을 바꿔 건다.
@@ -96,7 +91,7 @@ class LlamaCppEngine:
         self._abort_fired = False  # 이번 생성에서 중단 콜백이 True를 줬는지(ISS-002 ④). 생성은 잠금 안에서 하나뿐이다
         # V-07: 직전에 '끝까지 성공한' 생성의 프롬프트. KV 캐시가 이 프롬프트의 처리 결과를 담고 있다고 믿어도 되는
         # 경우에만 값이 있다. 취소·오류로 끝나면 None으로 비워 다음 생성이 반드시 reset하게 한다.
-        self._cached_prompt: str | None = None
+        self._cached_prompt: tuple[str | None, str] | None = None   # (시스템 메시지, 사용자 메시지)
         # ISS-002 ③: 콜백 객체를 붙잡는다. GC되면 llama.cpp가 해제된 함수를 불러 프로세스가 죽는다.
         # llama_cpp가 없으면 만들지 않는다(가짜 시험, 취소 확인 없음).
         self._abort_callback: Any = (
@@ -152,8 +147,20 @@ class LlamaCppEngine:
         kwargs.setdefault("llama_cpp", llama_cpp)
         return cls(llama, model_id or _SPLIT_PART.sub("", gguf.stem), **kwargs)
 
-    def generate(self, prompt: str, options: GenerationOptions, *, reuse_prompt_cache: bool = False) -> LlmOutput:
+    def generate(
+        self,
+        prompt: str,
+        options: GenerationOptions,
+        *,
+        reuse_prompt_cache: bool = False,
+        system_prompt: str | None = None,
+    ) -> LlmOutput:
         """프롬프트로 답변을 생성한다(C-30).
+
+        system_prompt를 주면 시스템 메시지로, prompt를 사용자 메시지로 나눠 보낸다(ISS-014, 설계서 4.8절의
+        '`[근거]` 줄 앞까지가 시스템' 규칙. AnswerGenerator가 이 인자를 보고 나눈 프롬프트를 넘긴다). 그러면 Qwen
+        템플릿의 영어 기본 system 문장이 빠진다. None이면 예전처럼 사용자 메시지 하나만 보낸다.
+        생성이 출력 상한에 닿아 끝나면(finish_reason == "length") LlmOutput.truncated를 True로 채운다(ISS-016).
 
         첫 생성은 temperature 0·고정 시드로 불린다(NFR-10). 토큰을 하나씩 받으며 취소 여부를 확인한다(C-31).
         options.want_logprobs면 생성 단계마다 '고른 토큰의 로그확률'을 모아 LlmOutput.token_logprobs로 돌려준다(V-06).
@@ -172,23 +179,28 @@ class LlamaCppEngine:
         같은 프롬프트였다면 재사용하므로(빨라지는 대신) 첫 생성의 재현이 직전 생성에 기대게 된다. 그래서 첫 생성에는
         켜지 않는다.
         """
+        if system_prompt is not None and not isinstance(system_prompt, str):
+            raise TypeError(f"system_prompt는 str 또는 None이어야 합니다: {type(system_prompt).__name__}")
+        # 캐시 재사용 판단은 실제로 보낸 메시지 전체로 한다. 사용자 메시지가 같아도 시스템 메시지가 다르면 재사용하지 않는다
+        cache_key = (system_prompt, prompt)
         with self._lock:
             self._raise_if_cancelled()
             started = time.perf_counter()  # monotonic은 Windows(Python 3.12 이하)에서 15.6ms 단위라 짧은 생성이 0ms가 된다
             collector = _LogprobCollector() if options.want_logprobs else None
-            self._prepare_cache(prompt, reuse_prompt_cache)
+            self._prepare_cache(cache_key, reuse_prompt_cache)
             try:
-                text, finish_reason = self._stream_text(prompt, options, collector)
-                self._cached_prompt = prompt  # 끝까지 성공했을 때만 캐시를 믿는다
+                text, finish_reason = self._stream_text(prompt, options, collector, system_prompt=system_prompt)
+                self._cached_prompt = cache_key  # 끝까지 성공했을 때만 캐시를 믿는다
             finally:
                 self._notify_end()
             elapsed_ms = (time.perf_counter() - started) * 1000
-        if finish_reason == "length":  # ISS-003: 근본 해결(C-51) 전까지 INFO로 남긴다
+        truncated = finish_reason == "length"
+        if truncated:  # ISS-003: 잘림은 LlmOutput.truncated로도 알린다(ISS-016)
             logger.info("생성 토큰 상한(%d)에 닿아 답변이 잘렸을 수 있습니다", options.max_tokens)
         logprobs = collector.result() if collector is not None else None
-        return LlmOutput(text=text, token_logprobs=logprobs, elapsed_ms=elapsed_ms)
+        return LlmOutput(text=text, token_logprobs=logprobs, elapsed_ms=elapsed_ms, truncated=truncated)
 
-    def _prepare_cache(self, prompt: str, reuse: bool) -> None:
+    def _prepare_cache(self, prompt: tuple[str | None, str], reuse: bool) -> None:
         """재사용할 수 없으면 KV 캐시를 비운다(V-07). 잠금 안에서만 부른다.
 
         생성이 실패해도 다음 생성이 믿지 않도록, 시작할 때 _cached_prompt를 먼저 비우고 성공 때 다시 채운다.
@@ -224,7 +236,12 @@ class LlamaCppEngine:
     # ------------------------------------------------------------ 내부 보조
 
     def _stream_text(
-        self, prompt: str, options: GenerationOptions, collector: _LogprobCollector | None = None
+        self,
+        prompt: str,
+        options: GenerationOptions,
+        collector: _LogprobCollector | None = None,
+        *,
+        system_prompt: str | None = None,
     ) -> tuple[str, str | None]:
         """스트리밍으로 토큰을 받아 이어 붙인다. 취소되면 생성을 멈추고 GenerationCancelled.
 
@@ -242,8 +259,12 @@ class LlamaCppEngine:
         if collector is not None:  # 처리기는 이 호출에만 붙는다. 엔진·Llama 객체에는 남지 않는다
             extra["logits_processor"] = _logits_processor_list(self._llama_cpp, collector)
         try:
+            messages = []
+            if system_prompt is not None:   # ISS-014: 시스템 메시지도 특수 토큰 표기를 무력화한다(ISS-163)
+                messages.append({"role": "system", "content": _neutralize_special_marks(system_prompt)})
+            messages.append({"role": "user", "content": _neutralize_special_marks(prompt)})   # ISS-163
             stream = self._llama.create_chat_completion(
-                messages=[{"role": "user", "content": _neutralize_special_marks(prompt)}],   # ISS-163
+                messages=messages,
                 max_tokens=options.max_tokens,
                 temperature=options.temperature,
                 seed=options.seed,

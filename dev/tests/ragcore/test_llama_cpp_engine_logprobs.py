@@ -289,3 +289,20 @@ def test_engine_without_reset_method_still_generates():
         reset = None
 
     assert _engine(_NoReset()).generate("p", OPTIONS).text == "가나"
+
+
+def test_regeneration_does_not_reuse_cache_when_only_the_system_prompt_differs():
+    """ISS-014: 캐시 재사용 판단은 시스템·사용자 메시지 둘 다로 한다."""
+    llama = _ProcessorLlama()
+    engine = _engine(llama)
+    engine.generate("프롬프트", OPTIONS, system_prompt="지시 A")
+    engine.generate("프롬프트", OPTIONS, reuse_prompt_cache=True, system_prompt="지시 B")
+    assert llama.resets == 2
+
+
+def test_regeneration_reuses_cache_for_the_same_system_and_user_messages():
+    llama = _ProcessorLlama()
+    engine = _engine(llama)
+    engine.generate("프롬프트", OPTIONS, system_prompt="지시 A")
+    engine.generate("프롬프트", OPTIONS, reuse_prompt_cache=True, system_prompt="지시 A")
+    assert llama.resets == 1

@@ -221,3 +221,28 @@ def test_first_generation_sends_one_block_prompt_to_engine_without_system_messag
         "압력은?", [hit], ProcessingMode.NORMAL, engine)
     assert answer.system_prompt is None
     assert engine.calls[0][0].startswith(EvidencePromptBuilder.HEADER)
+
+
+def test_regenerate_with_llama_cpp_engine_sends_system_message_and_reuses_cache():
+    """ISS-014: 단말기 엔진(LlamaCppEngine)도 시스템 메시지를 따로 받고, 재생성은 같은 두 메시지로 캐시를 이어 쓴다."""
+    from ondevice_rag.ragcore.adapters.llama_cpp_engine import LlamaCppEngine
+
+    class _Llama:
+        def __init__(self):
+            self.calls, self.resets = [], 0
+
+        def reset(self):
+            self.resets += 1
+
+        def create_chat_completion(self, **kwargs):
+            self.calls.append(kwargs)
+            return iter([{"choices": [{"delta": {"content": "답"}, "finish_reason": "stop"}]}])
+
+    llama = _Llama()
+    engine = LlamaCppEngine(llama, "qwen")
+    answer = _chat_answer()
+    engine.generate(answer.prompt, GenerationOptions(max_tokens=16, temperature=0, seed=42), system_prompt=answer.system_prompt)   # 첫 생성(같은 두 메시지)
+    AnswerGenerator().regenerate(answer, 5, engine, temperature=0.7)
+    assert [m["role"] for m in llama.calls[1]["messages"]] == ["system", "user"]
+    assert llama.calls[1]["messages"][0]["content"] == "지시문"
+    assert llama.resets == 1                                 # 재생성은 reset하지 않았다
