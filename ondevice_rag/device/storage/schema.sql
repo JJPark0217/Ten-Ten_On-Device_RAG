@@ -1,3 +1,14 @@
+/*
+*    단말기 SQLite 스키마 (상세설계서 7.3절)
+*
+*    버전 관리(ISS-178 ②): 서버 스키마와 같은 방식이다(ragcore/database_initializer.py). 스키마를 바꾸면 아래 값을
+*    올리고, 이미 만든 DB를 새 모양으로 바꾸는 이관 파일 migrations/NNNN_설명.sql을 이 파일 옆에 둔다.
+*    버전 표시 전에 만든 단말기 DB(user_version 0, 표 있음)는 버전 1로 본다.
+*/
+
+-- Increment this value when a device schema migration is introduced.
+PRAGMA user_version = 1;
+
 CREATE TABLE IF NOT EXISTS local_documents (
     doc_id       INTEGER NOT NULL,          -- 서버의 doc_id
     collection   TEXT NOT NULL,             -- chunk가 든 Vector DB 컬렉션
@@ -49,7 +60,10 @@ CREATE TABLE IF NOT EXISTS device_settings (key TEXT PRIMARY KEY, value TEXT NOT
 *
 *   device_id, reg_secret, device_token, device_status, device_name, applied_level, db_version,
 *   synced_at, offline_locked, stale_warning_days, active_collection,
-*   rules_version, embedding_model_id, verification_cursor,
+*   rules_version,
+*   embedding_model_id (체크리스트 T-03 key. 지금 단말기 코드는 이 key를 쓰지 않는다: 임베딩 모델 ID는 임베더의
+*                       model_id(없으면 설정 models.embedding)를 동기화 계획 요청에 싣는다. ISS-178 ②),
+*   verification_cursor (사후 검증 결과를 어디까지 받았는지. PostVerificationInbox(P-09)가 쓴다),
 *   sync_fail_count (연속 동기화 실패 횟수. +1은 DeviceSyncAgent(D-22), 0으로 되돌리는 것은 commit_switch(D-25)),
 *   registered (등록 요청을 서버에 이미 보냈는지. DeviceIdentityStore가 쓴다. '1'/'0'),
 *   wipe_pending_seq (아직 끝내지 못한 서버의 전체 삭제 지시 번호. DeviceSyncAgent가 지시를 보면 쓰고, 완료 보고가 성공하면

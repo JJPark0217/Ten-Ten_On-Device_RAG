@@ -1677,6 +1677,22 @@ def test_database_permission_branch_sets_600_on_db_and_sidecar_files(tmp_path, m
     assert sorted(calls) == sorted([(str(db), 0o600), (str(db) + "-wal", 0o600), (str(db) + "-shm", 0o600)])
 
 
+def test_database_permission_branch_also_covers_migration_backups(tmp_path, monkeypatch):
+    # ISS-178: 이관 전 백업(<db>.bak-v<버전>)에도 등록 비밀값·토큰이 그대로 있어 600이어야 한다(T-04)
+    cfg = config_for(tmp_path)
+    m.open_device_database(cfg.paths)
+    db = cfg.paths.db
+    Path(str(db) + ".bak-v1").write_bytes(b"")
+    Path(str(db) + ".bak-v2").write_bytes(b"")
+    Path(str(db) + "x.bak-v1").write_bytes(b"")          # 다른 파일의 백업은 대상이 아니다
+    calls = []
+    monkeypatch.setattr(m, "initialize_database", lambda *args, **kwargs: None)
+    monkeypatch.setattr(m.os, "chmod", lambda path, mode: calls.append((str(path), mode)))
+    m.open_device_database(cfg.paths, posix=True)
+    assert (str(db) + ".bak-v1", 0o600) in calls and (str(db) + ".bak-v2", 0o600) in calls
+    assert all("x.bak-v1" not in path for path, _ in calls)
+
+
 def test_database_permission_branch_is_skipped_off_posix(tmp_path, monkeypatch):
     cfg = config_for(tmp_path)
     calls = []

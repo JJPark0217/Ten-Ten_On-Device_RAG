@@ -90,9 +90,10 @@ class ConnectionMonitor:
     - identity.last_pickup_status (D-16): try_pickup_credential()이 False를 준 직후 서버가 토큰 없이 알려 준 상태.
       ACTIVE면 이미 수령했는데 단말기에 토큰이 없는 것이라 토큰 거절과 같이 실패로 세고 token_rejected를 켠다.
       PENDING·SUSPENDED는 정상 응답이다. 속성이 없거나 None이면 승인 전(PENDING)으로 본다.
-    - identity.token, identity.recover_credential(rejected) -> CredentialResponse | None (D-16): heartbeat 직전에
-      token을 읽어 두고, 서버가 그 토큰을 거절하면(401 TOKEN_INVALID) 그 토큰을 넘겨 한 번 복구를 요청한다(관리자가
-      토큰을 재설정했으면 새 토큰이 온다). 토큰을 바꾸는 곳은 이 확인 스레드뿐이다
+    - identity.token, identity.recover_credential(rejected, *, should_stop) -> CredentialResponse | None (D-16):
+      heartbeat 직전에 token을 읽어 두고, 서버가 그 토큰을 거절하면(401 TOKEN_INVALID) 그 토큰을 넘겨 한 번 복구를
+      요청한다(관리자가 토큰을 재설정했으면 새 토큰이 온다). should_stop은 멈추는 중인지 알려 주는 함수다(ISS-154 ⑥).
+      토큰을 바꾸는 곳은 이 확인 스레드뿐이다
     - settings(DeviceSettingsView, D-37): db_version·applied_level은 get_many로 같은 시점에 함께 읽고,
       device_status는 속성으로 읽고 쓴다.
       db_version이 없으면(동기화 전) 0으로 보낸다. 저장된 값이 깨졌으면 View가 경고와 함께 None을
@@ -246,7 +247,7 @@ class ConnectionMonitor:
                     db_version=db_version if db_version is not None else 0,  # 동기화 전이면 0
                     applied_level=applied_level,
                 )
-                if reply is None:  # 본문 없는 응답(204 등): 서버가 계약(8.2절)을 어긴 것
+                if reply is None:  # 본문 없는 응답: ServerApiClient는 204를 이미 오류로 올린다(ISS-087). 다른 api 구현 대비
                     raise ServerApiError(204, None, "heartbeat 응답에 본문이 없습니다")
                 status = reply.device_status
         except (ServerUnreachable, ServerTimeout) as error:
@@ -367,7 +368,8 @@ class ConnectionMonitor:
             return
         reply = None
         try:
-            reply = self._identity.recover_credential(sent)
+            # 수령 요청 뒤 404면 다시 등록까지 이어진다. 그사이 stop()이 오면 다시 등록은 보내지 않는다(ISS-154 ⑥)
+            reply = self._identity.recover_credential(sent, should_stop=self._stop.is_set)
         except (ServerUnreachable, ServerTimeout, ServerApiError) as error:
             logger.debug("토큰 복구 요청이 실패했습니다: %s", error)
         except Exception:

@@ -37,7 +37,6 @@ def put(connect, **values) -> None:
 
 def test_저장된_값이_없으면_None_또는_False(view):
     assert view.offline_locked is False
-    assert view.device_token is None
     assert view.db_version is None
     assert view.applied_level is None
     assert view.device_status is None
@@ -46,15 +45,17 @@ def test_저장된_값이_없으면_None_또는_False(view):
 def test_저장된_값을_타입에_맞게_읽는다(connect, view):
     put(connect, offline_locked=True, device_token="tok-1", db_version=57, applied_level=2, device_status="ACTIVE")
     assert view.offline_locked is True
-    assert view.device_token == "tok-1"
     assert view.db_version == 57 and isinstance(view.db_version, int)
     assert view.applied_level == 2
     assert view.device_status is DeviceStatus.ACTIVE
 
 
-def test_빈_토큰은_None으로_읽는다(connect, view):
-    put(connect, device_token="")
-    assert view.device_token is None
+def test_토큰은_View로_읽지_않는다(connect, view):
+    """ISS-083: 토큰 판단은 DeviceIdentityStore.token(메모리 토큰)으로 한다. DB 값은 저장 실패 중 메모리와 다를 수 있다."""
+    put(connect, device_token="tok-1")
+    assert not hasattr(view, "device_token")
+    with pytest.raises(KeyError):
+        view.get_many("device_token")
 
 
 def test_다른_연결에서_바뀐_값을_다음_읽기에서_본다(connect, view):
@@ -141,14 +142,14 @@ def test_DB를_읽지_못하는_오류는_삼키지_않고_올린다(connect):
         yield  # pragma: no cover
 
     view = DeviceSettingsView(locked)
-    for name in ("offline_locked", "device_token", "db_version", "applied_level", "device_status"):
+    for name in ("offline_locked", "db_version", "applied_level", "device_status"):
         with pytest.raises(sqlite3.OperationalError):
             getattr(view, name)
 
 
 # ---------------------------------------------------------------- 여러 값 한 번에 읽기 (get_many)
 
-ALL_NAMES = ("offline_locked", "device_token", "db_version", "applied_level", "device_status")
+ALL_NAMES = ("offline_locked", "db_version", "applied_level", "device_status")
 
 
 def test_get_many는_속성과_같은_값을_돌려준다(connect, view):
@@ -172,7 +173,7 @@ def test_get_many는_깨진_값에_속성과_같은_값을_돌려주고_경고�
     assert any("db_version" in m and "abc" in m for m in warned)
     assert any("offline_locked" in m and "maybe" in m for m in warned)
     assert any("device_status" in m and "FOO" in m for m in warned)
-    assert got == {"offline_locked": True, "device_token": None, "db_version": None,
+    assert got == {"offline_locked": True, "db_version": None,
                    "applied_level": None, "device_status": None}
     assert got == {n: getattr(view, n) for n in ALL_NAMES}
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 3   # 같은 값은 속성으로 다시 읽어도 늘지 않는다
@@ -273,7 +274,7 @@ def test_잘못된_device_status는_저장하지_않고_오류(connect, view):
 
 
 def test_읽기_전용_속성에는_쓸_수_없다(view):
-    for name in ("offline_locked", "device_token", "db_version", "applied_level"):
+    for name in ("offline_locked", "db_version", "applied_level"):
         with pytest.raises(AttributeError):
             setattr(view, name, 1)
 

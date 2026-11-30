@@ -84,9 +84,11 @@ class _Identity:
         self.server_calls = 0  # 그중 서버에 물은 수
         self._recover = list(recover) if recover else [None]  # recover_credential이 차례로 돌려줄 결과
         self.recovered: list[str] = []                         # recover_credential에 넘어온 거절 토큰
+        self.should_stop = None                                # 마지막 recover_credential의 should_stop
 
-    def recover_credential(self, rejected: str):
+    def recover_credential(self, rejected: str, *, should_stop=None):
         self.recovered.append(rejected)
+        self.should_stop = should_stop
         result = _next(self._recover)
         if result is not None and result.device_token is not None:
             self.token = result.device_token
@@ -832,6 +834,16 @@ def test_token_rejection_still_takes_the_recovery_path_not_the_503_branch():
     assert identity.recovered == ["token"]
 
 
+def test_recovery_is_told_whether_the_monitor_is_stopping():
+    """ISS-154 ⑥: 복구 도중 stop()이 오면 신원 저장소가 404 뒤의 다시 등록을 건너뛸 수 있게 멈춤 여부를 넘긴다."""
+    identity = _Identity()
+    monitor = _monitor(api=_Api(ServerApiError(401, ErrorCode.TOKEN_INVALID, "invalid token")), identity=identity)
+    monitor._check_once()
+    assert identity.should_stop is not None and identity.should_stop() is False
+    monitor._stop.set()                       # stop()이 가장 먼저 하는 일
+    assert identity.should_stop() is True
+
+
 # ---------------------------------------------------------------- D-01과 함께
 
 def test_operating_mode_follows_connection():
@@ -958,9 +970,9 @@ def test_pause_during_recovery_discards_the_rejection():
     _connected(monitor, _reply())
     original = identity.recover_credential
 
-    def pause_then_recover(token):
+    def pause_then_recover(token, **kwargs):
         monitor.pause()
-        return original(token)
+        return original(token, **kwargs)
 
     identity.recover_credential = pause_then_recover
     monitor._check_once()
@@ -1053,8 +1065,8 @@ def test_reregistered_after_not_found_is_a_normal_pending_reply(caplog):
     identity = _Identity(recover=[_cred(status=PENDING)])
     original = identity.recover_credential
 
-    def recover_and_forget_token(token):
-        reply = original(token)
+    def recover_and_forget_token(token, **kwargs):
+        reply = original(token, **kwargs)
         identity.token = None                      # 실제 신원 저장소는 옛 토큰을 지운다
         return reply
 

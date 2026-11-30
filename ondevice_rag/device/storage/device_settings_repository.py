@@ -141,7 +141,6 @@ def _parse_status(text: str | None) -> DeviceStatus | None:
 # DeviceSettingsView.get_many용: 속성 이름 → (저장 문자열을 읽는 함수, 깨졌을 때의 값). 읽는 규칙은 속성과 같다
 _FIELDS: dict[str, tuple[Callable[[str | None], object], object]] = {
     "offline_locked": (lambda t: False if t is None else parse_bool(t), True),
-    "device_token": (lambda t: t or None, None),
     "db_version": (_parse_int, None),
     "applied_level": (_parse_int, None),
     "device_status": (_parse_status, None),
@@ -155,10 +154,12 @@ class DeviceSettingsView:
              예외면 rollback하고 닫는 컨텍스트 매니저를 돌려줘야 한다(ragcore.database_connection).
     repo     실제 읽기·쓰기를 맡을 저장소. 비우면 새로 만든다.
 
-    제공하는 속성은 ConnectionMonitor·AdaptiveRuntimeController가 쓰는 6개다(PR #7, ISS-130).
+    제공하는 속성은 5개다. 앞의 4개는 ConnectionMonitor·AdaptiveRuntimeController가 쓰고(PR #7), stale_warning_days는
+    연결 모니터가 쓰고 DeviceStatusPresenter가 읽는다(ISS-130).
+    토큰은 여기서 읽지 않는다. 토큰 판단에는 DeviceIdentityStore.token(메모리 토큰)을 쓴다. DB 값은 토큰 저장에
+    실패한 동안 메모리 토큰과 다를 수 있어 예전의 View.device_token은 지웠다(ISS-083).
 
         offline_locked      bool. 저장된 값이 없으면 False
-        device_token        str | None
         db_version          int | None. 동기화 전이면 None(연결 모니터가 0으로 보낸다)
         applied_level       int | None
         device_status       DeviceStatus | None. 쓸 수 있다. 한 번도 확인하지 못했으면 None
@@ -180,12 +181,10 @@ class DeviceSettingsView:
     DB 자체를 읽지 못하는 경우(sqlite3.Error: 잠금 시간 초과, 파일 열기 실패 등)는 값을 지어낼 수 없으므로
     그대로 올린다. 질문 처리처럼 멈추면 안 되는 곳은 호출 쪽이 처리해야 한다.
 
-    시작할 때의 주의 (D-40 조립 코드):
-        ConnectionMonitor.__init__(PR #7)은 settings.device_status를 try 없이 읽는다. 그 순간 DB가 잠겨 있으면
-        sqlite3.OperationalError로 생성이 실패한다. 이 경우 기본값으로 조용히 계속 가는 것보다 시작을 멈추고
-        원인을 알리는 쪽이 낫다(설정을 읽지 못한 채 동작하게 되므로). 그래서 시작 조립 코드는 모니터·
-        AdaptiveRuntimeController를 만들기 전에 DB를 먼저 열어(initialize_database 등) 이 오류를 시작 단계에서
-        분명한 메시지로 드러내야 한다. 이 순서를 지키지 않으면 위 예외가 모니터 생성 중에 불투명하게 난다.
+    시작할 때 (D-40 조립 코드):
+        ConnectionMonitor.__init__은 settings.device_status를 try로 감싸 읽는다. 읽지 못하면 로그를 남기고 PENDING으로
+        시작해 첫 확인 결과로 덮어쓴다. DB 자체의 문제(스키마 없음, 파일 열기 실패)는 조립 코드가 모니터를 만들기
+        전에 initialize_database로 DB를 먼저 열어 시작 단계에서 드러낸다(ISS-040).
 
     여러 값을 같은 시점에 읽으려면 get_many("db_version", "applied_level")를 쓴다(SELECT 한 번).
 
@@ -230,8 +229,8 @@ class DeviceSettingsView:
 
         속성을 하나씩 읽으면 그 사이에 다른 연결의 commit(D-25 전환처럼 두 값을 함께 바꾸는 쓰기)이 끼어
         한 번도 함께 있던 적이 없는 조합을 볼 수 있다. 이 메서드는 SELECT 한 문장으로 읽으므로 항상 같은
-        시점의 값이다. 이름은 속성 5개(offline_locked, device_token, db_version, applied_level,
-        device_status) 중 하나여야 하며 아니면 KeyError. 값이 없거나 깨졌을 때의 처리는 속성과 같다.
+        시점의 값이다. 이름은 속성 4개(offline_locked, db_version, applied_level, device_status) 중
+        하나여야 하며 아니면 KeyError. 값이 없거나 깨졌을 때의 처리는 속성과 같다.
         """
         unknown = [n for n in names if n not in _FIELDS]
         if unknown:
@@ -252,11 +251,6 @@ class DeviceSettingsView:
     @property
     def offline_locked(self) -> bool:
         return self._read("offline_locked", lambda c, k: bool(self._repo.get_bool(c, k)), fallback=True)
-
-    @property
-    def device_token(self) -> str | None:
-        with self._connect() as conn:
-            return self._repo.get(conn, "device_token") or None
 
     @property
     def db_version(self) -> int | None:

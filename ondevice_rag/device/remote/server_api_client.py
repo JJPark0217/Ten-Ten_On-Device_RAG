@@ -8,6 +8,7 @@
     ServerTimeout       제한 시간 안에 응답 없음
     ServerApiError      서버의 오류 응답, 또는 응답 본문 해석 실패
     DeviceRejected      403 DEVICE_SUSPENDED (ServerApiError의 하위)
+    TokenMissing        토큰이 없어 보내지 않음. 401 TOKEN_INVALID (ServerApiError의 하위)
 
 잘못된 인자는 요청 모델을 만드는 메서드에서만 클라이언트가 먼저 잡는다
 (register_device, pickup_credential, heartbeat, submit_query. 예: heartbeat(db_version=None), submit_query("")).
@@ -42,6 +43,7 @@ from ondevice_rag.device.models import (
     ServerApiError,
     ServerTimeout,
     ServerUnreachable,
+    TokenMissing,
 )
 from ondevice_rag.device.runtime.connection_monitor import tls_problem
 from ondevice_rag.ragcore.domain import api_paths
@@ -180,7 +182,8 @@ class ServerApiClient:
     ) -> _M | None:
         """요청을 보내고 응답 본문을 response_model로 검증해 돌려준다.
 
-        response_model이 None이거나 응답이 204면 None을 돌려준다.
+        response_model이 None이면 None을 돌려준다. 본문이 필요한데(response_model이 있음) 204가 오면 서버가 계약을
+        어긴 것이라 ServerApiError(204, None, ...)를 올린다(ISS-087: None을 돌려주면 호출 측이 AttributeError로 멈춘다).
         본문이 깨졌거나 모델과 맞지 않으면 ServerApiError(상태, None, ...)로 감싼다.
         params에서 값이 None인 항목은 뺀다(httpx는 None을 빈 문자열로 보내 서버 검증에서 422가 날 수 있다).
         """
@@ -191,8 +194,10 @@ class ServerApiClient:
         response = self._request(
             method, path, timeout=timeout, auth=auth, params=params, body=body, retry=retry,
         )
-        if response_model is None or response.status_code == 204:
+        if response_model is None:
             return None
+        if response.status_code == 204:
+            raise ServerApiError(204, None, "본문이 필요한 응답에 본문이 없습니다(204)")
         try:
             return response_model.model_validate_json(response.content)
         except ValidationError as e:
@@ -275,10 +280,10 @@ class ServerApiClient:
     # ------------------------------------------------------------ 내부 보조
 
     def _auth_headers(self) -> dict[str, str]:
-        """Authorization 헤더. 토큰이 없으면 서버에 보내지 않고 바로 TOKEN_INVALID로 실패시킨다."""
+        """Authorization 헤더. 토큰이 없으면 서버에 보내지 않고 바로 TokenMissing(401 TOKEN_INVALID)으로 실패시킨다."""
         token = self._token_provider() if self._token_provider is not None else None
         if not token:
-            raise ServerApiError(401, ErrorCode.TOKEN_INVALID, "단말기 토큰이 없습니다")
+            raise TokenMissing()
         return {"Authorization": f"Bearer {token}"}
 
     @staticmethod

@@ -16,10 +16,12 @@ from ondevice_rag.device.models import (
     ServerApiError,
     ServerTimeout,
     ServerUnreachable,
+    TokenMissing,
 )
 from ondevice_rag.device.query.device_query_coordinator import (
     SERVER_UNAVAILABLE_NOTICE,
     SWITCH_NOTICE,
+    TOKEN_MISSING_NOTICE,
     TOKEN_REJECTED_NOTICE,
     DeviceQueryCoordinator,
     QueryCancelled,
@@ -493,21 +495,52 @@ def test_서버가_토큰을_거절하면_같은_질문을_단말기에서_처�
     assert TOKEN_REJECTED_NOTICE not in (SWITCH_NOTICE, SERVER_UNAVAILABLE_NOTICE)
     assert "토큰" not in TOKEN_REJECTED_NOTICE and "인증" in TOKEN_REJECTED_NOTICE      # 화면 문구는 '인증'
     assert history_rows(connect)[0]["switched_to_offline"] == 1
-    assert server.cancelled == (["job-1"] if where == "poll" else [])                  # 서버에 남은 작업은 취소를 시도한다
+    assert server.cancelled == []          # 거절된 토큰으로 보내는 취소는 401뿐이라 보내지 않는다(ISS-154 ③)
     [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
     # getMessage()에는 예외 문자열(str(e))이 들어 있어 401 TOKEN_INVALID가 늘 보이므로, 형식 문자열(record.msg)을 본다
     assert record.levelno == logging.WARNING and "401 TOKEN_INVALID" in record.msg
 
 
-def test_토큰_거절_뒤_작업_취소가_실패해도_단말기에서_처리한다(connect):
-    # 같은 토큰으로 보내는 취소 요청도 401이라 실패할 수 있다. 실패는 기록만 하고 전환한다
+def test_토큰_거절_뒤에는_같은_토큰으로_작업_취소를_보내지_않는다(connect, caplog):
+    # ISS-154 ③: 같은 토큰으로 보내는 취소는 반드시 401이라 '취소하지 못했습니다' WARNING만 남았다
     error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")
     server = FakeServer(polls=[RUNNING, error], cancel_error=error)
     progress = QueryProgress()
     c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
-    result = c.ask("질문")
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
+        result = c.ask("질문")
     assert result.processed_by is ProcessedBy.DEVICE and pipeline.calls
     assert progress.snapshot().notice == TOKEN_REJECTED_NOTICE
+    assert server.cancelled == []
+    assert not [r for r in caplog.records if "취소하지 못했습니다" in r.getMessage()]
+
+
+def test_조회_중_401이라도_code가_없으면_전환하지_않는다(connect):
+    # code 없는 401은 server_cannot_answer가 거짓이라 그대로 올라간다(취소 건너뛰기는 TOKEN_INVALID에만 해당)
+    error = ServerApiError(401, None, "프록시")
+    server = FakeServer(polls=[error])
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server)
+    with pytest.raises(ServerApiError):
+        c.ask("질문")
+    assert pipeline.calls == []
+
+
+@pytest.mark.parametrize("where", ["submit", "poll"])
+def test_단말기에_토큰이_없으면_인증이_풀렸다고_하지_않고_인증_전이라고_안내한다(connect, caplog, where):
+    """ISS-154 ④: 단말기 안에서 만드는 401(TokenMissing)은 서버의 거절이 아니다. 단말기 처리로 넘기는 것은 같다."""
+    error = TokenMissing()
+    server = FakeServer(polls=[error], submit_error=error if where == "submit" else None)
+    progress = QueryProgress()
+    c, _, pipeline = make(connect, mode=OperatingMode.INTERNAL, server=server, progress=progress)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
+        result = c.ask("질문")
+    assert result.processed_by is ProcessedBy.DEVICE and pipeline.calls
+    assert progress.snapshot().notice == TOKEN_MISSING_NOTICE
+    assert TOKEN_MISSING_NOTICE not in (TOKEN_REJECTED_NOTICE, SWITCH_NOTICE, SERVER_UNAVAILABLE_NOTICE)
+    assert "토큰" not in TOKEN_MISSING_NOTICE and "인증" in TOKEN_MISSING_NOTICE      # 화면 문구는 '인증'
+    assert server.cancelled == []
+    [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
+    assert "토큰이 없어" in record.msg and "401 TOKEN_INVALID" not in record.msg
 
 
 @pytest.mark.parametrize("where", ["submit", "poll"])
@@ -533,16 +566,6 @@ def test_토큰_거절_전환_로그는_형식_문자열에_401_TOKEN_INVALID를
         c.ask("질문")
     [record] = [r for r in caplog.records if "단말기 처리로 전환" in r.getMessage()]
     assert "401 TOKEN_INVALID" in record.msg      # getMessage()는 str(e)에 이미 401 TOKEN_INVALID가 있어 구분하지 못한다
-
-
-def test_토큰_거절_뒤_취소를_시도하고_실패를_기록한다(connect, caplog):
-    error = ServerApiError(401, ErrorCode.TOKEN_INVALID, "토큰")
-    server = FakeServer(polls=[RUNNING, error], cancel_error=error)
-    c, _, _ = make(connect, mode=OperatingMode.INTERNAL, server=server)
-    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.query.device_query_coordinator"):
-        c.ask("질문")
-    assert server.cancelled == ["job-1"]
-    assert any("취소하지 못했습니다" in r.getMessage() for r in caplog.records)
 
 
 def test_403_사용_중지는_토큰_거절과_다르게_DeviceNotActive다(connect):

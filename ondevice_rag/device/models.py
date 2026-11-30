@@ -21,7 +21,8 @@ from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode, Operating
 #   ServerUnreachable      연결 실패
 #   ServerTimeout          제한 시간 안에 응답 없음
 #   ServerApiError         서버가 오류 응답을 보냄(또는 응답 본문을 해석할 수 없음)
-#   └── DeviceRejected     그중 403 DEVICE_SUSPENDED
+#   ├── DeviceRejected     그중 403 DEVICE_SUSPENDED
+#   └── TokenMissing       단말기에 토큰이 없어 보내지 않음(401 TOKEN_INVALID와 같게 다루고 안내만 가른다, ISS-154 ④)
 
 class ServerUnreachable(Exception):
     """서버에 연결하지 못했을 때 ServerApiClient가 던진다 (연결 거부·DNS 실패·TLS 검증 실패 등).
@@ -74,6 +75,17 @@ class DeviceRejected(ServerApiError):
 
     def __init__(self, message: str = "") -> None:
         super().__init__(403, ErrorCode.DEVICE_SUSPENDED, message)
+
+
+class TokenMissing(ServerApiError):
+    """단말기에 토큰이 없어 요청을 보내지 않았을 때 ServerApiClient가 던진다(서버의 거절이 아님).
+
+    status·code는 서버의 401 TOKEN_INVALID와 같아 그 응답을 다루는 곳은 그대로 동작한다. 질문 처리는 이 예외로
+    '서버가 토큰을 거절함'과 '토큰이 아직 없음'의 안내를 가른다(ISS-154 ④).
+    """
+
+    def __init__(self, message: str = "단말기 토큰이 없습니다") -> None:
+        super().__init__(401, ErrorCode.TOKEN_INVALID, message)
 
 
 class DeviceNotActive(Exception):

@@ -11,6 +11,7 @@ from ondevice_rag.device.models import (
     ServerApiError,
     ServerTimeout,
     ServerUnreachable,
+    TokenMissing,
 )
 from ondevice_rag.device.remote.server_api_client import (
     NO_RETRY,
@@ -94,7 +95,15 @@ def test_토큰이_없으면_요청하지_않고_TOKEN_INVALID():
     with pytest.raises(ServerApiError) as e:
         get_heartbeat(client)
     assert e.value.status == 401 and e.value.code is ErrorCode.TOKEN_INVALID
+    assert isinstance(e.value, TokenMissing)          # 서버의 거절과 안내를 가르는 표시(ISS-154 ④)
     assert called == []
+
+
+def test_서버가_준_401_TOKEN_INVALID는_TokenMissing이_아니다():
+    body = {"code": "TOKEN_INVALID", "message": "x"}
+    with pytest.raises(ServerApiError) as e:
+        get_heartbeat(make_client(lambda req: httpx.Response(401, json=body)))
+    assert e.value.code is ErrorCode.TOKEN_INVALID and not isinstance(e.value, TokenMissing)
 
 
 def test_요청별_제한_시간이_전달된다():
@@ -202,9 +211,24 @@ def test_본문이_오류_형식이_아닌_5xx는_code_None():
     assert e.value.status == 500 and e.value.code is None
 
 
-def test_204는_None():
+def test_본문을_기대하지_않는_요청의_204는_None():
     client = make_client(lambda req: httpx.Response(204))
-    assert client._call("DELETE", "/api/v1/queries/x", HeartbeatReply) is None
+    assert client._call("DELETE", "/api/v1/queries/x", None) is None
+
+
+def test_본문이_필요한_요청에_204가_오면_ServerApiError():
+    """ISS-087: None을 돌려주면 호출 측이 reply.device_token 등에서 AttributeError로 멈췄다."""
+    client = make_client(lambda req: httpx.Response(204))
+    with pytest.raises(ServerApiError) as e:
+        client._call("GET", "/api/v1/devices/me/heartbeat", HeartbeatReply)
+    assert e.value.status == 204 and e.value.code is None
+
+
+def test_토큰_수령에_204가_오면_ServerApiError():
+    client = make_client(lambda req: httpx.Response(204), token=None)
+    with pytest.raises(ServerApiError) as e:
+        client.pickup_credential("dev-1", "ab" * 32)
+    assert e.value.status == 204 and not isinstance(e.value, TokenMissing)
 
 
 def test_깨진_JSON은_ServerApiError로_감싼다():

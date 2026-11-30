@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import uuid
 
@@ -369,13 +370,40 @@ def test_저장된_registered는_저장소_get_bool과_같은_규칙으로_읽�
     assert ("register" in server.paths()) is (not registered)
 
 
-def test_registered가_bool로_읽히지_않으면_조용히_넘기지_않고_오류(connect, server):
+def test_registered가_깨졌으면_key를_적어_경고하고_등록을_다시_보낸_뒤_고쳐_쓴다(connect, server, caplog):
+    """ISS-082: 깨진 registered 하나로 신원 전체를 거부하지 않는다. 서버 등록은 멱등이라 다시 보내도 된다."""
     with connect() as conn:
         conn.executemany("INSERT INTO device_settings VALUES (?, ?)",
                          [("device_id", "id-1"), ("reg_secret", "ab"), ("registered", "yes")])
-    with pytest.raises(ValueError):
-        make_store(connect, server).ensure_identity()
-    assert server.calls == []
+    store = make_store(connect, server)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.remote.device_identity_store"):
+        store.ensure_identity()
+    assert store.device_id == "id-1"
+    [record] = [r for r in caplog.records if "registered" in r.getMessage()]
+    assert record.levelno == logging.WARNING and "'yes'" in record.getMessage()
+    assert server.calls == []                                   # 읽기만으로는 서버에 묻지 않는다
+    store.try_pickup_credential()
+    assert "register" in server.paths()
+    assert saved_settings(connect)["registered"] == "1"          # 등록 뒤 올바른 값으로 다시 썼다
+
+
+def test_registered가_깨져도_토큰이_있으면_서버에_묻지_않고_그_토큰을_쓴다(connect, server):
+    with connect() as conn:
+        conn.executemany("INSERT INTO device_settings VALUES (?, ?)",
+                         [("device_id", "id-1"), ("reg_secret", "ab"), ("registered", "maybe"),
+                          ("device_token", "tok-9")])
+    store = make_store(connect, server)
+    assert store.try_pickup_credential() is True
+    assert store.token == "tok-9" and server.calls == []
+
+
+def test_registered가_BLOB이어도_신원을_거부하지_않는다(connect, server):
+    with connect() as conn:
+        conn.executemany("INSERT INTO device_settings VALUES (?, ?)",
+                         [("device_id", "id-1"), ("reg_secret", "ab"), ("registered", b"\x01")])
+    store = make_store(connect, server)
+    store.ensure_identity()
+    assert store.device_id == "id-1"
 
 
 # ---------------------------------------------------------------- 토큰 저장 실패 후 재시도 (docs: 이슈 3)
@@ -413,6 +441,49 @@ def test_토큰_저장에_실패해도_True이고_다음_호출에서_서버에_
     assert store.try_pickup_credential() is True      # 다음 호출에서 저장
     assert saved_settings(connect)["device_token"] == "tok-1"
     assert len(server.calls) == calls_before          # 서버에는 다시 묻지 않았다
+
+
+class ConnectFailsOnTokenWrite:
+    """토큰을 쓰는 연결만 sqlite3.Error가 아닌 예외(폴더 만들기 OSError 등)로 실패하게 하는 연결 함수 감싸개."""
+
+    def __init__(self, connect, error):
+        self._connect = connect
+        self.error = error
+        self.fail = False
+
+    def __call__(self):
+        if self.fail:
+            raise self.error
+        return self._connect()
+
+
+@pytest.mark.parametrize("error", [OSError("폴더를 만들 수 없음"), PermissionError("권한 없음"), RuntimeError("뜻밖의 오류")])
+def test_연결_함수가_sqlite3_Error가_아닌_예외를_내도_토큰을_잃지_않고_다시_저장한다(connect, server, error, caplog):
+    """ISS-081: 예전에는 sqlite3.Error만 잡아 '저장 안 됨' 표시가 남지 않았고, 예외가 올라가 토큰을 잃었다."""
+    wrapped = ConnectFailsOnTokenWrite(connect, error)
+    store = make_store(wrapped, server)
+    store.ensure_identity()
+    server.approved = True
+    wrapped.fail = True
+    with caplog.at_level(logging.ERROR, logger="ondevice_rag.device.remote.device_identity_store"):
+        assert store.try_pickup_credential() is True
+    assert store.token == "tok-1"
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+    calls_before = len(server.calls)
+    assert store.try_pickup_credential() is True                  # 계속 실패해도 예외 없이 True
+    wrapped.fail = False
+    assert store.try_pickup_credential() is True                  # 다음 확인에서 저장
+    assert saved_settings(connect)["device_token"] == "tok-1"
+    assert len(server.calls) == calls_before                      # 서버에 다시 묻지 않았다
+
+
+def test_등록_표시_저장이_sqlite3_Error가_아닌_예외로_실패해도_토큰_수령을_이어_간다(connect, server):
+    wrapped = ConnectFailsOnTokenWrite(connect, OSError("폴더를 만들 수 없음"))
+    store = make_store(wrapped, server)
+    store.ensure_identity()
+    wrapped.fail = True
+    assert store.try_pickup_credential() is False                  # 승인 전. 예외는 올라오지 않는다
+    assert server.paths() == ["register", "credential"]
 
 
 def test_저장에_성공하면_그_뒤로는_DB에_쓰지_않는다(connect, server):
@@ -500,46 +571,14 @@ def put_identity(connect, **values):
         conn.executemany("INSERT INTO device_settings VALUES (?, ?)", list(values.items()))
 
 
-def test_깨진_registered는_ensure_identity를_몇_번_불러도_계속_오류다(connect, server):
-    """첫 호출만 오류를 내고 이후에는 반쪽 상태로 통과하던 문제."""
+def test_깨진_registered가_있어도_토큰까지_한꺼번에_읽고_서버에_묻지_않는다(connect, server):
+    """ISS-082 뒤: 깨진 registered는 신원을 거부하지 않는다. 반쪽 상태(토큰을 모르는 채 등록을 다시 보냄)도 생기지 않는다."""
     put_identity(connect, device_id="dev-1", reg_secret="ab", registered="maybe", device_token="tok-1")
     store = make_store(connect, server)
     for _ in range(3):
-        with pytest.raises(ValueError):
-            store.ensure_identity()
-
-
-def test_읽기에_실패하면_메모리에_아무것도_남기지_않는다(connect, server):
-    put_identity(connect, device_id="dev-1", reg_secret="ab", registered="maybe", device_token="tok-1")
-    store = make_store(connect, server)
-    with pytest.raises(ValueError):
         store.ensure_identity()
-    assert store.device_id is None
-    assert store.token is None
-    assert store._reg_secret is None
-
-
-def test_깨진_registered에서는_등록_요청을_다시_보내지_않고_계속_오류다(connect, server):
-    """반쪽 상태에서는 토큰을 모르는 채 register를 다시 보내 ACTIVE 단말기가 PENDING이 되던 문제."""
-    put_identity(connect, device_id="dev-1", reg_secret="ab", registered="maybe", device_token="tok-1")
-    store = make_store(connect, server)
-    for _ in range(3):
-        with pytest.raises(ValueError):
-            store.try_pickup_credential()
-    assert server.calls == []
-
-
-def test_값이_고쳐지면_다음_호출에서_토큰까지_정상으로_읽는다(connect, server):
-    put_identity(connect, device_id="dev-1", reg_secret="ab", registered="maybe", device_token="tok-1")
-    store = make_store(connect, server)
-    with pytest.raises(ValueError):
-        store.ensure_identity()
-
-    with connect() as conn:
-        conn.execute("UPDATE device_settings SET value = '1' WHERE key = 'registered'")
-    assert store.try_pickup_credential() is True
-    assert store.device_id == "dev-1"
-    assert store.token == "tok-1"
+        assert store.try_pickup_credential() is True
+    assert store.device_id == "dev-1" and store.token == "tok-1"
     assert server.calls == []          # 등록도, 수령 요청도 보내지 않았다
 
 
@@ -704,6 +743,31 @@ def test_복구_중_잘못된_404는_재등록하지_않는다(connect, rserver)
     assert store.token == "tok-1"
 
 
+def test_멈추는_중이면_404_뒤_다시_등록하지_않고_옛_토큰을_둔다(connect, rserver):
+    """ISS-154 ⑥: 수령 요청과 다시 등록이 이어지면 stop()이 기다리는 시간을 넘긴다. 멈추는 중이면 다시 등록을 건너뛴다."""
+    store = picked_store(connect, rserver)
+    rserver.missing = True
+    assert store.recover_credential("tok-1", should_stop=lambda: True) is None
+    assert [name for name, _ in rserver.calls] == ["credential"]    # 등록 요청 없음
+    assert store.token == "tok-1" and saved_settings(connect)["device_token"] == "tok-1"
+
+
+def test_멈추는_중이_아니면_404_뒤_다시_등록한다(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.missing = True
+    reply = store.recover_credential("tok-1", should_stop=lambda: False)
+    assert reply is not None and reply.status.value == "PENDING"
+    assert [name for name, _ in rserver.calls] == ["credential", "register"]
+
+
+def test_멈춤_확인은_404일_때만_부른다(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.reset()
+    asked = []
+    reply = store.recover_credential("tok-1", should_stop=lambda: asked.append(1) or True)
+    assert reply is not None and reply.device_token == "tok-2" and asked == []   # 새 토큰은 멈추는 중이어도 받아 둔다
+
+
 # ---------------------------------------------------------------- 서버에 단말기가 없을 때(404) 재등록
 
 def test_복구_중_404면_재등록하고_옛_토큰을_지우고_승인_대기를_돌려준다(connect, rserver):
@@ -764,6 +828,22 @@ def test_옛_토큰을_DB에서_지우지_못해도_메모리에서는_지우고
     assert reply.status.value == "PENDING" and store.token is None
     assert saved_settings(connect)["device_token"] == "tok-1"    # DB에는 남았다(재시작하면 401 → 다시 이 경로)
     assert "지우지 못했습니다" in caplog.text and "tok-1" not in caplog.text
+
+
+def test_옛_토큰_삭제가_sqlite3_Error가_아닌_예외로_실패해도_PENDING을_돌려준다(connect, rserver, caplog):
+    """ISS-081: 다시 등록 뒤 옛 토큰을 지우는 연결이 OSError 등을 내도 예외 없이 메모리에서는 지운다."""
+    class DeleteFails(DeviceSettingsRepository):
+        def delete_many(self, conn, keys):
+            raise OSError("폴더를 만들 수 없음")
+
+    api = ServerApiClient("https://server.test", transport=httpx.MockTransport(rserver))
+    store = DeviceIdentityStore(connect, api, device_name="pc-1", settings=DeleteFails())
+    assert store.try_pickup_credential() is True
+    rserver.missing = True
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.remote.device_identity_store"):
+        reply = store.recover_credential("tok-1")
+    assert reply.status.value == "PENDING" and store.token is None
+    assert "지우지 못했습니다" in caplog.text
 
 
 def lost_token_store(connect, rserver):
@@ -880,6 +960,24 @@ def test_새_토큰_저장에_실패하면_메모리에_두고_다음_확인_때
     rserver.calls.clear()
 
     flaky.fail = False
+    assert store.try_pickup_credential() is True             # 서버에 묻지 않고 저장만 다시
+    assert saved_settings(connect)["device_token"] == "tok-2"
+    assert rserver.calls == []
+
+
+def test_복구한_새_토큰_저장이_sqlite3_Error가_아닌_예외로_실패해도_새_토큰을_쓰고_다시_저장한다(connect, rserver, caplog):
+    """ISS-081: recover_credential의 저장 실패도 모든 예외에서 '저장 안 됨'을 남긴다."""
+    wrapped = ConnectFailsOnTokenWrite(connect, OSError("폴더를 만들 수 없음"))
+    store = make_store(wrapped, rserver)
+    assert store.try_pickup_credential() is True             # tok-1 저장 성공
+    rserver.reset()
+    wrapped.fail = True
+    with caplog.at_level(logging.ERROR, logger="ondevice_rag.device.remote.device_identity_store"):
+        reply = store.recover_credential("tok-1")
+    assert reply.device_token == "tok-2" and store.token == "tok-2"
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+    rserver.calls.clear()
+    wrapped.fail = False
     assert store.try_pickup_credential() is True             # 서버에 묻지 않고 저장만 다시
     assert saved_settings(connect)["device_token"] == "tok-2"
     assert rserver.calls == []

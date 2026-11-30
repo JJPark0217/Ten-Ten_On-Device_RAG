@@ -36,7 +36,7 @@ DEVICE_SETTINGS = [("key", "TEXT", False, None), ("value", "TEXT", True, None)]
 SETTING_KEYS = [
     "device_id", "reg_secret", "device_token", "device_status", "device_name", "applied_level", "db_version",
     "synced_at", "offline_locked", "stale_warning_days", "active_collection", "rules_version",
-    "embedding_model_id", "verification_cursor", "sync_fail_count", "registered",
+    "embedding_model_id", "verification_cursor", "sync_fail_count", "registered", "wipe_pending_seq",
 ]
 
 
@@ -186,3 +186,51 @@ def test_가능한_키_목록에_적혀_있다(key):
     text = SCHEMA_PATH.read_text(encoding="utf-8")
     comment = text[text.index("[가능한 key 목록]"):]
     assert key in comment, f"{key}가 schema.sql 주석의 가능한 key 목록에 없다"
+
+
+# ---------------------------------------------------------------- 스키마 버전 (ISS-178 ②)
+
+def test_단말기_스키마는_버전_1을_밝힌다():
+    from ondevice_rag.ragcore.database_initializer import _schema_version
+
+    assert _schema_version(SCHEMA_PATH.read_text(encoding="utf-8")) == 1
+
+
+def test_새_단말기_DB는_버전_1로_만들어진다(tmp_path):
+    from ondevice_rag.ragcore.database import get_user_version
+    from ondevice_rag.ragcore.database_initializer import initialize_database
+
+    database = tmp_path / "device.sqlite3"
+    initialize_database(database, SCHEMA_PATH)
+    conn = sqlite3.connect(database)
+    try:
+        assert get_user_version(conn) == 1
+    finally:
+        conn.close()
+    assert not list(tmp_path.glob("*.bak-v*"))
+
+
+def test_버전_표시_전에_만든_단말기_DB는_값을_지키며_버전_1로_올라간다(tmp_path):
+    """Pi에 이미 있는 단말기 DB(user_version 0, 표 있음): 이관 파일 없이 버전만 붙고 저장값·이력은 그대로다."""
+    from ondevice_rag.ragcore.database import get_user_version
+    from ondevice_rag.ragcore.database_initializer import initialize_database
+
+    database = tmp_path / "device.sqlite3"
+    legacy = SCHEMA_PATH.read_text(encoding="utf-8").replace("PRAGMA user_version = 1;", "")
+    conn = sqlite3.connect(database)
+    conn.executescript(legacy)
+    conn.execute("INSERT INTO device_settings VALUES ('device_id', 'dev-1')")
+    conn.commit()
+    assert get_user_version(conn) == 0
+    conn.close()
+
+    initialize_database(database, SCHEMA_PATH)
+    initialize_database(database, SCHEMA_PATH)          # 다시 시작해도 같다
+
+    conn = sqlite3.connect(database)
+    try:
+        assert get_user_version(conn) == 1
+        assert conn.execute("SELECT value FROM device_settings WHERE key = 'device_id'").fetchone()[0] == "dev-1"
+    finally:
+        conn.close()
+

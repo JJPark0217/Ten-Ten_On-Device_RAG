@@ -84,6 +84,7 @@ from ondevice_rag.device.models import (
     ServerApiError,
     ServerTimeout,
     ServerUnreachable,
+    TokenMissing,
 )
 from ondevice_rag.device.query.query_progress import STAGE_SUBMIT, QueryProgress
 from ondevice_rag.device.query.query_summary_log import QuerySummaryLog
@@ -114,6 +115,7 @@ logger = logging.getLogger(__name__)
 SWITCH_NOTICE = "서버 연결이 끊겨 단말기에서 답변합니다"
 SERVER_UNAVAILABLE_NOTICE = "서버가 지금 답할 수 없어 단말기에서 답변합니다"
 TOKEN_REJECTED_NOTICE = "서버 인증이 풀려 단말기에서 답변합니다"
+TOKEN_MISSING_NOTICE = "서버 인증 전이라 단말기에서 답변합니다"   # 단말기에 토큰이 아직 없음(ISS-154 ④)
 SERVER_TIMEOUT_S = 30.0     # device.server_timeout_s 초기값 (6.3절)
 POLL_INTERVAL_S = 1.0       # 서버 작업 조회 주기 (5.6절)
 POLL_TIMEOUT_MIN_S = 1.0    # 조회 한 번의 제한 시간 하한. 남은 마감 시간이 이보다 짧아도 이만큼은 기다린다(ISS-127)
@@ -141,7 +143,8 @@ def server_cannot_answer(error: ServerApiError, *, polling: bool) -> bool:
 
 
 def is_token_rejected(error: ServerApiError) -> bool:
-    """서버가 단말기 토큰을 거절했는지(401 TOKEN_INVALID). 토큰이 없어 서버에 보내지 않은 경우도 같은 값이다.
+    """서버가 단말기 토큰을 거절했는지(401 TOKEN_INVALID). 토큰이 없어 서버에 보내지 않은 경우(TokenMissing)도 같은 값이다.
+    둘의 안내는 ask()가 TokenMissing으로 가른다(ISS-154 ④).
     code가 없는 401은 원인을 알 수 없어 거짓이다(device_sync_agent의 _is_token_invalid와 같은 기준)."""
     return not isinstance(error, DeviceRejected) and error.status == 401 and error.code is ErrorCode.TOKEN_INVALID
 
@@ -370,7 +373,10 @@ class DeviceQueryCoordinator:
                     return self._answer_offline(question, asked_at, True, OperatingMode.OFFLINE)
                 except ServerCannotAnswer as e:            # 서버는 닿지만 지금 답할 수 없음(429·5xx·조회 중 404)
                     self._raise_if_cancelled()
-                    if is_token_rejected(e.error):
+                    if isinstance(e.error, TokenMissing):  # 서버의 거절이 아니라 단말기에 토큰이 아직 없음(ISS-154 ④)
+                        logger.warning("단말기에 서버 토큰이 없어 단말기 처리로 전환합니다: %s", e)
+                        self.progress.notify(TOKEN_MISSING_NOTICE)
+                    elif is_token_rejected(e.error):
                         logger.warning("서버가 단말기 토큰을 거절해(401 TOKEN_INVALID) 단말기 처리로 전환합니다: %s", e)
                         self.progress.notify(TOKEN_REJECTED_NOTICE)
                     else:
@@ -435,7 +441,9 @@ class DeviceQueryCoordinator:
             except ServerApiError as e:
                 if not server_cannot_answer(e, polling=True):
                     raise
-                if e.status != 404:                           # 404면 작업이 이미 없다
+                # 404면 작업이 이미 없다. 토큰이 거절됐거나 없으면 같은 토큰으로 보내는 취소도 401이라 보내지 않는다
+                # (서버 작업은 작업 마감으로 스스로 끝난다, ISS-154 ③)
+                if e.status != 404 and not is_token_rejected(e):
                     self._cancel_server_job(job_id)
                 raise ServerCannotAnswer(e, "조회") from e
             self.progress.set_stage(reply.stage)

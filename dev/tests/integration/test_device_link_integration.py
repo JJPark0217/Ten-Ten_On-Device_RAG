@@ -45,7 +45,7 @@ def test_첫_실행은_등록_요청_뒤_승인_대기(device, server):
     assert registered.device_id == device.identity.device_id and registered.device_name == "단말기-시험"
     assert link.reachable and link.device_status is DeviceStatus.PENDING
     assert device.settings.device_status is DeviceStatus.PENDING          # 실제 DB에 저장됨
-    assert device.identity.token is None and device.settings.device_token is None
+    assert device.identity.token is None and device.saved_token() is None
 
 
 def test_승인되면_토큰을_받아_저장하고_heartbeat로_ACTIVE(device, server):
@@ -53,7 +53,7 @@ def test_승인되면_토큰을_받아_저장하고_heartbeat로_ACTIVE(device, 
     server.approve(access_level=2)
     link = device.check()
     token = device.identity.token
-    assert token and device.settings.device_token == token and server_holds(server, token)
+    assert token and device.saved_token() == token and server_holds(server, token)
     assert link.reachable and link.device_status is DeviceStatus.ACTIVE
     assert link.server_db_version == 7 and link.wipe_required is False and link.token_rejected is False
     assert device.settings.device_status is DeviceStatus.ACTIVE
@@ -105,7 +105,7 @@ def test_관리자가_토큰을_재설정하면_새_토큰으로_복구(device, 
     device.check()                                                        # heartbeat 401 → 새 토큰 수령
     new = device.identity.token
     assert new and new != old and not server_holds(server, old)
-    assert device.settings.device_token == new and server_holds(server, new)
+    assert device.saved_token() == new and server_holds(server, new)
     link = device.check()                                                 # 새 토큰으로 heartbeat
     assert link.reachable and link.device_status is DeviceStatus.ACTIVE and link.token_rejected is False
 

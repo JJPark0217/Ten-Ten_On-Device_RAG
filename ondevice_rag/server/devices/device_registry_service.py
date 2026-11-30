@@ -240,6 +240,11 @@ class DeviceRegistryService:
             ):
                 token = secrets.token_urlsafe(32)
                 if self._devices.claim_credential(device_id, hash_credential(token)):
+                    # 조회와 UPDATE 사이에 상태가 바뀌었을 수 있다(ACTIVE → 삭제 지시가 남은 SUSPENDED도 UPDATE 조건을
+                    # 만족한다). UPDATE로 쓰기 잠금을 쥔 지금 다시 읽은 상태를 돌려준다(ISS-154 낮음).
+                    claimed = self._devices.get(device_id)
+                    if claimed is not None:
+                        status = DeviceStatus(claimed.status)
                     self._connection.commit()
                     return CredentialResponse(status=status, device_token=token)
                 # 조회와 UPDATE 사이에 다른 요청이 먼저 수령했거나 상태가 바뀌었다. 실제 상태를 다시 읽는다.

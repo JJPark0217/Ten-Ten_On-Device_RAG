@@ -174,11 +174,12 @@ class DeviceIdentityStore:
         서버가 오류 응답을 보낸 경우(ServerApiError)는 그대로 올린다. 재시도로 해결되지 않을 수 있어
         호출 측이 원인을 보고 판단해야 한다.
 
-        서버 요청이 성공한 뒤의 DB 저장 실패(등록 표시, 토큰)는 예외로 올리지 않고 로그만 남긴다.
-        메모리 값은 유지되므로 이 실행 동안은 정상 동작한다. 토큰은 저장하지 못한 채 True를 돌려주며,
-        이후 이 메서드를 부를 때마다 서버에 묻지 않고 저장만 다시 시도한다(저장되면 ConnectionMonitor가
-        DB에서 토큰을 읽어 heartbeat로 넘어간다). 신원을 처음 읽거나 만드는 단계(ensure_identity)의
-        DB 오류(sqlite3.Error)와 저장된 신원이 깨진 경우(ValueError)는 그대로 올린다."""
+        서버 요청이 성공한 뒤의 저장 실패(등록 표시, 토큰)는 예외로 올리지 않고 로그만 남긴다. sqlite3.Error만이
+        아니라 연결 함수가 내는 다른 예외(폴더 만들기 OSError 등)도 같다(ISS-081). 메모리 값은 유지되므로 이 실행
+        동안은 정상 동작한다. 토큰은 저장하지 못한 채 True를 돌려주며, 이후 이 메서드를 부를 때마다 서버에 묻지
+        않고 저장만 다시 시도한다. ConnectionMonitor는 저장 여부와 상관없이 메모리 토큰(token)으로 바로 heartbeat를
+        보낸다. 신원을 처음 읽거나 만드는 단계(ensure_identity)의 DB 오류(sqlite3.Error)와 저장된 신원이 깨진
+        경우(ValueError)는 그대로 올린다."""
         with self._lock:
             self.ensure_identity()  # 재시작 직후에는 DB에 저장된 토큰을 먼저 읽어와야 한다
             if self._token is not None:
@@ -195,8 +196,8 @@ class DeviceIdentityStore:
                 # 저장에 실패해도 서버에는 이미 등록됐으므로 토큰 수령을 이어 간다.
                 try:
                     self._write({KEY_REGISTERED: True})
-                except sqlite3.Error:
-                    logger.warning("등록 표시를 DB에 저장하지 못했습니다. 재시작하면 등록 요청을 다시 보냅니다.")
+                except Exception as error:   # noqa: BLE001 - sqlite3.Error 밖의 연결 실패(OSError 등)도 같다(ISS-081)
+                    logger.warning("등록 표시를 DB에 저장하지 못했습니다 (%s). 재시작하면 등록 요청을 다시 보냅니다.", error)
             try:
                 reply = self._api.pickup_credential(self._device_id, self._reg_secret)
             except ServerApiError as error:
@@ -219,7 +220,7 @@ class DeviceIdentityStore:
             self._token = reply.device_token
             try:
                 self._write({KEY_DEVICE_TOKEN: self._token})
-            except sqlite3.Error as error:
+            except Exception as error:   # noqa: BLE001 - 어떤 저장 실패든 '저장 안 됨'을 남겨 다시 저장한다(ISS-081)
                 self._token_unsaved = True
                 logger.error(
                     "토큰을 DB에 저장하지 못했습니다 (%s). 다음 확인 때 다시 저장합니다. "
@@ -227,7 +228,9 @@ class DeviceIdentityStore:
                 )
             return True
 
-    def recover_credential(self, rejected: str) -> CredentialResponse | None:
+    def recover_credential(
+        self, rejected: str, *, should_stop: Callable[[], bool] | None = None,
+    ) -> CredentialResponse | None:
         """서버가 거절한 토큰(rejected) 대신 새 토큰을 받아 온다. 연결 확인 스레드에서만 부른다.
 
         관리자가 토큰을 재설정하면 서버는 옛 토큰을 무효로 하고 새 토큰을 한 번 내려준다(서버 reset_credential).
@@ -243,6 +246,11 @@ class DeviceIdentityStore:
         새 승인 대기(PENDING)가 되면 옛 토큰을 지우고 그 상태를 돌려준다(관리자가 다시 승인하면 try_pickup_credential이
         새 토큰을 받는다). 그 밖의 ServerUnreachable·ServerTimeout·ServerApiError(401 비밀값 불일치 등)는 그대로
         올리고 옛 토큰은 그대로 둔다.
+
+        should_stop이 참을 주면(호출 측이 멈추는 중) 404 뒤의 다시 등록 요청을 보내지 않고 None을 돌려준다. 수령
+        요청과 다시 등록이 이어지면 둘이 합쳐 RECOVERY_TIMEOUT_S의 두 배까지 걸리므로 두 번째 요청을 막는다(ISS-154 ⑥).
+        이미 나간 요청(수령 요청 하나도 RECOVERY_TIMEOUT_S까지)은 끊지 못해 stop()의 3초를 넘길 수 있다. 확인 스레드는
+        daemon이라 종료를 막지는 않는다. 옛 토큰은 그대로 두므로 다음 실행의 heartbeat가 다시 거절되어 복구를 처음부터 한다.
         """
         with self._lock:
             if self._token is None or self._token != rejected:
@@ -255,6 +263,9 @@ class DeviceIdentityStore:
             except ServerApiError as error:
                 if not _is_not_found(error):
                     raise
+                if should_stop is not None and should_stop():
+                    logger.info("멈추는 중이라 서버에 다시 등록하지 않습니다. 다음 실행에서 다시 복구합니다")
+                    return None
                 return self._reregister_after_not_found()
             if reply.device_token is None:
                 logger.debug("토큰 복구: 새 토큰 없음 (서버 상태: %s)", reply.status)
@@ -264,7 +275,7 @@ class DeviceIdentityStore:
             self._token = reply.device_token
             try:
                 self._write({KEY_DEVICE_TOKEN: self._token})
-            except sqlite3.Error as error:
+            except Exception as error:   # noqa: BLE001 - ISS-081
                 self._token_unsaved = True
                 logger.error(
                     "새로 받은 토큰을 DB에 저장하지 못했습니다 (%s). 다음 확인 때 다시 저장합니다. "
@@ -295,7 +306,7 @@ class DeviceIdentityStore:
             try:
                 with self._connect() as conn:
                     self._settings.delete_many(conn, [KEY_DEVICE_TOKEN])
-            except sqlite3.Error as error:
+            except Exception as error:   # noqa: BLE001 - ISS-081
                 logger.warning("서버가 거절한 옛 토큰을 DB에서 지우지 못했습니다 (%s)", error)
         return reply
 
@@ -306,7 +317,7 @@ class DeviceIdentityStore:
         DB가 계속 안 열릴 때 확인 주기(5초)마다 같은 로그가 쌓이지 않게 한다."""
         try:
             self._write({KEY_DEVICE_TOKEN: self._token})
-        except sqlite3.Error as error:
+        except Exception as error:   # noqa: BLE001 - ISS-081
             logger.debug("토큰 저장을 다시 시도했지만 실패했습니다: %s", error)
             return
         self._token_unsaved = False
@@ -317,8 +328,13 @@ class DeviceIdentityStore:
     def _load(self) -> bool:
         """저장된 값을 메모리로 읽는다. 저장된 신원이 있으면 True, 하나도 없으면(처음 실행) False.
 
-        일부만 있거나 registered가 bool로 읽히지 않으면 ValueError.
+        device_id·reg_secret 중 하나만 있으면 ValueError.
         다시 만들면 device_id가 바뀌어 서버에서 다른 단말기가 되므로 덮어쓰지 않는다.
+
+        registered가 bool로 읽히지 않으면 신원을 거부하지 않고 '아직 등록 요청 전'(False)으로 보고 key와 값을
+        WARNING으로 남긴다(ISS-082). 토큰이 있으면 registered는 쓰이지 않고, 없으면 등록 요청을 한 번 더 보낼 뿐이다
+        (서버의 등록은 같은 device_id·비밀값에 멱등이고 상태를 바꾸지 않는다). 토큰이 없으면 등록에 성공한 뒤 올바른
+        값으로 다시 쓴다. 토큰이 있으면 등록을 보내지 않으므로 값은 고쳐지지 않고, 시작할 때마다 이 경고가 남는다.
 
         모든 값을 검증한 뒤에 한꺼번에 메모리에 넣는다. 도중에 예외가 나면 아무것도 넣지 않으므로
         다음 호출이 처음부터 다시 읽고 같은 오류를 낸다. 일부만 넣은 채 남으면 ensure_identity()가
@@ -333,7 +349,15 @@ class DeviceIdentityStore:
             return False
         if not device_id or not reg_secret:
             raise ValueError("단말기 신원 설정이 불완전합니다 (device_id와 reg_secret 중 하나만 있음)")
-        registered = parse_bool(saved.get(KEY_REGISTERED, "0"))   # 깨진 값이면 ValueError. 메모리에 넣기 전에 검증을 끝낸다
+        raw_registered = saved.get(KEY_REGISTERED, "0")
+        try:
+            registered = parse_bool(raw_registered)
+        except ValueError:   # BLOB(bytes)도 parse_bool에서 ValueError다
+            logger.warning(
+                "device_settings[%r]=%r는 bool이 아닙니다. 등록 요청 전으로 보고 다음 확인 때 등록 요청을 다시 보냅니다.",
+                KEY_REGISTERED, raw_registered,
+            )
+            registered = False
         token = saved.get(KEY_DEVICE_TOKEN) or None
 
         self._device_id = device_id
