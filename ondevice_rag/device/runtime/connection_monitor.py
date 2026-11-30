@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, TypeVar
 
-from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout, ServerUnreachable
+from ondevice_rag.device.models import LinkStatus, ServerApiError, ServerTimeout, ServerUnreachable, TokenMissing
 from ondevice_rag.device.storage.device_settings_repository import STALE_WARNING_DAYS_MAX
 from ondevice_rag.ragcore.domain.enums import DeviceStatus, ErrorCode
 
@@ -50,6 +50,9 @@ _UNKNOWN = object()  # 저장된 단말기 상태를 읽지 못했다는 표시(
 _TOKEN_REJECTED_NOTE = "서버가 단말기 토큰을 받지 않습니다. 관리자 확인이 필요합니다"
 _TOKEN_MISSING_MESSAGE = "서버는 토큰을 이미 내줬다고 답했습니다"
 _TOKEN_MISSING_NOTE = "단말기에 토큰이 없습니다. 관리자 토큰 재설정이 필요합니다"
+# 토큰 없이 보낸 요청(등록·토큰 수령)의 401 TOKEN_INVALID는 서버 계약상 등록 비밀값 불일치뿐이다(8.1절). 토큰 거절과
+# 달리 토큰 재설정으로는 풀리지 않는다(ISS-176 ③. 서버 message에 이유가 함께 찍힌다)
+_REGISTER_SECRET_NOTE = "등록 비밀값이 서버와 맞지 않습니다. 토큰 재설정으로는 풀리지 않으니 관리자 확인이 필요합니다"
 
 
 class _TokenNotReceived(Exception):
@@ -283,7 +286,10 @@ class ConnectionMonitor:
                 # 서버가 가진 토큰을 거절했다. 복구는 이 except 밖에서 한다(여기서 난 예외는 아래 except로 가지 않는다).
                 rejected = error
             elif error.code is ErrorCode.TOKEN_INVALID:
-                self._failed(error, logging.ERROR, _TOKEN_REJECTED_NOTE)
+                # 토큰을 붙이지 않은 요청이다. 단말기 안에서 토큰이 없어 보내지 않았으면(TokenMissing) 토큰 없음,
+                # 서버가 답했으면 등록 비밀값 불일치다(ISS-176 ③)
+                note = _TOKEN_MISSING_NOTE if isinstance(error, TokenMissing) else _REGISTER_SECRET_NOTE
+                self._failed(error, logging.ERROR, note)
                 return
             elif error.status == 503:
                 # 서버가 DB 잠금 때문에 잠시 못 받았다(서버 I-04: 본문은 {detail}뿐이라 code가 없다). 서버가 꺼진
