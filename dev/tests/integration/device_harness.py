@@ -68,6 +68,11 @@ class Device:
             self.monitor._check_once()
         return self.monitor.current()
 
+    def saved_token(self) -> str | None:
+        """DB(device_settings)에 저장된 토큰. 토큰 판단은 identity.token(메모리)으로 하고, 이것은 저장 확인용이다(ISS-083)."""
+        with self.connect() as conn:
+            return DeviceSettingsRepository().get(conn, "device_token") or None
+
     def close(self) -> None:
         self.api.close()
 
