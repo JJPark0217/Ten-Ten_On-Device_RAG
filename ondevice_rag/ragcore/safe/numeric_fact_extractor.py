@@ -1,4 +1,4 @@
-﻿"""Find measured values, normalize their units, and classify measurement context.
+"""Find measured values, normalize their units, and classify measurement context.
 
 The SAFE path compares *equivalent* measurements across document versions.
 A normal operating value must not be compared with an alarm threshold, and

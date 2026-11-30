@@ -287,3 +287,24 @@ def test_보조_결과에는_실제로_보낸_프롬프트를_남긴다():
     split = EnsembleAnswerVerifier._to_answer(output, ChatAware(), primary)
     assert (joined.prompt, joined.system_prompt) == ("[시스템] 시스템 지침\n프롬프트", None)
     assert (split.prompt, split.system_prompt) == ("프롬프트", "시스템 지침")
+
+
+@pytest.mark.parametrize("mode, expected", [
+    (ProcessingMode.ECO, 256), (ProcessingMode.NORMAL, 384), (ProcessingMode.SAFE, 512),
+])
+def test_모드별_최대_토큰_기본값(mode, expected):
+    e = Fake("a", GOOD)
+    v = _verifier([e])
+    v.check(_ctx(), _primary(mode=mode))
+    v.close()
+    assert e.calls[0][1].max_tokens == expected
+
+
+def test_이미_취소됐으면_보조_엔진을_부르지_않는다():
+    e = Fake("a", GOOD)
+    cancel_event = threading.Event()
+    cancel_event.set()
+    with pytest.raises(GenerationCancelled):
+        EnsembleAnswerVerifier._generate_secondary(
+            e, "프롬프트", None, object(), deadline=time.monotonic() + 5, cancel_event=cancel_event)
+    assert e.calls == []

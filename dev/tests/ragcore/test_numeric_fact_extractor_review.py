@@ -118,9 +118,9 @@ def test_unsafe_word_is_not_shutdown_qualifier_in_current_default():
     assert facts and facts[0].context == "운전값"
 
 
-# ISS-153 N6: 두 값 사이에 홀로 놓인 상태 낱말을 어느 값에 붙일지는 미정이다(팀 결정 대기, #125).
+# ISS-153 N6: 두 값 사이에 홀로 놓인 상태 낱말은 앞 값에도 붙는다. 팀 결정(11-30)으로 지금 동작을 유지한다(설계서 12장 53번, #125).
 # 바꾸려던 시도마다 값 뒤에 상태를 쓰는 문장에서 거짓 수치 충돌이 생겼고, 평가 매뉴얼(dev/eval/manuals)에는
-# 이 꼴이 한 번도 나오지 않았다. 지금 동작을 알려진 한계로 고정해 두고, 바꿀 때는 팀 결정과 함께 이 시험을 고친다.
+# 이 꼴이 한 번도 나오지 않았다. 지금 동작을 알려진 한계로 고정해 두고, 바꿀 때는 팀 결정을 다시 받고 이 시험을 고친다.
 @pytest.mark.parametrize("text", ["압력 100 kPa 경보 150 kPa", "압력 100 kPa 경보 150 kPa 정지"])
 def test_lone_state_word_between_values_is_known_limit(text):
     facts = NumericFactExtractor().extract_facts(text, ("압력",))

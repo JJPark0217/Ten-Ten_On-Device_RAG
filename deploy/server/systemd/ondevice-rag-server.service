@@ -3,6 +3,9 @@
 [Unit]
 Description=Ten-Ten On-Device RAG management server
 Documentation=file:///opt/ondevice-rag/deploy/server/README.md
+# network-online is waited for on purpose: with a specific IP in server.host, binding fails if the
+# service starts before that address is up. With the default 0.0.0.0 it is not needed, and it only
+# delays boot when a wait-online service is enabled (the device unit does not wait, on purpose).
 After=network-online.target ollama.service
 Wants=network-online.target ollama.service
 StartLimitIntervalSec=300

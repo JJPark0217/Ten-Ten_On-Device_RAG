@@ -10,7 +10,9 @@ from typing import Iterable
 from ondevice_rag.ragcore.domain.versions import version_key
 from ondevice_rag.server.models import DocKey, UploadBatchResponse, UploadFileProgress
 
-_FILENAME = re.compile(r"^(.+)_v(\d+(?:\.\d+)*)\.pdf$", re.IGNORECASE)
+# 판은 ASCII 숫자만 받는다(ISS-115, 11-30 팀 결정: 전각 등 유니코드 숫자 판은 FILENAME_INVALID).
+# 예전에 받은 전각 판 원본이 남아 있을 수 있어 원본 보관소(original_file_store.py)와 version_key는 그대로 받는다.
+_FILENAME = re.compile(r"^(.+)_v([0-9]+(?:\.[0-9]+)*)\.pdf$", re.IGNORECASE)
 
 
 class UploadBatchStore:

@@ -214,7 +214,7 @@ def list_devices(request: Request):
             """
             SELECT d.device_id, d.device_name, d.status, d.access_level,
                    d.applied_level, d.last_seen_at, d.synced_db_version,
-                   d.wipe_required,
+                   d.wipe_required, d.credential_pickup_pending,
                    SUM(CASE WHEN o.verify_status IN ('QUEUED', 'RUNNING') THEN 1 ELSE 0 END)
                        AS pending_verification_count
             FROM devices AS d
@@ -236,6 +236,11 @@ def list_devices(request: Request):
             )
             last_seen = row["last_seen_at"]
             parsed_last_seen = datetime.fromisoformat(last_seen) if last_seen else None
+            pickup_pending = row["credential_pickup_pending"] == 1
+            # I-34: the server handed out the token but the device has never sent a heartbeat.
+            # Known limit: after a token reset last_seen_at keeps its old value (DeviceRepository.suspend
+            # relies on it, ISS-154 ①), so a lost reset response is not flagged here.
+            pickup_unconfirmed = row["status"] == "ACTIVE" and not pickup_pending and not last_seen
             items.append(
                 DeviceListItem(
                     device_id=row["device_id"],
@@ -246,6 +251,8 @@ def list_devices(request: Request):
                     last_seen_at=parsed_last_seen,
                     synced_db_version=row["synced_db_version"],
                     pending_verification_count=int(row["pending_verification_count"] or 0),
+                    credential_pickup_pending=pickup_pending,
+                    credential_pickup_unconfirmed=pickup_unconfirmed,
                 )
             )
         result = DeviceListResponse(items=items, total=len(items))

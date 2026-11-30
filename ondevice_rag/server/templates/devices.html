@@ -52,7 +52,8 @@ async function loadDevices(){
   }else if(x.status==="ACTIVE"){
    actions='<button type="button" data-action="level" data-id="'+id+'">권한 변경</button> <button type="button" class="danger" data-action="suspend" data-id="'+id+'">사용 중지</button> <button type="button" data-action="reset-credential" data-id="'+id+'">토큰 재설정</button>';
   }
-  return '<tr><td>'+esc(x.device_name||x.device_id)+'</td><td>'+esc(x.status)+'</td><td>'+(x.access_level??"-")+'</td><td>'+(x.sync_pending?"대기":"완료")+'</td><td>'+esc(x.last_seen_at||"-")+'</td><td>'+(x.synced_db_version??"-")+'</td><td>'+Number(x.pending_verification_count||0)+'</td><td>'+actions+'</td></tr>';
+  const credentialNote=x.status!=="ACTIVE"?"":x.credential_pickup_unconfirmed?" (토큰 수령 확인 안 됨)":x.credential_pickup_pending?" (토큰 수령 대기)":"";
+  return '<tr><td>'+esc(x.device_name||x.device_id)+'</td><td>'+esc(x.status)+credentialNote+'</td><td>'+(x.access_level??"-")+'</td><td>'+(x.sync_pending?"대기":"완료")+'</td><td>'+esc(x.last_seen_at||"-")+'</td><td>'+(x.synced_db_version??"-")+'</td><td>'+Number(x.pending_verification_count||0)+'</td><td>'+actions+'</td></tr>';
  }).join("")||'<tr><td colspan="8">등록된 단말기가 없습니다.</td></tr>';
 }
 document.getElementById("device-rows").addEventListener("click",async e=>{

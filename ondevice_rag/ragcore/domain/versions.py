@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import re
 
-# 서버 5.3절과 같은 파이썬 `\d`다(유니코드 숫자도 받는다). ASCII로 좁히려면 서버 파일명 정규식과 함께 바꿀 것
+# 파이썬 `\d`다(유니코드 숫자도 받는다). 11-30부터 서버 업로드는 ASCII 숫자 판만 받지만(ISS-115), 그전에 등록된
+# 전각 판 문서가 서버·단말기에 남아 있을 수 있어 비교 규칙은 넓게 둔다
 VERSION_PATTERN = re.compile(r"\d+(?:\.\d+)*")
 
 # 규칙 묶음 버전(정수)의 상한. SQLite 정수 상한이라 server_settings·계획·I-10 라우트가 모두 같은 값으로 거른다
