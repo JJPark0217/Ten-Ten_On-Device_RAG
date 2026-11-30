@@ -32,6 +32,8 @@ _THRESHOLD_PREDICATE = (
     r"도달(?:하면|할\s*때)|되면|될\s*때"
 )
 _POST_UNIT_CONDITION = r"에서|에\s*도달하면|가\s*되면|이\s*되면|일\s*때|시"
+# The same post-value condition as in _context ('100 kPa에서 경보', '100 kPa이면 정상').
+_POST_VALUE_CONDITION = re.compile(r"\s*(?:에서|에\s*도달하면|가\s*되면|이\s*되면|이면|일\s*때|시)")
 _THRESHOLD_FOLLOWUP = re.compile(
     rf"(?:{_THRESHOLD_PREDICATE}).{{0,35}}(?:{_SAFETY_STATE})|"
     rf"(?:{_SAFETY_STATE}).{{0,35}}(?:{_THRESHOLD_PREDICATE})|"
@@ -73,6 +75,10 @@ DEFAULT_QUALIFIER_GROUPS = {
     # contains the operating range, so the two must not be compared (rules v3).
     "허용값": ("허용 범위", "허용"),
     "범위": ("범위",),
+    # 정격값은 명판의 설계 기준이라 운전값과 다르게 적혀도 정상이다('정격 전류 5 A, 운전 전류 4 A').
+    # 운전값 묶음에 넣으면 정격 5가 다른 문서의 '운전 전류 5 A'와 맞아 운전값 충돌(4 대 5)을 가린다(ISS-195 ④).
+    # 규칙 묶음에 없어도 이 기본표가 합쳐지므로 규칙 v4에서도 적용된다.
+    "정격값": ("정격",),
 }
 _LOCATION_GROUPS = frozenset(("흡입", "토출", "입력", "출력"))
 # '허용 오차'·'허용 편차' name a tolerance, not an allowed limit. Rules v1/v2 put
@@ -86,8 +92,10 @@ _ALLOWED_LOWER_AFTER = re.compile(
 # '100 kPa와 150 kPa 사이'는 '100~150 kPa'와 같은 구간이다. (두 값 사이의 말, 두 번째 값 바로 뒤의 말)이
 # 짝으로 맞을 때만 구간으로 본다. 둘 중 하나만 있으면('100 kPa 이상 150 kPa에서 경보') 예전처럼 따로 읽는다.
 # '사이클'·'사이렌'의 '사이'는 닫는 말이 아니다.
+# '100 kPa 이상, 150 kPa 이하'·'100 kPa 이상이고 150 kPa 이하이다'도 같은 구간이다(쉼표·'이고'·'이며'로 이어 씀).
+# 예전에는 두 끝값이 따로 읽혀 '100~200 kPa' 안의 단일값 둘로 통과했다.
 _SPOKEN_RANGE = (
-    (re.compile(r"\s*(?:이상|초과)\s*"), re.compile(r"\s*(?:이하|미만)")),
+    (re.compile(r"\s*(?:이상|초과)(?:이고|이며)?\s*[,，]?\s*"), re.compile(r"\s*(?:이하|미만)")),
     (re.compile(r"\s*(?:부터|에서)\s*"), re.compile(r"\s*(?:까지|사이(?!클|렌))")),
     (re.compile(r"\s*(?:와|과)\s*"), re.compile(r"\s*사이(?!클|렌)")),
 )
@@ -99,6 +107,26 @@ _STATIC_AFTER_UNTIL = re.compile(
 # 두 번째 값이 따로 읽어도 운전값·'범위'이거나 첫 값과 같은 상태일 때만 짝을 짓는다. '100 kPa에서 150 kPa 사이에서
 # 경보'처럼 두 번째 값에만 경보·차단·상한 같은 자기 수식어가 붙으면 구간이 아니라 따로 읽은 두 값이다.
 _SPOKEN_RANGE_SECOND_STATES = frozenset(("운전값", "범위"))
+
+
+# A comma inside a spoken range ('100 kPa 이상, 150 kPa 이하') does not split the clause.
+_SPOKEN_RANGE_OPEN_END = re.compile(
+    rf"(?:{_UNIT})\s*(?:이상|초과)(?:이고|이며)?\s*$", re.IGNORECASE)
+_SPOKEN_RANGE_CLOSE_START = re.compile(
+    rf"\s*{_NUMBER}\s*(?:{_UNIT})\s*(?:이하|미만)", re.IGNORECASE)
+
+
+def _soft_clauses(sentence: str) -> list[str]:
+    """Split a sentence at commas, keeping a spoken range's comma inside one clause."""
+    clauses, begin = [], 0
+    for comma in _SOFT_SECTION.finditer(sentence):
+        if (_SPOKEN_RANGE_OPEN_END.search(sentence, begin, comma.start())
+                and _SPOKEN_RANGE_CLOSE_START.match(sentence, comma.end())):
+            continue
+        clauses.append(sentence[begin:comma.start()])
+        begin = comma.end()
+    clauses.append(sentence[begin:])
+    return clauses
 
 
 def _state_without_location(context: str) -> str:
@@ -216,7 +244,7 @@ class NumericFactExtractor:
         # 규칙 v4의 새 그룹(ISS-189): 규칙에 없으면 무영향. 알 수 없는 그룹의 기본값은 2(운전값과 같다)라 코드가 규칙보다 늦게
         # 배포돼도 예전 동작으로 돌아갈 뿐이다. 시험값·기동값·설계값은 가까운 운전 단어('시험 운전 압력')에 지도록 2로 둔다.
         priorities = {"경보값": 0, "차단값": 0, "상한": 0, "하한": 0, "효율점": 0,
-                      "설정값": 1, "허용값": 1, "변화량": 1, "계기범위": 1,
+                      "설정값": 1, "허용값": 1, "변화량": 1, "계기범위": 1, "정격값": 1,
                       "운전값": 2, "시험값": 2, "기동값": 2, "설계값": 2, "범위": 3}
         for group, words in self.qualifier_groups.items():
             for word in words:
@@ -288,6 +316,22 @@ class NumericFactExtractor:
             state += "/범위"
         return location if location and state == "운전값" else (f"{location}/{state}" if location else state)
 
+    def _state_words(self):
+        return [(group, word) for group, words in self.qualifier_groups.items()
+                if group not in _LOCATION_GROUPS and group not in ("범위", "허용값")
+                for word in words]
+
+    def _has_state_word(self, section: str) -> bool:
+        return any(word in section for _, word in self._state_words())
+
+    def _header_state(self, sentence: str) -> str | None:
+        """The state a sentence opens with for a list ('정지 값은 …', '경보 시 …', '정지 조건: …')."""
+        for group, word in sorted(self._state_words(), key=lambda item: -len(item[1])):
+            if re.match(r"\s*" + re.escape(word) + r"\s*(?:값|조건|시)\s*(?:은|는|에는|:)?\s",
+                        sentence):
+                return group
+        return None
+
     @staticmethod
     def _values(section: str):
         """Explicit number+unit matches plus the first endpoint of a shared-unit range.
@@ -341,7 +385,7 @@ class NumericFactExtractor:
         for block in _BLOCK_SECTION.split(text):
             active_label = None
             for sentence in _SENTENCE_SECTION.split(block):
-                clauses = _SOFT_SECTION.split(sentence)
+                clauses = _soft_clauses(sentence)
                 sentence_labels = [label for section in clauses
                                    for label in self._labels(section, vocabulary)]
                 # The previous sentence must establish ONE measurement label.
@@ -357,6 +401,7 @@ class NumericFactExtractor:
                 active_label = None
                 has_explicit_fact = False
                 has_inherited_fact = False
+                header_state = self._header_state(sentence)
                 for clause_index, section in enumerate(clauses):
                     labels = self._labels(section, vocabulary)
                     values = self._values(section)
@@ -369,8 +414,16 @@ class NumericFactExtractor:
                             return (start - match.end(), 1)
                         return (0, 0)
 
+                    def unit_fits(label, match):
+                        allowed = _UNITS_BY_TERM.get(label[2])
+                        return allowed is None or self.normalize(1, match.group(2))[1] in allowed
+
                     if labels:
-                        nearest = [min(labels, key=lambda item: proximity(item, match))
+                        # '압력 100 kPa 경보 150 kPa 정지 온도 80 °C': 150 is nearer to '온도' but kPa is not a
+                        # temperature unit, so it belongs to '압력' (it used to be dropped, ISS-153 N6 note).
+                        # A label whose unit fits wins; with none fitting, the nearest label (dropped below).
+                        nearest = [min(labels, key=lambda item: (not unit_fits(item, match),
+                                                                 proximity(item, match)))
                                    for match in values]
                         # Range endpoints share a measurement label even if
                         # another label follows the first endpoint.
@@ -389,6 +442,41 @@ class NumericFactExtractor:
                     # range, ISS-193), not from adjacency in the final facts list.
                     # Independently written scalars (even ones labelled 범위) are
                     # never joined across sentences, punctuation or missing/filtered values.
+                    def pre_value_style(i, match):
+                        """Is values[i]'s run of one measurement written state-before-value?
+
+                        '압력 100 kPa 경보 150 kPa' can mean (100 normal, 150 alarm) or, read
+                        state-after-value, (100 alarm, 150 …). Only the end of the run tells:
+                        a state word after its last value ('… 150 kPa 정지', '… 정지됨') is the
+                        state-after-value form, so states stay with the value before them.
+                        Nothing there ('… 150 kPa', '… 150 kPa이다', or a state word that
+                        belongs to the next label: '… 150 kPa 정지 온도 80 °C') is the
+                        state-before-value form. A value followed by a condition
+                        ('100 kPa에서 경보', '100 kPa이면') keeps its post-value state.
+                        """
+                        if _POST_VALUE_CONDITION.match(section, match.end()):
+                            return False
+                        run = [k for k in range(len(values)) if nearest[k] == nearest[i]]
+                        last = values[max(run)]
+                        if max(run) == i:
+                            return False
+                        end = last.end()
+                        label_after = min((ls for ls, _, _ in labels if ls >= end), default=len(section))
+                        value_after = (values[max(run) + 1].start() if max(run) + 1 < len(values)
+                                       else len(section))
+                        tail = section[end:min(label_after, value_after)]
+                        if label_after < value_after:
+                            # A state word right before the next label belongs to that label.
+                            for words in self.qualifier_groups.values():
+                                for word in words:
+                                    found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
+                                    if found:
+                                        tail = tail[:found.start(1)]
+                        return not any(word in tail
+                                       for group, words in self.qualifier_groups.items()
+                                       if group not in _LOCATION_GROUPS
+                                       for word in words)
+
                     def value_context(i, match, is_range):
                         """The context of values[i] read on its own (is_range: as a range's first endpoint)."""
                         start, end, _term = nearest[i]
@@ -409,9 +497,15 @@ class NumericFactExtractor:
                                         suffix_end = min(suffix_end, match.end() + found.start(1))
                         if i + 1 < len(values) and next_value < next_label:
                             # '하한 50 kPa 상한 150 kPa': a 상한/하한 word right before the next
-                            # value belongs to that value, not to this one.
+                            # value belongs to that value, not to this one. Other state words
+                            # ('압력 100 kPa 경보 150 kPa') do so too when the run is written
+                            # state-before-value (ISS-153 N6, see pre_value_style).
                             tail = section[match.end():next_value]
-                            for g in ("상한", "하한"):
+                            moved = (self.qualifier_groups if pre_value_style(i, match)
+                                     else ("상한", "하한"))
+                            for g in moved:
+                                if g in _LOCATION_GROUPS:
+                                    continue
                                 for word in self.qualifier_groups.get(g, ()):
                                     found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
                                     if found:
@@ -492,6 +586,11 @@ class NumericFactExtractor:
                             context = value_context(i - 1, values[i - 1], True)
                         else:
                             context = value_context(i, match, range_pair)
+                        if (header_state and clause_index > 0 and context == "운전값"
+                                and not self._has_state_word(section)):
+                            # '정지 값은 온도 90 ℃, 진동 11.2 mm/s이다': the heading state covers the
+                            # later comma items that name no state of their own (ISS-153 N6 note).
+                            context = header_state
                         facts.append(NumericFact(term, value, unit, context, range_ids.get(i)))
                         if labels:
                             has_explicit_fact = True

@@ -14,7 +14,8 @@ from ..domain.enums import (AbstainReason, FinalProcessingMode, OperatingMode,
                             ProcessedBy, ProcessingMode, QueryStatus, ConfidenceLevel)
 from ..domain.exceptions import GenerationCancelled
 from ..domain.objects import QueryContext, QueryResult
-from ..analysis.query_metadata_extractor import QueryMetadataExtractor, korean_device_in_texts
+from ..analysis.query_metadata_extractor import (_NUMBER_FIRST_CODE, _PARTICLES_AFTER_CODE,
+                                                 QueryMetadataExtractor, korean_device_in_texts)
 from ..analysis.rule_loader import default_rules_path, load_rules, make_rule_components
 from ..analysis.risk_assessor import RiskAssessor
 from ..retrieval.permission_aware_retriever import PermissionAwareRetriever
@@ -219,6 +220,15 @@ class QueryPipeline:
         same_device = korean_device_in_texts(text_code, texts)
         if same_device is not None:
             return same_device
+        # A number-first code with name words ('2호기 급수펌프') is the device '급수펌프 2호기', written
+        # either way in the evidence.
+        number_first = _NUMBER_FIRST_CODE.fullmatch(text_code)
+        if number_first and number_first.group("words"):
+            same_device = korean_device_in_texts(
+                f"{number_first.group('words')}{number_first.group('kind')} "
+                f"{number_first.group('number')}{number_first.group('unit')}", texts)
+            if same_device is not None:
+                return same_device
         pieces = re.findall(r"[A-Za-z가-힣]+|[0-9]+", text_code)
         if not pieces:
             return False
@@ -228,8 +238,13 @@ class QueryPipeline:
         lead = r"(?<![A-Za-z0-9])"
         if pieces[0].isdigit() and re.search(r"[가-힣]", text_code):
             lead += r"(?:(?<=제)|(?<![가-힣]))"
+        # A Korean code ending in Hangul ends before a particle only: '2번 펌프는' is pump 2, but
+        # '2번 펌프실' is a pump room and '2번 펌프용' is another device.
+        trail = r"(?![A-Za-z0-9])"
+        if re.search(r"[가-힣]$", text_code):
+            trail += rf"(?!(?!{_PARTICLES_AFTER_CODE})[가-힣])"
         pattern = re.compile(lead + r"[\s._-]*".join(map(re.escape, pieces)) +
-                             r"(?:[\s._-]+[0-9]+)?(?![A-Za-z0-9])", re.IGNORECASE)
+                             r"(?:[\s._-]+[0-9]+)?" + trail, re.IGNORECASE)
         return any(pattern.search(text) for text in texts)
 
     def _run_safe_path(self, ctx, scope, on_stage=None, cancel_requested=None):

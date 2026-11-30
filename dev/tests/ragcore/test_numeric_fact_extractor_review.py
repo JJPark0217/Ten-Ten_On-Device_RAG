@@ -118,13 +118,84 @@ def test_unsafe_word_is_not_shutdown_qualifier_in_current_default():
     assert facts and facts[0].context == "운전값"
 
 
-# ISS-153 N6: 두 값 사이에 홀로 놓인 상태 낱말은 앞 값에도 붙는다. 팀 결정(11-30)으로 지금 동작을 유지한다(설계서 12장 53번, #125).
-# 바꾸려던 시도마다 값 뒤에 상태를 쓰는 문장에서 거짓 수치 충돌이 생겼고, 평가 매뉴얼(dev/eval/manuals)에는
-# 이 꼴이 한 번도 나오지 않았다. 지금 동작을 알려진 한계로 고정해 두고, 바꿀 때는 팀 결정을 다시 받고 이 시험을 고친다.
-@pytest.mark.parametrize("text", ["압력 100 kPa 경보 150 kPa", "압력 100 kPa 경보 150 kPa 정지"])
-def test_lone_state_word_between_values_is_known_limit(text):
+# ISS-153 N6: 두 값 사이에 홀로 놓인 상태 낱말은 같은 항목의 마지막 값 뒤에 상태 낱말이 없으면(상태가 값 앞에 오는 꼴)
+# 뒤 값의 것이다. 앞 값에도 붙이면 100이 경보값이 되어 '정상 압력 120 kPa'·'압력 경보 100 kPa'·'최대 압력 90 kPa'와의
+# 진짜 충돌을 모두 놓친다. 다음 항목 라벨 바로 앞의 상태 낱말('… 정지 온도 80 °C')은 그 라벨의 것이라 같은 꼴로 읽는다.
+@pytest.mark.parametrize("text", [
+    "압력 100 kPa 경보 150 kPa",
+    "압력 100 kPa 경보 150 kPa이다",
+    "압력 100 kPa 경보 150 kPa 정지 온도 80 °C",
+    "운전 중 압력 100 kPa 경보 150 kPa",
+    "정상 압력 100 kPa 경보 150 kPa",
+])
+def test_state_word_between_values_belongs_to_next_value(text):
+    facts = NumericFactExtractor().extract_facts(text, ("압력",))
+    assert [(f.value, f.context) for f in facts] == [(100, "운전값"), (150, "경보값")]
+
+
+def test_state_word_between_values_with_later_label_keeps_every_value():
+    # 150이 가까운 '온도'에 붙은 뒤 단위가 맞지 않아 버려지던 결함
+    facts = NumericFactExtractor().extract_facts("압력 100 kPa 경보 150 kPa 정지 온도 80 °C", ("압력", "온도"))
+    assert [(f.term, f.value, f.context) for f in facts] == [
+        ("압력", 100, "운전값"), ("압력", 150, "경보값"), ("온도", 80, "차단값")]
+
+
+def test_states_written_before_each_value_follow_their_value():
+    facts = NumericFactExtractor().extract_facts("경보 압력 100 kPa 정지 150 kPa", ("압력",))
+    assert [(f.value, f.context) for f in facts] == [(100, "경보값"), (150, "차단값")]
+
+
+# 값 뒤에 상태를 쓰는 꼴('… 150 kPa 정지', '… 정지됨')은 어느 값의 상태인지 문장만으로 가를 수 없다. 옮기면 같은 뜻의
+# 문서끼리 거짓 충돌이 생겨(#124·#125 시도) 예전처럼 앞 값에도 붙인다(알려진 한계).
+@pytest.mark.parametrize("text", ["압력 100 kPa 경보 150 kPa 정지", "압력 100 kPa 경보 150 kPa 정지됨"])
+def test_state_after_last_value_is_known_limit(text):
     facts = NumericFactExtractor().extract_facts(text, ("압력",))
     assert [(f.value, f.context) for f in facts] == [(100, "경보값"), (150, "경보값")]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("압력 100 kPa에서 경보 150 kPa", [(100, "경보값"), (150, "경보값")]),
+    ("압력 100 kPa에서 경보, 150 kPa에서 정지", [(100, "경보값"), (150, "차단값")]),
+])
+def test_post_value_condition_keeps_its_state(text, expected):
+    facts = NumericFactExtractor().extract_facts(text, ("압력",))
+    assert [(f.value, f.context) for f in facts] == expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("정지 값은 온도 90 ℃, 진동 11.2 mm/s이다", [("온도", 90, "차단값"), ("진동", 11.2, "차단값")]),
+    ("경보 시 압력 150 kPa, 온도 90 °C", [("압력", 150, "경보값"), ("온도", 90, "경보값")]),
+    # 머리 상태가 없으면 쉼표 뒤 항목은 운전값 그대로다
+    ("경보 압력 150 kPa, 온도 80 °C", [("압력", 150, "경보값"), ("온도", 80, "운전값")]),
+    # 쉼표 뒤 항목이 제 상태를 쓰면 그것을 따른다
+    ("정지 값은 온도 90 ℃, 정상 진동 4.5 mm/s", [("온도", 90, "차단값"), ("진동", 4.5, "운전값")]),
+])
+def test_heading_state_covers_later_comma_items(text, expected):
+    facts = NumericFactExtractor().extract_facts(text, ("압력", "온도", "진동"))
+    assert [(f.term, f.value, f.context) for f in facts] == expected
+
+
+def test_rated_value_is_its_own_bundle():
+    facts = NumericFactExtractor().extract_facts("정격 전류 5 A, 운전 전류 4 A", ("전류",))
+    assert [(f.value, f.context) for f in facts] == [(5, "정격값"), (4, "운전값")]
+    facts = NumericFactExtractor().extract_facts("정격 운전 전류 5 A", ("전류",))
+    assert [(f.value, f.context) for f in facts] == [(5, "정격값")]
+
+
+@pytest.mark.parametrize("text", [
+    "운전 압력 100 kPa 이상, 150 kPa 이하",
+    "운전 압력은 100 kPa 이상이고 150 kPa 이하이다",
+    "운전 압력은 100 kPa 이상이며, 150 kPa 이하",
+])
+def test_spoken_range_across_comma_or_connective(text):
+    facts = NumericFactExtractor().extract_facts(text, ("압력",))
+    assert [(f.value, f.context) for f in facts] == [(100, "운전값/범위"), (150, "운전값/범위")]
+    assert facts[0].range_id is not None and facts[0].range_id == facts[1].range_id
+
+
+def test_comma_after_lower_bound_without_upper_bound_still_splits():
+    facts = NumericFactExtractor().extract_facts("운전 압력 100 kPa 이상, 경보 압력 150 kPa", ("압력",))
+    assert [(f.value, f.context, f.range_id) for f in facts] == [(100, "운전값", None), (150, "경보값", None)]
 
 
 # 평가 매뉴얼에 나오는 꼴: 상태와 값의 짝이 분명하다.
