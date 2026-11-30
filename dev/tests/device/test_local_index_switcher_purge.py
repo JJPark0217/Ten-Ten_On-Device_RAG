@@ -177,7 +177,7 @@ def test_행_없는_비활성_접두어_컬렉션을_drop한다(switcher, connec
 def test_활성_컬렉션과_접두어_없는_컬렉션은_행이_없어도_지우지_않고_기본_컬렉션의_같은_doc_id_chunk도_남긴다(switcher, connect, store):
     active_setup(connect)
     doc_with_chunks(connect, store, 2, OLD, "REMOVING", 2)
-    put_chunks(store, 2, 3, None)          # 어댑터 기본 컬렉션(manual_chunks)에 같은 doc_id
+    put_chunks(store, 2, 3, "manual_chunks")   # 서버 기본 컬렉션 이름에 같은 doc_id(같은 Chroma 경로를 쓰는 개발 환경)
     put_chunks(store, 9, 2, OLD)           # 활성 컬렉션의 행 없는 chunk
     put_chunks(store, 1, 2, "other_data")
     put_chunks(store, 1, 2, "Chunks_1")
@@ -185,7 +185,7 @@ def test_활성_컬렉션과_접두어_없는_컬렉션은_행이_없어도_지�
     assert rows(connect) == []
     assert store.deleted == [(2, OLD)]
     assert store.dropped == []
-    assert store.count_chunks_of_document(2, None) == 3
+    assert store.count_chunks_of_document(2, "manual_chunks") == 3
     assert store.count_chunks_of_document(9, OLD) == 2
     assert store.list_collections() == sorted(["Chunks_1", OLD, "manual_chunks", "other_data"])
 

@@ -235,7 +235,7 @@ def test_STAGED와_ACTIVE가_섞인_비활성_컬렉션은_지우지_않는다(s
 def test_접두어가_없는_컬렉션은_행이_없어도_지우지_않는다(switcher, connect, store):
     active_setup(connect)
     doc_with_chunks(connect, store, 1, OLD, "ACTIVE", 2)
-    put_chunks(store, 1, 2, None)          # 어댑터의 기본 컬렉션(Fake: manual_chunks)
+    put_chunks(store, 1, 2, "manual_chunks")   # 서버 기본 컬렉션 이름(같은 Chroma 경로를 쓰는 개발 환경)
     put_chunks(store, 1, 2, "other_data")
     put_chunks(store, 1, 2, "Chunks_1")    # 대소문자가 다르면 앱이 만든 이름이 아니다
     put_chunks(store, 1, 2, NEW)           # 접두어가 있고 행이 없는 것만 지운다
