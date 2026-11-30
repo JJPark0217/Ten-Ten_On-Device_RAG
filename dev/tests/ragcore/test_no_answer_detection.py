@@ -170,3 +170,61 @@ def test_partial_answers_with_unnamed_unit_values_conflict_disagree():
 
     tail = " 나머지는 찾을 수 없습니다."
     assert AnswerAgreementJudge().agrees(_ga("10분 기다립니다." + tail), _ga("30분 기다립니다." + tail)) is False
+
+
+_TAIL = " 나머지는 찾을 수 없습니다."
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("MEP-803A를 정지합니다." + _TAIL, "PUMP-01을 정지합니다." + _TAIL),
+    ("10~20분 기다립니다." + _TAIL, "10~30분 기다립니다." + _TAIL),
+    ("정격 전압은 220 V 또는 380 V입니다." + _TAIL, "정격 전압은 220 V입니다." + _TAIL),
+    ("정격 전압은 220 V입니다. 정격 전류는 찾을 수 없습니다.", "정격 전압은 찾을 수 없습니다."),
+    ("찾을 수 없습니다만 220 V를 확인하세요.", "찾을 수 없습니다."),
+])
+def test_partial_refusal_answers_go_through_ordinary_rules(left, right):
+    """ISS-222 리뷰: 수치·단위 값·장비·절차가 있는 부분 답은 Rule 1에서 바로 일치가 되지 않고 2~5번 규칙을 거친다."""
+    from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+    judge = AnswerAgreementJudge()
+    assert judge.agrees(_ga(left), _ga(right)) is False
+    assert judge.agrees(_ga(right), _ga(left)) is False
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("제공된 문서에서 찾을 수 없습니다.", "죄송합니다. 해당 내용은 찾을 수 없습니다 [1]."),
+    ("[답] 찾을 수 없습니다.", "죄송합니다, 근거에 해당하는 내용이 없습니다."),
+    ("제공된 문서에서 찾을 수 없습니다.", "제공된 문서에서 찾을 수 없습니다. 관리자에게 문의하세요."),
+    ("찾을 수 없습니다.", "매뉴얼 3.2절에서 찾을 수 없습니다. 다른 질문이 있으신가요?"),
+    ("찾을 수 없습니다.", "제공된 문서에서 찾을 수 없습니다. [1], [2]"),
+])
+def test_refusal_only_answers_agree(left, right):
+    from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+    assert AnswerAgreementJudge().agrees(_ga(left), _ga(right)) is True
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("비상 정지 버튼을 누르세요.", "비상 정지  버튼을 누르세요 [1]."),
+    ("전원을 차단하세요.", "전원을 차단하세요."),
+])
+def test_same_sentence_agrees_without_embedder(left, right):
+    """ISS-225 리뷰: 임베딩 없는 사후 검증 판정기도 같은 문장(근거 번호·공백 차이만)은 일치로 본다."""
+    from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+    assert AnswerAgreementJudge().agrees(_ga(left), _ga(right)) is True
+
+
+def test_partial_refusal_answers_without_facts_still_agree_known_limit():
+    """ISS-222 한계(설계서 4.9절 1번): 비교할 사실이 없는 부분 답 둘은 Rule 1에서 일치로 남는다."""
+    from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+    judge = AnswerAgreementJudge()
+    assert judge.agrees(_ga("전원을 차단하세요." + _TAIL), _ga("전원을 차단하지 마세요." + _TAIL)) is True
+
+
+@pytest.mark.parametrize(("left", "right"), [("", ""), ("  ", "\n"), ("[1]", "")])
+def test_empty_answers_do_not_take_the_same_sentence_shortcut(left, right):
+    from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+    assert AnswerAgreementJudge().agrees(_ga(left), _ga(right)) is False

@@ -246,7 +246,8 @@ def build_runtime_app(config_dir: str | Path | None = None):
         # The management/API server must start even when the optional local Ollama
         # daemon is unavailable. Model inference resumes when Ollama is available.
         answer_check_mode = str((config.get("answer_check") or {}).get("server", "NONE")).upper()
-        # 앙상블 검증(FR-21)과 사후 검증(FR-25, PostVerificationWorker)이 같은 판정기를 쓴다(4.9절). 서버는 시작할 때 게시한
+        # 앙상블 검증(FR-21)과 사후 검증(FR-25, PostVerificationWorker)은 같은 판정 규칙(4.9절)을 쓰지만, 사후 검증 판정기는
+        # 아래에서 임베딩 모델 없이 따로 만든다(ISS-225). 서버는 시작할 때 게시한
         # 규칙 판 하나만 쓰므로(규칙을 바꾸려면 다시 시작) 단말기처럼 규칙 판마다 새로 만들 필요가 없다.
         # 엔진 정리 except 안에서 만든다(생성 실패 때 primary 엔진을 닫기 위해).
         judge = _build_judge(

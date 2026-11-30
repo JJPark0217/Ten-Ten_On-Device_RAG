@@ -64,11 +64,13 @@ def run_page(browser: str, page: Path, profile: Path) -> dict:
 
 def _read_port_file(path: Path) -> str:
     """DevToolsActivePort 내용. 아직 없거나 브라우저가 쓰는 중이라 열 수 없으면(Windows PermissionError) 빈 문자열.
-    시험을 여러 개 동시에 돌리면 쓰는 도중에 읽어 시험 준비가 실패했다(ISS-214)."""
+    시험을 여러 개 동시에 돌리면 쓰는 도중에 읽어 시험 준비가 실패했다(ISS-214). 포트와 경로 두 줄이 다 쓰였을 때만
+    내용을 돌려준다(첫 줄 일부만 읽으면 잘못된 포트로 접속한다)."""
     try:
-        return path.read_text().strip()
+        text = path.read_text().strip()
     except OSError:
         return ""
+    return text if len(text.splitlines()) >= 2 else ""
 
 
 class CdpPage:
