@@ -169,6 +169,10 @@ def test_post_value_condition_keeps_its_state(text, expected):
     ("경보 압력 150 kPa, 온도 80 °C", [("압력", 150, "경보값"), ("온도", 80, "운전값")]),
     # 쉼표 뒤 항목이 제 상태를 쓰면 그것을 따른다
     ("정지 값은 온도 90 ℃, 정상 진동 4.5 mm/s", [("온도", 90, "차단값"), ("진동", 4.5, "운전값")]),
+    # 라벨 앞에 목록 밖의 말이 있으면 머리 상태를 물려받지 않는다
+    ("정지 시 압력 150 kPa, 평상시 온도 80 °C", [("압력", 150, "차단값"), ("온도", 80, "운전값")]),
+    # 허용·범위는 상태가 아니라 머리로 쓰지 않는다
+    ("허용 값은 압력 100 kPa, 온도 80 °C", [("압력", 100, "허용값"), ("온도", 80, "운전값")]),
 ])
 def test_heading_state_covers_later_comma_items(text, expected):
     facts = NumericFactExtractor().extract_facts(text, ("압력", "온도", "진동"))

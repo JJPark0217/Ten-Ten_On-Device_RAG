@@ -81,6 +81,9 @@ def test_code_after_korean_compound_or_prefix_is_recognized(code, evidence):
     ("2번 펌프", "2번 펌프용 모터"),
     ("펌프 2호기", "펌프 2호기실 환기"),
     ("펌프 2번", "펌프 2번째 단계"),
+    # 조사로 시작하는 다른 낱말('로터', '가동')은 조사가 아니다
+    ("2번 펌프", "2번 펌프로터 교체"),
+    ("펌프 2호기", "펌프 2호기가동 중"),
 ])
 def test_korean_code_followed_by_non_particle_hangul_is_not_confirmed(code, evidence):
     assert not QueryPipeline._code_in_chunks(code, (_hit(evidence),))
@@ -94,7 +97,11 @@ def test_pump_room_evidence_does_not_confirm_pump_two():
 @pytest.mark.parametrize("code,evidence", [
     ("2번 펌프", "2번 펌프는 매월 점검"),
     ("2번 펌프", "2번 펌프이다"),
+    ("2번 펌프", "2번 펌프입니다"),
+    ("펌프 2호기", "펌프 2호기입니다"),
     ("2번 펌프", "2번 펌프에서 누유"),
+    ("2번 펌프", "2번 펌프로부터 배관"),
+    ("펌프 2호기", "펌프 2호기인 경우"),
     ("펌프 2호기", "펌프 2호기와 3호기"),
     # 번호가 앞에 오고 이름이 붙은 코드는 어느 어순으로 적어도 같은 장비다
     ("2호기 급수펌프", "급수펌프 2호기는 매월 점검"),

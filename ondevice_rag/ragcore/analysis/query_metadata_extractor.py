@@ -12,14 +12,24 @@ _VERSION_SUFFIX = re.compile(r"(?<!\d)(\d+(?:\.\d+)*)\s*판\b")
 _EQUIPMENT_ID = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z]{2,}[ _-]?\d+[A-Za-z0-9_-]*)(?![A-Za-z0-9_-])")
 # 펌프·모터 밖의 흔한 설비도 'N번 X'·'X N호기'로 부른다('2번 컨베이어', '냉각탑 2호기'). 목록에 없으면 장비 코드로
 # 읽히지 않아 다른 호기 문서로 그냥 답한다(ISS-170 주변, #48 P3·ISS-194와 같은 종류).
+# '팬'은 한 글자라 '2번 스팬'처럼 다른 낱말 끝에 걸려 넣지 않는다.
 _DEVICE_KINDS = (r"(?:펌프|모터|압축기|밸브|컨베이어|냉각탑|송풍기|블로워|블로어|보일러|발전기|터빈|탱크|히터|"
-                 r"열교환기|교반기|크레인|팬)")
+                 r"열교환기|교반기|크레인)")
 _DEVICE_UNITS = r"(?:호기|호|번)"
+# Particles (and the copula) that may follow a Korean device code ('2번 펌프는', '펌프 2호기이다'). Any other
+# Hangul right after it makes another thing: '2번 펌프실' is a pump room, '펌프 2호기실' a room, '펌프 2번째' an order.
+# A particle counts only as a whole word: '2번 탱크로리'·'2번 펌프로터' start with '로' but are other things.
+_PARTICLES_AFTER_CODE = (r"(?:은|는|이|가|을|를|의|에|와|과|도|로|으로|만|까지|부터|보다|처럼|및|랑|하고|"
+                         r"마다|조차|밖에|에서|에는|에도|에서는|에서도|에게|로는|으로는|로서|으로서|로부터|으로부터|"
+                         r"와는|과는|와의|과의|로의|으로의|만은|까지는|부터는|이다|이며|이고|이나|이면|이므로|이란|"
+                         r"이라|이라는|이라도|이었다|였다|입니다|인)")
+_NOT_CODE_AFTER = rf"(?!(?!{_PARTICLES_AFTER_CODE}(?![가-힣]))[가-힣])"
 # The words before the kind ('급수펌프 2호기') are found by _device_name_words, not by this pattern.
-# Number first, the name words are glued to the kind ('2호기 급수펌프').
+# Number first, the name words are glued to the kind ('2호기 급수펌프'). The question side reads a code the same
+# way the evidence side confirms it: '2번 펌프실'·'2번 탱크로리' are not the code '2번 펌프'·'2번 탱크'.
 _KOREAN_EQUIPMENT_ID = re.compile(
-    rf"(?P<kind>{_DEVICE_KINDS})\s*\d+\s*{_DEVICE_UNITS}|"
-    rf"\d+\s*{_DEVICE_UNITS}\s*[가-힣]{{0,20}}?{_DEVICE_KINDS}"
+    rf"(?:(?P<kind>{_DEVICE_KINDS})\s*\d+\s*{_DEVICE_UNITS}|"
+    rf"\d+\s*{_DEVICE_UNITS}\s*[가-힣]{{0,20}}?{_DEVICE_KINDS}){_NOT_CODE_AFTER}"
 )
 # A whole number-first code with its glued name words ('2호기 급수펌프').
 _NUMBER_FIRST_CODE = re.compile(
@@ -42,13 +52,9 @@ _UNIT_BEFORE_VALUE = re.compile(r"(?:rpm|k?hz|kwh?|m?bar|psig?)\s+\d+(?:-\d+)?",
 #   letters or digits ('A동'), a comma, a bracket or a line break before the kind, a Hangul bracket right
 #   after the number ('펌프 2호기(급수용)'), and a bracket around the number that does not close right after.
 #   An unsure word may hide another device's name.
-# Particles (and the copula) that may follow a Korean device code ('2번 펌프는', '펌프 2호기이다'). Any other
-# Hangul right after it makes another thing: '2번 펌프실' is a pump room, '펌프 2호기실' a room, '펌프 2번째' an order.
-_PARTICLES_AFTER_CODE = (r"(?:은|는|이|가|을|를|의|에|와|과|도|로|으로|만|까지|부터|보다|처럼|및|랑|하고|"
-                         r"마다|조차|밖에|입니다)")
 _KOREAN_DEVICE = re.compile(
     rf"(?P<kind>{_DEVICE_KINDS})[\s._-]*(?:(?P<open>[(\[])[\s._-]*)?(?:제[\s._-]*)?(?P<number>\d+)[\s._-]*"
-    rf"(?P<unit>{_DEVICE_UNITS})(?![A-Za-z0-9])(?!(?!{_PARTICLES_AFTER_CODE})[가-힣])")
+    rf"(?P<unit>{_DEVICE_UNITS})(?![A-Za-z0-9]){_NOT_CODE_AFTER}")
 # Number first ('2호기 진공펌프'): a glued name word only.
 _KOREAN_DEVICE_NUMBER_FIRST = re.compile(
     rf"(?<![0-9])(?P<number>\d+)[\s._-]*{_DEVICE_UNITS}[\s._-]*(?P<words>[A-Za-z0-9가-힣一-鿿]{{0,20}}?)"

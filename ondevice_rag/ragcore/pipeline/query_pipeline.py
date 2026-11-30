@@ -14,7 +14,7 @@ from ..domain.enums import (AbstainReason, FinalProcessingMode, OperatingMode,
                             ProcessedBy, ProcessingMode, QueryStatus, ConfidenceLevel)
 from ..domain.exceptions import GenerationCancelled
 from ..domain.objects import QueryContext, QueryResult
-from ..analysis.query_metadata_extractor import (_NUMBER_FIRST_CODE, _PARTICLES_AFTER_CODE,
+from ..analysis.query_metadata_extractor import (_NOT_CODE_AFTER, _NUMBER_FIRST_CODE,
                                                  QueryMetadataExtractor, korean_device_in_texts)
 from ..analysis.rule_loader import default_rules_path, load_rules, make_rule_components
 from ..analysis.risk_assessor import RiskAssessor
@@ -242,7 +242,7 @@ class QueryPipeline:
         # '2번 펌프실' is a pump room and '2번 펌프용' is another device.
         trail = r"(?![A-Za-z0-9])"
         if re.search(r"[가-힣]$", text_code):
-            trail += rf"(?!(?!{_PARTICLES_AFTER_CODE})[가-힣])"
+            trail += _NOT_CODE_AFTER
         pattern = re.compile(lead + r"[\s._-]*".join(map(re.escape, pieces)) +
                              r"(?:[\s._-]+[0-9]+)?" + trail, re.IGNORECASE)
         return any(pattern.search(text) for text in texts)

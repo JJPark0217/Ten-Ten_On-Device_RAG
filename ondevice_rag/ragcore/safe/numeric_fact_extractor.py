@@ -587,9 +587,12 @@ class NumericFactExtractor:
                         else:
                             context = value_context(i, match, range_pair)
                         if (header_state and clause_index > 0 and context == "운전값"
+                                and labels and not section[:labels[0][0]].strip()
                                 and not self._has_state_word(section)):
                             # '정지 값은 온도 90 ℃, 진동 11.2 mm/s이다': the heading state covers the
                             # later comma items that name no state of their own (ISS-153 N6 note).
+                            # An item opening with any other word ('평상시 온도 80 °C') may name its own
+                            # state in words outside the list, so it keeps its reading.
                             context = header_state
                         facts.append(NumericFact(term, value, unit, context, range_ids.get(i)))
                         if labels:
