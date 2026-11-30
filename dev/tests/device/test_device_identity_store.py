@@ -397,7 +397,7 @@ def test_registered가_깨져도_토큰이_있으면_서버에_묻지_않고_그
     assert store.token == "tok-9" and server.calls == []
 
 
-def test_registered가_문자열이_아니어도_신원을_거부하지_않는다(connect, server):
+def test_registered가_BLOB이어도_신원을_거부하지_않는다(connect, server):
     with connect() as conn:
         conn.executemany("INSERT INTO device_settings VALUES (?, ?)",
                          [("device_id", "id-1"), ("reg_secret", "ab"), ("registered", b"\x01")])
@@ -830,6 +830,22 @@ def test_옛_토큰을_DB에서_지우지_못해도_메모리에서는_지우고
     assert "지우지 못했습니다" in caplog.text and "tok-1" not in caplog.text
 
 
+def test_옛_토큰_삭제가_sqlite3_Error가_아닌_예외로_실패해도_PENDING을_돌려준다(connect, rserver, caplog):
+    """ISS-081: 다시 등록 뒤 옛 토큰을 지우는 연결이 OSError 등을 내도 예외 없이 메모리에서는 지운다."""
+    class DeleteFails(DeviceSettingsRepository):
+        def delete_many(self, conn, keys):
+            raise OSError("폴더를 만들 수 없음")
+
+    api = ServerApiClient("https://server.test", transport=httpx.MockTransport(rserver))
+    store = DeviceIdentityStore(connect, api, device_name="pc-1", settings=DeleteFails())
+    assert store.try_pickup_credential() is True
+    rserver.missing = True
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.device.remote.device_identity_store"):
+        reply = store.recover_credential("tok-1")
+    assert reply.status.value == "PENDING" and store.token is None
+    assert "지우지 못했습니다" in caplog.text
+
+
 def lost_token_store(connect, rserver):
     """이미 등록하고 토큰을 받았다가 토큰을 잃은 보관소(registered는 참, 토큰 없음). 서버 요청 기록은 비운다."""
     store = picked_store(connect, rserver)
@@ -944,6 +960,24 @@ def test_새_토큰_저장에_실패하면_메모리에_두고_다음_확인_때
     rserver.calls.clear()
 
     flaky.fail = False
+    assert store.try_pickup_credential() is True             # 서버에 묻지 않고 저장만 다시
+    assert saved_settings(connect)["device_token"] == "tok-2"
+    assert rserver.calls == []
+
+
+def test_복구한_새_토큰_저장이_sqlite3_Error가_아닌_예외로_실패해도_새_토큰을_쓰고_다시_저장한다(connect, rserver, caplog):
+    """ISS-081: recover_credential의 저장 실패도 모든 예외에서 '저장 안 됨'을 남긴다."""
+    wrapped = ConnectFailsOnTokenWrite(connect, OSError("폴더를 만들 수 없음"))
+    store = make_store(wrapped, rserver)
+    assert store.try_pickup_credential() is True             # tok-1 저장 성공
+    rserver.reset()
+    wrapped.fail = True
+    with caplog.at_level(logging.ERROR, logger="ondevice_rag.device.remote.device_identity_store"):
+        reply = store.recover_credential("tok-1")
+    assert reply.device_token == "tok-2" and store.token == "tok-2"
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+    rserver.calls.clear()
+    wrapped.fail = False
     assert store.try_pickup_credential() is True             # 서버에 묻지 않고 저장만 다시
     assert saved_settings(connect)["device_token"] == "tok-2"
     assert rserver.calls == []

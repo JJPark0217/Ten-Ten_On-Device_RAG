@@ -350,7 +350,7 @@ class DeviceIdentityStore:
         raw_registered = saved.get(KEY_REGISTERED, "0")
         try:
             registered = parse_bool(raw_registered)
-        except (ValueError, AttributeError):   # AttributeError: 문자열이 아닌 값(BLOB 등)
+        except ValueError:   # BLOB(bytes)도 parse_bool에서 ValueError다
             logger.warning(
                 "device_settings[%r]=%r는 bool이 아닙니다. 등록 요청 전으로 보고 다음 확인 때 등록 요청을 다시 보냅니다.",
                 KEY_REGISTERED, raw_registered,
