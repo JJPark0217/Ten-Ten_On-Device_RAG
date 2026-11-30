@@ -604,6 +604,18 @@ def test_runtime_good_agreement_passes_judge_to_create_app(monkeypatch, tmp_path
     server_run.build_runtime_app()
     judge = created["post_verification_judge"]
     assert judge is not None and judge.semantic_min == 0.9
+    assert judge.embedder is None            # ISS-225: 사후 검증은 의미 유사도(Rule 5) 없이 판정한다
+
+
+def test_runtime_ensemble_judge_keeps_the_embedder_but_post_verification_does_not(monkeypatch, tmp_path):
+    """ISS-225: 앙상블 판정기는 임베딩을 쓰고, 사후 검증 판정기는 따로 만들어 임베딩 없이 쓴다."""
+    server_run, created = _wire_runtime(monkeypatch, tmp_path, agreement={"semantic_min": 0.9}, answer_check="NONE")
+    built = []
+    real = server_run._build_judge
+    monkeypatch.setattr(server_run, "_build_judge", lambda config, embedder, *a, **k: built.append(embedder) or real(config, embedder, *a, **k))
+    server_run.build_runtime_app()
+    assert len(built) == 2 and built[0] is not None and built[1] is None
+    assert created["post_verification_judge"].embedder is None
 
 
 @pytest.mark.parametrize(

@@ -58,7 +58,8 @@ def value_is(text: str) -> str:
 
 
 def wait_open_settled(page) -> None:
-    assert page.wait_for(OPEN), f"키보드가 열리지 않았다: {state(page)}"
+    # 부하가 걸리면(시험을 동시에 여러 개 돌릴 때) 3초 안에 안 열린 적이 있다(ISS-214). 실패할 때만 오래 기다린다
+    assert page.wait_for(OPEN, timeout=10.0), f"키보드가 열리지 않았다: {state(page)}"
     # 키 좌표를 읽기 전에 올라오는 전환(0.22초)이 끝나기를 기다린다
     assert page.wait_for("OndeviceKeyboard.instance.panel.getBoundingClientRect().height >= 260")
 

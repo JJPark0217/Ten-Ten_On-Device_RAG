@@ -246,11 +246,18 @@ def build_runtime_app(config_dir: str | Path | None = None):
         # The management/API server must start even when the optional local Ollama
         # daemon is unavailable. Model inference resumes when Ollama is available.
         answer_check_mode = str((config.get("answer_check") or {}).get("server", "NONE")).upper()
-        # 앙상블 검증(FR-21)과 사후 검증(FR-25, PostVerificationWorker)이 같은 판정기를 쓴다(4.9절). 서버는 시작할 때 게시한
+        # 앙상블 검증(FR-21)과 사후 검증(FR-25, PostVerificationWorker)은 같은 판정 규칙(4.9절)을 쓰지만, 사후 검증 판정기는
+        # 아래에서 임베딩 모델 없이 따로 만든다(ISS-225). 서버는 시작할 때 게시한
         # 규칙 판 하나만 쓰므로(규칙을 바꾸려면 다시 시작) 단말기처럼 규칙 판마다 새로 만들 필요가 없다.
         # 엔진 정리 except 안에서 만든다(생성 실패 때 primary 엔진을 닫기 위해).
         judge = _build_judge(
             config, embedder, rule_bundle, ensemble=answer_check_mode == AnswerCheckMethod.ENSEMBLE.value
+        )
+        # 사후 검증(FR-25)은 answer_check와 상관없이 늘 돌므로 의미 유사도(Rule 5) 없이 판정한다(ISS-225). e5 임베딩은
+        # 뜻이 반대인 답('차단하세요'와 '차단하지 마세요', 코사인 0.97~0.99)도 일치로 봐 불일치 알림을 놓친다. 비교할
+        # 사실(수치·장비·절차)이 없는 답은 불일치(알림)가 되는 안전한 쪽을 고른다. 앙상블은 지금처럼 임베딩을 쓴다.
+        post_verification_judge = (
+            _build_judge(config, None, rule_bundle, ensemble=False) if judge is not None else None
         )
         if answer_check_mode == AnswerCheckMethod.NONE.value:
             checker = PassThroughAnswerChecker()
@@ -353,7 +360,7 @@ def build_runtime_app(config_dir: str | Path | None = None):
             query_pipeline=pipeline,
             device_token_verifier=device_token_verifier,
             rule_bundle_service=rule_bundle_service,
-            post_verification_judge=judge,
+            post_verification_judge=post_verification_judge,
         )
         app.state.runtime_engines = engines
         app.state.runtime_answer_checker = checker

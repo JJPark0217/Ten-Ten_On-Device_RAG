@@ -1015,3 +1015,45 @@ def test_새_토큰을_저장하면_앞서_저장하지_못한_표시도_지운�
     writes = flaky.token_writes
     assert store.try_pickup_credential() is True
     assert flaky.token_writes == writes                      # 다시 저장하지 않는다
+
+
+# ---------------------------------------------------------------- ISS-226 서버 DB가 새로 생겼을 때 전체 재동기화
+
+def test_full_resync_count_matches_the_sync_agent():
+    from ondevice_rag.device.remote.device_identity_store import FULL_RESYNC_FAIL_COUNT
+    from ondevice_rag.device.sync.device_sync_agent import FAIL_COUNT_FOR_FULL_RESYNC
+
+    assert FULL_RESYNC_FAIL_COUNT == FAIL_COUNT_FOR_FULL_RESYNC
+
+
+def test_recovery_404_reregistration_marks_full_resync(connect, rserver):
+    """ISS-226: 토큰 복구 중 404로 다시 등록해 새 승인 대기가 되면 다음 동기화를 전체 재동기화로 표시한다."""
+    store = picked_store(connect, rserver)
+    rserver.missing = True
+    store.recover_credential("tok-1")
+    saved = saved_settings(connect)
+    assert "device_token" not in saved and saved["sync_fail_count"] == "3"
+
+
+def test_token_less_404_reregistration_marks_full_resync(connect, rserver):
+    store = lost_token_store(connect, rserver)
+    rserver.missing = True
+    store.try_pickup_credential()
+    assert saved_settings(connect)["sync_fail_count"] == "3"
+
+
+def test_full_resync_mark_does_not_lower_a_higher_fail_count(connect, rserver):
+    store = picked_store(connect, rserver)
+    with connect() as conn:
+        conn.execute("INSERT INTO device_settings VALUES ('sync_fail_count', '5')")
+    rserver.missing = True
+    store.recover_credential("tok-1")
+    assert saved_settings(connect)["sync_fail_count"] == "5"
+
+
+def test_reregistration_that_is_not_pending_does_not_mark_full_resync(connect, rserver):
+    store = picked_store(connect, rserver)
+    rserver.missing = True
+    rserver.register_status = "ACTIVE"
+    store.recover_credential("tok-1")
+    assert "sync_fail_count" not in saved_settings(connect)

@@ -13,6 +13,9 @@ from ondevice_rag.ragcore.domain.objects import GeneratedAnswer
 from ondevice_rag.ragcore.verification.key_fact_extractor import KeyFactExtractor
 from ondevice_rag.ragcore.verification.unit_value_tokens import covers, extract_unit_tokens
 
+_CITATION = re.compile(r"\[\d+(?:\s*,\s*\d+)*\]")
+_SPACE_BEFORE_PUNCT = re.compile(r" ([.,!?。！？])")
+
 _MARKER_BOUNDARY = re.compile(r"[,，·;；:\n()\[\]/]|(?<!\d)\.|\.(?!\d)")
 _MARKER_WORD = re.compile(r"[가-힣A-Za-z]+")
 _MARKER_JOSA = tuple(sorted(
@@ -60,7 +63,8 @@ class MajorityResult:
 class AnswerAgreementJudge:
     """Implement the ordered key-fact rules in detailed design §4.9.
 
-    The answer sentences themselves are never compared. Embedding similarity is
+    Apart from one shortcut (the same non-empty sentence, ignoring citation markers and spacing, agrees), the
+    answer sentences themselves are never compared. Embedding similarity is
     used only when the extracted facts do not provide a direct comparison.
     """
 
@@ -185,13 +189,39 @@ class AnswerAgreementJudge:
                 return True
         return False
 
+    @staticmethod
+    def _normalized_text(text: str) -> str:
+        """NFC, citation markers ([1]·[1, 2]) removed, whitespace collapsed, no space before punctuation."""
+        text = _CITATION.sub("", unicodedata.normalize("NFC", text))
+        return _SPACE_BEFORE_PUNCT.sub(r"\1", " ".join(text.split()))
+
+    @staticmethod
+    def _has_facts(text: str, facts) -> bool:
+        """Any fact the later rules can compare: a measurement, a number+unit value, equipment or a procedure."""
+        return bool(facts.numeric_facts or facts.equipment_names or facts.procedure_verbs
+                    or extract_unit_tokens(unicodedata.normalize("NFC", text)))
+
     def agrees(self, left: GeneratedAnswer, right: GeneratedAnswer) -> bool:
+        # The same non-empty sentence (ignoring citation markers and spacing) always agrees, even without facts
+        # or an embedder (post-verification judge, ISS-225 review).
+        left_normalized = self._normalized_text(left.text)
+        if left_normalized and left_normalized == self._normalized_text(right.text):
+            return True
+
         left_facts = self.extractor.extract(left.text)
         right_facts = self.extractor.extract(right.text)
 
-        # Rule 1: refusal notices agree only with refusal notices.
+        # Rule 1: refusal notices agree only with refusal notices. Two refusals without any comparable fact
+        # agree here (a polite tail such as '관리자에게 문의하세요' does not matter). A partial answer can also
+        # carry the refusal phrase ('...은 220 V입니다. ...는 찾을 수 없습니다'); when either side has a value,
+        # equipment or procedure, the pair goes through Rules 2-5 like ordinary answers, so conflicting values,
+        # equipment or step order never agree here (ISS-222). Limit: partial answers without such facts
+        # ('차단하세요. 나머지는 찾을 수 없습니다' / '차단하지 마세요. …') still agree.
         if left_facts.cannot_answer or right_facts.cannot_answer:
-            return left_facts.cannot_answer and right_facts.cannot_answer
+            if not (left_facts.cannot_answer and right_facts.cannot_answer):
+                return False
+            if not (self._has_facts(left.text, left_facts) or self._has_facts(right.text, right_facts)):
+                return True
 
         # Rule 2: a conflicting value for the same measurement is a hard disagreement.
         numeric_conflict, numeric_comparable = self._numeric_comparison(left_facts, right_facts)

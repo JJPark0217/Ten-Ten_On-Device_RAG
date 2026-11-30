@@ -70,6 +70,12 @@ KEY_REG_SECRET = "reg_secret"
 KEY_DEVICE_NAME = "device_name"
 KEY_DEVICE_TOKEN = "device_token"
 KEY_REGISTERED = "registered"
+KEY_SYNC_FAIL_COUNT = "sync_fail_count"
+# 서버에 이 단말기가 없어(404) 다시 등록했을 때 다음 동기화를 전체 재동기화로 만드는 값(ISS-226). 서버 DB를 새로
+# 만들었으면(새 Pod 등) 단말기가 가진 doc_id·DB 버전이 새 서버의 것과 우연히 같아 바뀐 것만 받는 동기화가 틀릴 수
+# 있다. DeviceSyncAgent는 sync_fail_count가 FAIL_COUNT_FOR_FULL_RESYNC(3) 이상이면 계획 요청에 catalog_damaged를
+# 실어 전체 재동기화를 받고, 전환이 성공하면 0으로 돌린다. 순환 import를 피하려고 값을 둔다(시험이 같은지 본다).
+FULL_RESYNC_FAIL_COUNT = 3
 
 ConnectFn = Callable[[], AbstractContextManager[sqlite3.Connection]]
 
@@ -217,7 +223,9 @@ class DeviceIdentityStore:
                 # 서버에 이 단말기가 없다(서버 DB 초기화 등). 같은 device_id·비밀값으로 다시 등록하고 한 번만 다시 묻는다.
                 # 두 번째 오류는 그대로 올린다. registered 표시는 이미 참이고, 서버의 등록은 멱등이라 저장하지 않는다.
                 logger.warning("서버에 이 단말기가 없어 다시 등록합니다 (device_id=%s)", self._device_id)
-                self._api.register_device(self._device_id, self._device_name, self._reg_secret)
+                registered = self._api.register_device(self._device_id, self._device_name, self._reg_secret)
+                if registered.status is DeviceStatus.PENDING:
+                    self._mark_full_resync(None)
                 if stopping():
                     return False
                 reply = self._api.pickup_credential(self._device_id, self._reg_secret)
@@ -316,12 +324,29 @@ class DeviceIdentityStore:
         if reply.status is DeviceStatus.PENDING:
             self._token = None
             self._token_unsaved = False
-            try:
-                with self._connect() as conn:
-                    self._settings.delete_many(conn, [KEY_DEVICE_TOKEN])
-            except Exception as error:   # noqa: BLE001 - ISS-081
-                logger.warning("서버가 거절한 옛 토큰을 DB에서 지우지 못했습니다 (%s)", error)
+            self._mark_full_resync([KEY_DEVICE_TOKEN])
         return reply
+
+    def _mark_full_resync(self, delete_keys: list[str] | None) -> None:
+        """서버가 이 단말기를 새 승인 대기(PENDING) 레코드로 다시 만들었다(서버 DB가 새로 생겼을 수 있음, ISS-226).
+        delete_keys(옛 토큰)를 지우고, 같은 트랜잭션에서 다음 동기화가 전체 재동기화가 되게 sync_fail_count를
+        FULL_RESYNC_FAIL_COUNT 이상으로 둔다(이미 크면 그대로). 실패해도 예외를 올리지 않고 경고만 남긴다."""
+        try:
+            with self._connect() as conn:
+                if delete_keys:
+                    self._settings.delete_many(conn, delete_keys)
+                try:
+                    current = self._settings.get_int(conn, KEY_SYNC_FAIL_COUNT) or 0
+                except ValueError:
+                    current = 0
+                if current < FULL_RESYNC_FAIL_COUNT:
+                    self._settings.set(conn, KEY_SYNC_FAIL_COUNT, FULL_RESYNC_FAIL_COUNT)
+            logger.warning("서버에 새로 등록됐으므로 승인 뒤 첫 동기화는 전체 재동기화로 합니다 (ISS-226)")
+        except Exception as error:   # noqa: BLE001 - ISS-081
+            if delete_keys:
+                logger.warning("서버가 거절한 옛 토큰을 DB에서 지우지 못했습니다(전체 재동기화 표시도 함께 못 씀) (%s)", error)
+            else:
+                logger.warning("전체 재동기화 표시를 DB에 쓰지 못했습니다 (%s)", error)
 
     def _retry_save_token(self) -> None:
         """저장하지 못한 토큰을 다시 저장한다. 실패해도 예외를 올리지 않고 다음 호출 때 다시 시도한다.
