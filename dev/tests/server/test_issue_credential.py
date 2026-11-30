@@ -390,6 +390,47 @@ def test_losing_race_rereads_actual_status(tmp_path, schema_sql):
         a.close()
 
 
+def test_status_changed_between_read_and_claim_is_reread_for_the_winner(tmp_path, schema_sql):
+    """ISS-154 낮음: 조회(ACTIVE) 뒤 UPDATE 전에 삭제 지시가 남은 사용 중지가 되면 UPDATE 조건은 여전히 맞아 토큰을
+    받는다. 이때 돌려주는 상태는 조회 때의 ACTIVE가 아니라 UPDATE 뒤의 실제 상태(SUSPENDED)여야 한다."""
+    path = _file_db(tmp_path, schema_sql)
+    setup = connect_database(path)
+    service = DeviceRegistryService(setup)
+    service.issue_credential(DID, SECRET)                            # 첫 수령
+    repo = DeviceRepository(setup)
+    assert repo.record_sync_complete(DID, 2, 5, False)
+    assert repo.reset_credential(DID)                                # 수령 대기로 되돌림(ACTIVE)
+    setup.commit()
+    setup.close()
+
+    a = connect_database(path)
+    other = connect_database(path)
+    try:
+        svc = DeviceRegistryService(a)
+        real_get = svc._devices.get
+        calls = {"n": 0}
+
+        def get_then_suspend(device_id):
+            record = real_get(device_id)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                assert record.status == "ACTIVE"
+                assert DeviceRepository(other).suspend(DID)           # 동기화 기록이 있어 wipe_required=1
+                other.commit()
+            return record
+
+        svc._devices.get = get_then_suspend  # type: ignore[method-assign]
+        reply = svc.issue_credential(DID, SECRET)
+        assert reply.device_token and reply.status == DeviceStatus.SUSPENDED
+        assert not a.in_transaction
+        rec = DeviceRepository(other).get(DID)
+        assert rec.status == "SUSPENDED" and rec.wipe_required
+        assert rec.device_token_hash == hash_credential(reply.device_token)
+    finally:
+        other.close()
+        a.close()
+
+
 def test_write_lock_held_elsewhere_times_out_without_issuing(tmp_path, schema_sql):
     path = _file_db(tmp_path, schema_sql)
     holder = connect_database(path)

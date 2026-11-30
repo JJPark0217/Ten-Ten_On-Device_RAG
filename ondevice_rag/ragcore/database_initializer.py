@@ -103,8 +103,8 @@ def initialize_database(
     (module docstring). `migrations_dir` defaults to the `migrations/` folder next to the schema.
     An older application refuses to open a database whose user_version is newer than the schema it supports.
     A database made before schemas were versioned (user_version 0 with tables) is taken as version 1.
-    Unversioned schemas (including the device schema until it declares a version) retain the previous
-    initialization behavior and ignore migrations.
+    Unversioned schemas retain the previous initialization behavior and ignore migrations. Both the server and
+    the device schema declare a version (the device schema since ISS-178 ②).
     """
     schema_file = Path(schema_path)
     if not schema_file.is_file():
