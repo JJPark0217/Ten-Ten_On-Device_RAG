@@ -36,7 +36,7 @@ DEVICE_SETTINGS = [("key", "TEXT", False, None), ("value", "TEXT", True, None)]
 SETTING_KEYS = [
     "device_id", "reg_secret", "device_token", "device_status", "device_name", "applied_level", "db_version",
     "synced_at", "offline_locked", "stale_warning_days", "active_collection", "rules_version",
-    "embedding_model_id", "verification_cursor", "sync_fail_count", "registered",
+    "embedding_model_id", "verification_cursor", "sync_fail_count", "registered", "wipe_pending_seq",
 ]
 
 

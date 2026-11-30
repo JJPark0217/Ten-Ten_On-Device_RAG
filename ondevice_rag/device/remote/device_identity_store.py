@@ -248,8 +248,9 @@ class DeviceIdentityStore:
         올리고 옛 토큰은 그대로 둔다.
 
         should_stop이 참을 주면(호출 측이 멈추는 중) 404 뒤의 다시 등록 요청을 보내지 않고 None을 돌려준다. 수령
-        요청과 다시 등록이 이어지면 각각 RECOVERY_TIMEOUT_S까지 걸려 stop()이 기다리는 시간을 넘기기 때문이다
-        (ISS-154 ⑥). 옛 토큰은 그대로 두므로 다음 실행의 heartbeat가 다시 거절되어 복구를 처음부터 한다.
+        요청과 다시 등록이 이어지면 둘이 합쳐 RECOVERY_TIMEOUT_S의 두 배까지 걸리므로 두 번째 요청을 막는다(ISS-154 ⑥).
+        이미 나간 요청(수령 요청 하나도 RECOVERY_TIMEOUT_S까지)은 끊지 못해 stop()의 3초를 넘길 수 있다. 확인 스레드는
+        daemon이라 종료를 막지는 않는다. 옛 토큰은 그대로 두므로 다음 실행의 heartbeat가 다시 거절되어 복구를 처음부터 한다.
         """
         with self._lock:
             if self._token is None or self._token != rejected:
@@ -332,7 +333,8 @@ class DeviceIdentityStore:
 
         registered가 bool로 읽히지 않으면 신원을 거부하지 않고 '아직 등록 요청 전'(False)으로 보고 key와 값을
         WARNING으로 남긴다(ISS-082). 토큰이 있으면 registered는 쓰이지 않고, 없으면 등록 요청을 한 번 더 보낼 뿐이다
-        (서버의 등록은 같은 device_id·비밀값에 멱등). 등록에 성공하면 올바른 값으로 다시 쓴다.
+        (서버의 등록은 같은 device_id·비밀값에 멱등이고 상태를 바꾸지 않는다). 토큰이 없으면 등록에 성공한 뒤 올바른
+        값으로 다시 쓴다. 토큰이 있으면 등록을 보내지 않으므로 값은 고쳐지지 않고, 시작할 때마다 이 경고가 남는다.
 
         모든 값을 검증한 뒤에 한꺼번에 메모리에 넣는다. 도중에 예외가 나면 아무것도 넣지 않으므로
         다음 호출이 처음부터 다시 읽고 같은 오류를 낸다. 일부만 넣은 채 남으면 ensure_identity()가

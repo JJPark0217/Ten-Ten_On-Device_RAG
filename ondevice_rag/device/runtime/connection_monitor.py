@@ -247,7 +247,7 @@ class ConnectionMonitor:
                     db_version=db_version if db_version is not None else 0,  # 동기화 전이면 0
                     applied_level=applied_level,
                 )
-                if reply is None:  # 본문 없는 응답(204 등): 서버가 계약(8.2절)을 어긴 것
+                if reply is None:  # 본문 없는 응답: ServerApiClient는 204를 이미 오류로 올린다(ISS-087). 다른 api 구현 대비
                     raise ServerApiError(204, None, "heartbeat 응답에 본문이 없습니다")
                 status = reply.device_status
         except (ServerUnreachable, ServerTimeout) as error:

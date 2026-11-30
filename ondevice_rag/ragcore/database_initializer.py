@@ -133,11 +133,21 @@ def initialize_database(
                 f"DB schema version {current_version} is newer than this application supports "
                 f"({target_version})"
             )
+        if current_version == target_version:
+            # Already at this version. CREATE ... IF NOT EXISTS only reads the existing tables, so a deferred
+            # transaction without the version directive avoids taking the write lock at every start (a stopping
+            # process or a script holding the lock would otherwise fail start-up after the busy timeout).
+            connection.executescript('BEGIN;\n' + _SCHEMA_VERSION_DIRECTIVE.sub('', schema_sql))
+            return
         fresh = current_version == 0 and not _has_user_tables(connection)
         if current_version == 0 and not fresh:
-            logger.warning("DB에 버전 표시가 없고 표가 있어 버전 %d로 보고 이관합니다: %s",
-                           _LEGACY_BASELINE_VERSION, database_path)
             current_version = _LEGACY_BASELINE_VERSION
+            if target_version == _LEGACY_BASELINE_VERSION:
+                logger.warning("DB에 버전 표시가 없고 표가 있어 버전 %d로 표시합니다(이관 없음): %s",
+                               _LEGACY_BASELINE_VERSION, database_path)
+            else:
+                logger.warning("DB에 버전 표시가 없고 표가 있어 버전 %d로 보고 이관합니다: %s",
+                               _LEGACY_BASELINE_VERSION, database_path)
         needed = [] if fresh else list(range(current_version + 1, target_version + 1))
         missing = [v for v in needed if v not in migrations]
         if missing:

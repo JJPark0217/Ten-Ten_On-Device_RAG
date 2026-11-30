@@ -360,6 +360,9 @@ def open_device_database(paths: DevicePaths, *, posix: bool | None = None) -> No
             target = Path(str(paths.db) + suffix)
             if target.exists():
                 os.chmod(target, 0o600)
+        # 스키마 이관 전 백업(<db>.bak-v<버전>, ISS-178)에도 등록 비밀값·토큰이 그대로 있다(T-04)
+        for backup in Path(paths.db).parent.glob(Path(paths.db).name + ".bak-v*"):
+            os.chmod(backup, 0o600)
 
 
 # ---------------------------------------------------------------- 공통 코어 부품 (D-40)

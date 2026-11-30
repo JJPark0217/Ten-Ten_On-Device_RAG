@@ -154,7 +154,8 @@ class DeviceSettingsView:
              예외면 rollback하고 닫는 컨텍스트 매니저를 돌려줘야 한다(ragcore.database_connection).
     repo     실제 읽기·쓰기를 맡을 저장소. 비우면 새로 만든다.
 
-    제공하는 속성은 ConnectionMonitor·AdaptiveRuntimeController가 쓰는 5개다(PR #7, ISS-130).
+    제공하는 속성은 5개다. 앞의 4개는 ConnectionMonitor·AdaptiveRuntimeController가 쓰고(PR #7), stale_warning_days는
+    연결 모니터가 쓰고 DeviceStatusPresenter가 읽는다(ISS-130).
     토큰은 여기서 읽지 않는다. 토큰 판단에는 DeviceIdentityStore.token(메모리 토큰)을 쓴다. DB 값은 토큰 저장에
     실패한 동안 메모리 토큰과 다를 수 있어 예전의 View.device_token은 지웠다(ISS-083).
 

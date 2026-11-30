@@ -61,8 +61,8 @@ CREATE TABLE IF NOT EXISTS device_settings (key TEXT PRIMARY KEY, value TEXT NOT
 *   device_id, reg_secret, device_token, device_status, device_name, applied_level, db_version,
 *   synced_at, offline_locked, stale_warning_days, active_collection,
 *   rules_version,
-*   embedding_model_id (체크리스트 T-03 key. 지금 단말기 코드는 이 key를 쓰지 않는다: 임베딩 모델 ID는 설정 models.embedding과
-*                       임베더에서 읽어 동기화 계획 요청에 싣는다. ISS-178 ②),
+*   embedding_model_id (체크리스트 T-03 key. 지금 단말기 코드는 이 key를 쓰지 않는다: 임베딩 모델 ID는 임베더의
+*                       model_id(없으면 설정 models.embedding)를 동기화 계획 요청에 싣는다. ISS-178 ②),
 *   verification_cursor (사후 검증 결과를 어디까지 받았는지. PostVerificationInbox(P-09)가 쓴다),
 *   sync_fail_count (연속 동기화 실패 횟수. +1은 DeviceSyncAgent(D-22), 0으로 되돌리는 것은 commit_switch(D-25)),
 *   registered (등록 요청을 서버에 이미 보냈는지. DeviceIdentityStore가 쓴다. '1'/'0'),

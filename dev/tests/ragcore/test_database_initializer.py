@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 
 import pytest
@@ -330,3 +331,42 @@ def test_database_with_only_sqlite_internal_tables_is_fresh(tmp_path):
 
     initialize_database(database, _write(tmp_path / "v3" / "schema.sql", V3))   # 이관 폴더 없음: 새 DB로 본다
     assert _version(database) == 3
+
+
+def test_database_already_at_the_schema_version_does_not_take_the_write_lock(tmp_path):
+    """ISS-178 ② 리뷰: 버전이 같으면 시작할 때마다 쓰기 잠금을 잡지 않는다(다른 연결이 쥐고 있어도 바로 끝난다)."""
+    database = _v1_database(tmp_path)
+    schema = _write(tmp_path / "again" / "schema.sql", V1)
+    holder = sqlite3.connect(database, timeout=0.1)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        initialize_database(database, schema, timeout=0.2)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert _version(database) == 1
+
+
+def test_database_at_the_schema_version_still_gets_new_tables_from_the_schema(tmp_path):
+    database = _v1_database(tmp_path)
+    schema = _write(tmp_path / "again" / "schema.sql", V1 + "\nCREATE TABLE IF NOT EXISTS extra (id INTEGER);\n")
+    initialize_database(database, schema)
+    conn = sqlite3.connect(database)
+    try:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'extra'").fetchone() is not None
+    finally:
+        conn.close()
+    assert _version(database) == 1
+
+
+def test_unversioned_database_marked_as_version_1_does_not_claim_a_migration(tmp_path, caplog):
+    database = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(database)
+    conn.executescript(V1.replace("PRAGMA user_version = 1;", ""))
+    conn.close()
+    schema = _write(tmp_path / "v1" / "schema.sql", V1)
+    with caplog.at_level(logging.WARNING, logger="ondevice_rag.ragcore.database_initializer"):
+        initialize_database(database, schema)
+    assert _version(database) == 1
+    assert "이관 없음" in caplog.text and "이관합니다" not in caplog.text
+    assert not list(tmp_path.glob("*.bak-v*"))
