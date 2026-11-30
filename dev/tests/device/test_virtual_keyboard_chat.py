@@ -130,7 +130,9 @@ def test_confirm_key_sends_typed_hangul(page):
     geo = page.js(GEOMETRY)
     assert geo["formBottom"] <= geo["keyboardTop"] + 1, f"입력줄이 키보드에 가렸다: {geo}"
     type_jamo(page, "ㅂㅣㅅㅏㅇ ㅈㅓㅇㅈㅣ")
-    assert page.js("document.getElementById('ask-input').value") == "비상 정지"
+    # 터치는 응답을 기다리지 않고 보내므로(browser_tools.touch) 마지막 자모가 처리될 때까지 기다린다(ISS-214:
+    # 부하가 걸리면 'ㅣ'를 넣기 전 값 '비상 정ㅈ'을 읽어 간헐 실패했다)
+    assert page.wait_for("document.getElementById('ask-input').value === '비상 정지'"),         page.js("document.getElementById('ask-input').value")
     tap_key(page, "enter")
     assert page.wait_for("window.CALLS.length === 1"), "질문이 보내지지 않았다"
     assert calls(page) == [["ask", "비상 정지", None]]  # 조합 중이던 '지'까지 보낸다

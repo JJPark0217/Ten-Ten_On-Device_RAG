@@ -189,9 +189,16 @@ class AnswerAgreementJudge:
         left_facts = self.extractor.extract(left.text)
         right_facts = self.extractor.extract(right.text)
 
-        # Rule 1: refusal notices agree only with refusal notices.
+        # Rule 1: refusal notices agree only with refusal notices. A partial answer can also carry the refusal
+        # phrase ('...은 220 V입니다. ...는 찾을 수 없습니다'), so two such answers are first checked for a
+        # numeric conflict (Rule 2 and 2-1); conflicting values never agree (ISS-222).
         if left_facts.cannot_answer or right_facts.cannot_answer:
-            return left_facts.cannot_answer and right_facts.cannot_answer
+            if not (left_facts.cannot_answer and right_facts.cannot_answer):
+                return False
+            if self._numeric_comparison(left_facts, right_facts)[0]:
+                return False
+            return not self._unit_value_conflict(unicodedata.normalize("NFC", left.text or ""),
+                                                 unicodedata.normalize("NFC", right.text or ""))
 
         # Rule 2: a conflicting value for the same measurement is a hard disagreement.
         numeric_conflict, numeric_comparable = self._numeric_comparison(left_facts, right_facts)

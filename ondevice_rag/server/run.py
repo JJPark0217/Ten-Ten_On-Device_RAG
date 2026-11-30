@@ -252,6 +252,12 @@ def build_runtime_app(config_dir: str | Path | None = None):
         judge = _build_judge(
             config, embedder, rule_bundle, ensemble=answer_check_mode == AnswerCheckMethod.ENSEMBLE.value
         )
+        # 사후 검증(FR-25)은 answer_check와 상관없이 늘 돌므로 의미 유사도(Rule 5) 없이 판정한다(ISS-225). e5 임베딩은
+        # 뜻이 반대인 답('차단하세요'와 '차단하지 마세요', 코사인 0.97~0.99)도 일치로 봐 불일치 알림을 놓친다. 비교할
+        # 사실(수치·장비·절차)이 없는 답은 불일치(알림)가 되는 안전한 쪽을 고른다. 앙상블은 지금처럼 임베딩을 쓴다.
+        post_verification_judge = (
+            _build_judge(config, None, rule_bundle, ensemble=False) if judge is not None else None
+        )
         if answer_check_mode == AnswerCheckMethod.NONE.value:
             checker = PassThroughAnswerChecker()
         elif answer_check_mode == AnswerCheckMethod.ENSEMBLE.value:
@@ -353,7 +359,7 @@ def build_runtime_app(config_dir: str | Path | None = None):
             query_pipeline=pipeline,
             device_token_verifier=device_token_verifier,
             rule_bundle_service=rule_bundle_service,
-            post_verification_judge=judge,
+            post_verification_judge=post_verification_judge,
         )
         app.state.runtime_engines = engines
         app.state.runtime_answer_checker = checker

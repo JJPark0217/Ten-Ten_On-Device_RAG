@@ -62,6 +62,15 @@ def run_page(browser: str, page: Path, profile: Path) -> dict:
     return json.loads(text)
 
 
+def _read_port_file(path: Path) -> str:
+    """DevToolsActivePort 내용. 아직 없거나 브라우저가 쓰는 중이라 열 수 없으면(Windows PermissionError) 빈 문자열.
+    시험을 여러 개 동시에 돌리면 쓰는 도중에 읽어 시험 준비가 실패했다(ISS-214)."""
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
 class CdpPage:
     """DevTools 프로토콜로 조작하는 헤드리스 브라우저 탭 하나. with 문으로 쓴다."""
 
@@ -73,20 +82,23 @@ class CdpPage:
              "--remote-debugging-port=0", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        port_file = profile / "DevToolsActivePort"
-        deadline = time.monotonic() + 30
-        while not (port_file.exists() and port_file.read_text().strip()):
-            if time.monotonic() > deadline or self._proc.poll() is not None:
-                self.close()
-                raise RuntimeError("브라우저의 DevTools 포트를 찾지 못했습니다")
-            time.sleep(0.05)
-        port = int(port_file.read_text().split()[0])
-        targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=10))
-        page = next(target for target in targets if target["type"] == "page")
-        self._ws = websocket.create_connection(page["webSocketDebuggerUrl"], suppress_origin=True, timeout=60)
         self._id = 0
         self._touch = False
-        self.send("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+        try:  # 준비 중 어떤 예외가 나도 브라우저를 닫는다(안 닫으면 고아 프로세스가 프로필을 잡고 남는다, ISS-214)
+            port_file = profile / "DevToolsActivePort"
+            deadline = time.monotonic() + 30
+            while not (text := _read_port_file(port_file)):
+                if time.monotonic() > deadline or self._proc.poll() is not None:
+                    raise RuntimeError("브라우저의 DevTools 포트를 찾지 못했습니다")
+                time.sleep(0.05)
+            port = int(text.split()[0])
+            targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=10))
+            page = next(target for target in targets if target["type"] == "page")
+            self._ws = websocket.create_connection(page["webSocketDebuggerUrl"], suppress_origin=True, timeout=60)
+            self.send("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+        except BaseException:
+            self.close()
+            raise
 
     def __enter__(self) -> CdpPage:
         return self

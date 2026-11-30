@@ -140,3 +140,33 @@ def test_partial_answers_joined_without_period_still_disagree():
                                (-0.1,), 42)
     rest = "정격 전류는 근거에 해당하는 내용이 없습니다."
     assert AnswerAgreementJudge().agrees(answer("정격 전압은 높고 " + rest), answer("정격 전압은 낮고 " + rest)) is False
+
+
+def _ga(text):
+    return GeneratedAnswer(text, (SourceRef(1, "m", "v1", 1, "s", "c1"),), ProcessingMode.NORMAL, 1, "qwen", "p",
+                           (-0.1,), 42)
+
+
+@pytest.mark.parametrize("tail", ["정격 전류는 제공된 문서에서 찾을 수 없습니다.", "정격 전류는 찾을 수 없습니다."])
+def test_partial_answers_with_refusal_phrase_and_conflicting_values_disagree(tail):
+    """ISS-222: '찾을 수 없습니다'는 답 어디에 있어도 답변 불가로 잡혀, 수치가 다른 부분 답 둘이 Rule 1에서 일치가 됐다."""
+    from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+    left = _ga("정격 전압은 220 V입니다 [1]. " + tail)
+    right = _ga("정격 전압은 380 V입니다 [1]. " + tail)
+    assert AnswerAgreementJudge().agrees(left, right) is False
+
+
+def test_partial_answers_with_refusal_phrase_and_same_values_still_agree():
+    from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+    text = "정격 전압은 220 V입니다 [1]. 정격 전류는 찾을 수 없습니다."
+    assert AnswerAgreementJudge().agrees(_ga(text), _ga(text)) is True
+
+
+def test_partial_answers_with_unnamed_unit_values_conflict_disagree():
+    """ISS-222: 항목 이름 없는 숫자+단위(Rule 2-1)도 Rule 1 앞에서 본다."""
+    from ondevice_rag.ragcore.verification.answer_agreement_judge import AnswerAgreementJudge
+
+    tail = " 나머지는 찾을 수 없습니다."
+    assert AnswerAgreementJudge().agrees(_ga("10분 기다립니다." + tail), _ga("30분 기다립니다." + tail)) is False
