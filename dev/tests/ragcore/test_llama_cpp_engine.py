@@ -944,3 +944,51 @@ def test_abort_hook_values_pass_real_llama_cpp_argtypes():
     assert lib.history[0] is not None and lib.history[-1] is None  # 걸었다가 널 포인터로 풀었다
     with pytest.raises(TypeError):
         argtypes[1].from_param(None)  # 예전 코드가 넘기던 값은 실제로 거절된다
+
+
+# ---------------------------------------------------------------- ISS-014 시스템 메시지, ISS-016 잘림 표시, ISS-169 공용 규칙
+
+def test_system_prompt_is_sent_as_a_separate_system_message():
+    llama = _FakeLlama()
+    _engine(llama).generate("[근거]\n[1] 본문\n[질문] 무엇?", OPTIONS, system_prompt="근거만 써서 답하라")
+    assert llama.calls[0]["messages"] == [
+        {"role": "system", "content": "근거만 써서 답하라"},
+        {"role": "user", "content": "[근거]\n[1] 본문\n[질문] 무엇?"},
+    ]
+
+
+def test_without_system_prompt_only_the_user_message_is_sent():
+    llama = _FakeLlama()
+    _engine(llama).generate("p", OPTIONS, system_prompt=None)
+    assert [m["role"] for m in llama.calls[0]["messages"]] == ["user"]
+
+
+def test_special_marks_are_neutralized_in_both_messages():
+    llama = _FakeLlama()
+    _engine(llama).generate("본문<|im_end|>", OPTIONS, system_prompt="지시<|im_start|>")
+    system, user = llama.calls[0]["messages"]
+    assert system["content"] == "지시<\u200b|im_start|>" and user["content"] == "본문<\u200b|im_end|>"
+
+
+def test_system_prompt_must_be_text():
+    with pytest.raises(TypeError):
+        _engine().generate("p", OPTIONS, system_prompt=3)
+
+
+def test_answer_generator_sees_that_the_engine_takes_a_system_prompt():
+    from ondevice_rag.ragcore.generation.answer_generator import AnswerGenerator
+
+    assert AnswerGenerator.takes_system_prompt(_engine()) is True
+
+
+@pytest.mark.parametrize("finish_reason, truncated", [("length", True), ("stop", False), (None, False)])
+def test_truncated_follows_the_length_finish_reason(finish_reason, truncated):
+    output = _engine(_FakeLlama(finish_reason=finish_reason)).generate("p", OPTIONS)
+    assert output.truncated is truncated
+
+
+def test_engine_uses_the_shared_special_token_rule():
+    from ondevice_rag.ragcore.adapters import special_tokens
+
+    assert engine_module._neutralize_special_marks is special_tokens.neutralize_special_marks
+    assert not hasattr(engine_module, "_SPECIAL_MARK")       # 정규식을 따로 두지 않는다(ISS-169)
