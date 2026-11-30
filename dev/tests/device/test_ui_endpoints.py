@@ -614,9 +614,17 @@ def test_status_link_banner_when_token_rejected(reachable):
     assert body["device_notice"] is None
 
 
+def test_status_link_banner_before_first_sync_does_not_promise_local_documents():
+    """ISS-154 ⑧: 첫 동기화 전(db_version 없음)에는 단말기에 문서가 없어 '저장된 문서로 답합니다'를 붙이지 않는다."""
+    body = make(presenter=FakePresenter(view(token_rejected=True, db_version=None, synced_at=None))).get_status().body
+    assert body["link_banner"] == u.LINK_BANNER_TOKEN_REJECTED_NO_DOCS
+    assert "문서" not in body["link_banner"] and "인증 재설정" in body["link_banner"]
+    assert u.LINK_BANNER_TOKEN_REJECTED.startswith(u.LINK_BANNER_TOKEN_REJECTED_NO_DOCS)
+
+
 def test_token_rejected_messages_say_auth_not_token():
     # 화면에는 현장 작업자가 모르는 '토큰' 대신 '인증'이라고 쓴다(기대값에 상수를 그대로 쓰는 시험이 문구를 못 지킨다)
-    for text in (u.LINK_BANNER_TOKEN_REJECTED, u.SYNC_TOKEN_REJECTED):
+    for text in (u.LINK_BANNER_TOKEN_REJECTED, u.LINK_BANNER_TOKEN_REJECTED_NO_DOCS, u.SYNC_TOKEN_REJECTED):
         assert "토큰" not in text and "인증" in text and "관리자" in text
 
 

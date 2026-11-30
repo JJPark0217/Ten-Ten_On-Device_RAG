@@ -59,8 +59,8 @@ logger = logging.getLogger(__name__)
 # 서버의 대기는 라우트마다 다르다: 토큰 수령(/credential, I-03)은 0.5초(device_routes.CREDENTIAL_DB_WAIT_S)라
 # 이 제한 시간보다 한참 짧고, 등록(/register)은 server/main.py의 connect_database 기본 10초다. 아래 값은
 # 가장 긴 10초 기준을 그대로 둔 여유 있는 값이다(일반 수령의 제한 시간은 ServerApiClient.TIMEOUT_DEFAULT 10초).
-# 토큰 읽기(token)는 잠금을 쓰지 않아 질문 처리는 막히지 않는다. 확인 스레드는 daemon이라 stop()은
-# 3초 안에 끝나지 않으면 경고만 남긴다.
+# 토큰 읽기(token)는 잠금을 쓰지 않아 질문 처리는 막히지 않는다. 토큰 수령·복구 요청이 걸려 있으면
+# ConnectionMonitor.stop()이 그 응답을 CREDENTIAL_STOP_WAIT_S(13초)까지 더 기다린다(ISS-154 ⑥).
 SERVER_DB_LOCK_WAIT_S = 10.0
 RECOVERY_TIMEOUT_S = SERVER_DB_LOCK_WAIT_S + 2.0
 
@@ -158,7 +158,7 @@ class DeviceIdentityStore:
                 logger.warning("동시에 실행된 다른 프로세스가 만든 단말기 신원을 씁니다 (device_id=%s)", self._device_id)
 
     # (D-16)
-    def try_pickup_credential(self) -> bool:
+    def try_pickup_credential(self, *, should_stop: Callable[[], bool] | None = None) -> bool:
         """서버에 등록 요청과 토큰 수령 요청을 보내고, 받은 토큰을 보관한다.
         토큰을 보관했거나 이미 갖고 있으면 True, 서버에 닿았지만 토큰을 받지 못했으면 False를 돌려준다.
         False는 두 경우다: 서버가 아직 승인 전이라고 답했을 때, 그리고 이미 토큰을 수령한 뒤 단말기가 토큰을
@@ -179,7 +179,12 @@ class DeviceIdentityStore:
         동안은 정상 동작한다. 토큰은 저장하지 못한 채 True를 돌려주며, 이후 이 메서드를 부를 때마다 서버에 묻지
         않고 저장만 다시 시도한다. ConnectionMonitor는 저장 여부와 상관없이 메모리 토큰(token)으로 바로 heartbeat를
         보낸다. 신원을 처음 읽거나 만드는 단계(ensure_identity)의 DB 오류(sqlite3.Error)와 저장된 신원이 깨진
-        경우(ValueError)는 그대로 올린다."""
+        경우(ValueError)는 그대로 올린다.
+
+        should_stop이 참을 주면(호출 측이 멈추는 중) 다음 서버 요청(등록, 토큰 수령, 404 뒤 다시 등록과 다시 수령)을
+        보내지 않고 False를 돌려준다. 한 번 부를 때 요청이 최대 4개 이어지므로, 멈추는 중에는 이미 나간 요청 하나만
+        끝나게 한다(ISS-154 ⑥). 이때 False는 '승인 전'이라는 뜻이 아니며 호출 측은 결과를 반영하지 않는다."""
+        stopping = should_stop if should_stop is not None else (lambda: False)
         with self._lock:
             self.ensure_identity()  # 재시작 직후에는 DB에 저장된 토큰을 먼저 읽어와야 한다
             if self._token is not None:
@@ -190,6 +195,8 @@ class DeviceIdentityStore:
             assert self._device_id is not None and self._reg_secret is not None
 
             if not self._registered:
+                if stopping():
+                    return False
                 self._api.register_device(self._device_id, self._device_name, self._reg_secret)
                 self._registered = True
                 # 등록을 마쳤다는 표시. 다음부터 등록 요청을 다시 보내지 않는다.
@@ -198,15 +205,21 @@ class DeviceIdentityStore:
                     self._write({KEY_REGISTERED: True})
                 except Exception as error:   # noqa: BLE001 - sqlite3.Error 밖의 연결 실패(OSError 등)도 같다(ISS-081)
                     logger.warning("등록 표시를 DB에 저장하지 못했습니다 (%s). 재시작하면 등록 요청을 다시 보냅니다.", error)
+            if stopping():
+                return False
             try:
                 reply = self._api.pickup_credential(self._device_id, self._reg_secret)
             except ServerApiError as error:
                 if not _is_not_found(error):
                     raise
+                if stopping():
+                    return False
                 # 서버에 이 단말기가 없다(서버 DB 초기화 등). 같은 device_id·비밀값으로 다시 등록하고 한 번만 다시 묻는다.
                 # 두 번째 오류는 그대로 올린다. registered 표시는 이미 참이고, 서버의 등록은 멱등이라 저장하지 않는다.
                 logger.warning("서버에 이 단말기가 없어 다시 등록합니다 (device_id=%s)", self._device_id)
                 self._api.register_device(self._device_id, self._device_name, self._reg_secret)
+                if stopping():
+                    return False
                 reply = self._api.pickup_credential(self._device_id, self._reg_secret)
 
             if reply.device_token is None:
@@ -249,8 +262,8 @@ class DeviceIdentityStore:
 
         should_stop이 참을 주면(호출 측이 멈추는 중) 404 뒤의 다시 등록 요청을 보내지 않고 None을 돌려준다. 수령
         요청과 다시 등록이 이어지면 둘이 합쳐 RECOVERY_TIMEOUT_S의 두 배까지 걸리므로 두 번째 요청을 막는다(ISS-154 ⑥).
-        이미 나간 요청(수령 요청 하나도 RECOVERY_TIMEOUT_S까지)은 끊지 못해 stop()의 3초를 넘길 수 있다. 확인 스레드는
-        daemon이라 종료를 막지는 않는다. 옛 토큰은 그대로 두므로 다음 실행의 heartbeat가 다시 거절되어 복구를 처음부터 한다.
+        이미 나간 요청(RECOVERY_TIMEOUT_S까지)은 ConnectionMonitor.stop()이 응답을 기다린다. 다시 등록을 건너뛰면 옛 토큰은
+        그대로 두므로 다음 실행의 heartbeat가 다시 거절되어 복구를 처음부터 한다.
         """
         with self._lock:
             if self._token is None or self._token != rejected:

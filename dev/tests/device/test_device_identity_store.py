@@ -768,6 +768,27 @@ def test_멈춤_확인은_404일_때만_부른다(connect, rserver):
     assert reply is not None and reply.device_token == "tok-2" and asked == []   # 새 토큰은 멈추는 중이어도 받아 둔다
 
 
+def test_멈추는_중이면_토큰_수령_경로의_다음_요청을_보내지_않는다(connect, server):
+    """ISS-154 ⑥: 등록 → 수령이 이어지는 첫 수령 경로에서도 멈추는 중이면 다음 요청을 보내지 않는다."""
+    store = make_store(connect, server)
+    assert store.try_pickup_credential(should_stop=lambda: True) is False
+    assert server.calls == []                                    # 등록도 보내지 않았다
+    calls = iter([False, True])                                  # 등록 전에는 멈추지 않음, 수령 전에는 멈춤
+    assert store.try_pickup_credential(should_stop=lambda: next(calls)) is False
+    assert server.paths() == ["register"]                        # 수령은 보내지 않았다
+    server.approved = True
+    assert store.try_pickup_credential(should_stop=lambda: False) is True   # 다음 실행에서 이어서 받는다
+    assert store.token == "tok-1"
+
+
+def test_토큰_없는_경로의_404_뒤에도_멈추는_중이면_다시_등록하지_않는다(connect, rserver):
+    store = lost_token_store(connect, rserver)
+    rserver.missing = True
+    calls = iter([False, True])                                  # 첫 수령은 보내고, 404 뒤에는 멈춤
+    assert store.try_pickup_credential(should_stop=lambda: next(calls)) is False
+    assert [name for name, _ in rserver.calls] == ["credential"]
+
+
 # ---------------------------------------------------------------- 서버에 단말기가 없을 때(404) 재등록
 
 def test_복구_중_404면_재등록하고_옛_토큰을_지우고_승인_대기를_돌려준다(connect, rserver):
