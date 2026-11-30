@@ -4,6 +4,10 @@ ports/vector_store.py의 VectorStore 포트를 메모리 딕셔너리로 흉내 
     - 같은 chunk_id를 다시 넣으면 덮어쓴다(Chroma의 add는 중복 id를 무시하거나 오류를 낸다).
     - where는 필드 값, $in, $and를 지원한다. 그 밖의 연산자는 ValueError.
     - 유사도는 벡터 내적이다. 벡터는 L2 정규화됐다고 가정한다(코사인 유사도와 같아진다).
+
+기본 컬렉션이 없는 것이 기본값이다. 단말기 조립의 ChromaVectorStore(path, collection_name=None)과 같게 collection을
+빠뜨리면 ValueError를 낸다(ISS-084 ①). 그래서 단말기 코드가 컬렉션을 빠뜨리면 device 시험이 잡는다. 기본 컬렉션이
+필요한 시험은 FakeVectorStore(DEFAULT_COLLECTION)처럼 이름을 넘겨 만든다.
 """
 from __future__ import annotations
 
@@ -17,13 +21,16 @@ DEFAULT_COLLECTION = "manual_chunks"
 
 
 class FakeVectorStore:
-    def __init__(self, default_collection: str = DEFAULT_COLLECTION) -> None:
+    def __init__(self, default_collection: str | None = None) -> None:
         self._default = default_collection
         # 컬렉션 이름 → {chunk_id: (ChunkRecord, 벡터)}
         self._collections: dict[str, dict[str, tuple[ChunkRecord, np.ndarray]]] = {}
 
     def _name(self, collection: str | None) -> str:
-        return collection if collection is not None else self._default
+        name = collection if collection is not None else self._default
+        if not name:
+            raise ValueError("collection must be specified")
+        return name
 
     # ------------------------------------------------------------ VectorStore 포트
 

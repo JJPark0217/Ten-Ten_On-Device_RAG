@@ -94,7 +94,7 @@ def test_행_컬렉션_설정을_지우고_남길_키는_그대로다(switcher, 
 
 def test_접두어_없는_컬렉션은_지우지_않고_경고한다(switcher, connect, store, caplog):
     populate(connect, store)
-    put_chunks(store, 9, 2, None)   # 어댑터 기본 컬렉션
+    put_chunks(store, 9, 2, "manual_chunks")   # 서버 기본 컬렉션 이름(같은 Chroma 경로를 쓰는 개발 환경)
     put_chunks(store, 9, 1, "other_app")
     with caplog.at_level(logging.WARNING, logger=SWITCHER_LOGGER):
         switcher.wipe_all()

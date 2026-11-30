@@ -38,13 +38,33 @@ def test_포트의_모든_메서드를_같은_서명으로_갖는다():
             list(fake_sig.parameters) == list(port_sig.parameters), name
 
 
-def test_collection을_생략하면_기본_컬렉션을_쓴다():
-    store = FakeVectorStore()
+def test_기본_컬렉션을_주면_collection을_생략한_호출이_그것을_쓴다():
+    store = FakeVectorStore(DEFAULT_COLLECTION)
     chunks, vectors = make_chunks(1, 3)
     store.add_chunks(chunks, vectors)
     assert store.list_collections() == [DEFAULT_COLLECTION]
     assert store.count_chunks_of_document(1) == 3
     assert store.count_chunks_of_document(1, collection=DEFAULT_COLLECTION) == 3
+
+
+def test_기본_컬렉션_없이_만들면_collection을_빠뜨린_호출은_오류를_낸다():
+    # 단말기 조립은 ChromaVectorStore(path, collection_name=None)로 만든다(ISS-084 ①). 가짜도 기본값이 같아야
+    # 단말기 코드가 컬렉션을 빠뜨렸을 때 device 시험이 잡는다
+    store = FakeVectorStore()
+    chunks, vectors = make_chunks(1, 1)
+    calls = [
+        lambda: store.add_chunks(chunks, vectors),
+        lambda: store.search_similar(np.ones(4, dtype=np.float32), 1, {}),
+        lambda: store.count_chunks_of_document(1),
+        lambda: store.delete_chunks_of_document(1),
+        lambda: store.export_chunks_of_document(1, 0, 10),
+        lambda: store.get_texts(["1-00000"]),
+        lambda: store.chunk_count(),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+    assert store.list_collections() == []
 
 
 def test_컬렉션끼리_서로_섞이지_않는다():
@@ -102,7 +122,7 @@ def test_search는_where로_거르고_유사도_순으로_돌려준다():
 
 
 def test_지원하지_않는_where는_조용히_넘어가지_않고_오류를_낸다():
-    store = FakeVectorStore()
+    store = FakeVectorStore(DEFAULT_COLLECTION)
     chunks, vectors = make_chunks(1, 1)
     store.add_chunks(chunks, vectors)
     with pytest.raises(ValueError):
@@ -130,7 +150,7 @@ def test_get_texts는_있는_id의_본문만_돌려준다():
     assert store.get_texts(["1", "missing", "1", "2"], "chunks_one") == {"1": "alpha", "2": "beta"}
     assert store.get_texts(["1"], "chunks_other") == {}
     assert store.get_texts([], "chunks_one") == {}
-    assert store.get_texts(["1"]) == {}          # 기본 컬렉션에는 넣지 않았다
+    assert store.get_texts(["1"], DEFAULT_COLLECTION) == {}   # 다른 컬렉션에는 넣지 않았다
 
 
 def test_where의_중첩_and를_실제_Chroma처럼_해석한다():
@@ -155,7 +175,7 @@ def test_where의_중첩_and를_실제_Chroma처럼_해석한다():
     {"$and": [{}, {"doc_id": 1}]},
 ])
 def test_잘못된_and는_오류를_낸다(where):
-    store = FakeVectorStore()
+    store = FakeVectorStore(DEFAULT_COLLECTION)
     store.add_chunks(_abc_chunks(), np.eye(3))
     with pytest.raises(ValueError):
         store.search_similar(np.ones(3), 3, where)

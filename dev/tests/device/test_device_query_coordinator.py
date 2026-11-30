@@ -778,7 +778,7 @@ def test_이력은_잠금을_푼_뒤에_남긴다(connect):
     (None, None),                      # 위험도 평가 전에 끝난 결과
 ])
 def test_이력에_파이프라인이_담은_위험도를_적는다(connect, status, risk, stored):
-    # ISS-124: 서버 사후 검증이 HIGH 위험부터 처리하려면 이력에 위험도가 있어야 한다
+    # ISS-124: 단말기 사후 검증 수신함(P-10)이 HIGH 위험 불일치를 먼저 보이려면 이력에 위험도가 있어야 한다
     index = FakeIndex()
     c, _, _ = make(connect, index=index, pipeline=FakePipeline(index, device_result(status, risk_level=risk)))
     c.ask("질문")

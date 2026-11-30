@@ -150,7 +150,7 @@ def test_활성_컬렉션에_ACTIVE_행이_있으면_다른_컬렉션_잔여_행
 def test_다른_컬렉션의_chunk는_세지_않는다(switcher, connect, store, ready):
     put_doc(connect, 1, 3)
     put_chunks(store, 1, 3, collection=NEW)       # 같은 doc_id의 chunk가 다른 컬렉션에만 있다
-    put_chunks(store, 1, 3, collection=None)      # 어댑터 기본 컬렉션에도
+    put_chunks(store, 1, 3, collection="manual_chunks")   # 서버 기본 컬렉션 이름에도
     assert switcher.check_integrity() is True
 
 
