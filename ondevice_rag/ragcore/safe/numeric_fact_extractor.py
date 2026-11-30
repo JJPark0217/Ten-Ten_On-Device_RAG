@@ -34,6 +34,10 @@ _THRESHOLD_PREDICATE = (
 _POST_UNIT_CONDITION = r"에서|에\s*도달하면|가\s*되면|이\s*되면|일\s*때|시"
 # The same post-value condition as in _context ('100 kPa에서 경보', '100 kPa이면 정상').
 _POST_VALUE_CONDITION = re.compile(r"\s*(?:에서|에\s*도달하면|가\s*되면|이\s*되면|이면|일\s*때|시)")
+# A condition that ties the following state to the value right before it ('150 kPa 시 정지',
+# '150 kPa에서 정지', '150 kPa 초과 시 정지', '150 kPa 도달 시 정지').
+_BOUND_STATE_AFTER = re.compile(
+    r"\s*(?:(?:초과|이상|이하|미만|도달)\s*)?(?:시(?![가-힣])|에서|에\s*도달하면|가\s*되면|이\s*되면|이면|일\s*때)\s*(?:에는|에|는)?\s*")
 _THRESHOLD_FOLLOWUP = re.compile(
     rf"(?:{_THRESHOLD_PREDICATE}).{{0,35}}(?:{_SAFETY_STATE})|"
     rf"(?:{_SAFETY_STATE}).{{0,35}}(?:{_THRESHOLD_PREDICATE})|"
@@ -145,6 +149,9 @@ class NumericFact:
     # or written as a spoken range ('100 kPa 이상 150 kPa 이하', ISS-193).
     # compare=False preserves the legacy public NumericFact equality contract.
     range_id: int | None = field(default=None, compare=False, repr=False)
+    # No qualifier at all ('전류 6 A', not '운전 전류 6 A'): an operating value that may also be
+    # a rated value written without '정격' (ISS-228 A-1). compare=False keeps the equality contract.
+    bare: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -233,7 +240,8 @@ class NumericFactExtractor:
 
     def _context(self, section: str, start: int, end: int, number_start: int,
                  number_end: int, *, suffix_end: int, is_range: bool = False,
-                 clause_start: int = 0, tolerance_follows: bool = False) -> str:
+                 clause_start: int = 0, tolerance_follows: bool = False,
+                 bare_out: list | None = None) -> str:
         # Qualifiers belong to the *current* measurement, never the previous
         # value. Post-value qualifiers are bounded by the next measurement.
         prefix_start = max(clause_start, start - 18)
@@ -314,6 +322,8 @@ class NumericFactExtractor:
             state = "허용오차" if tolerance_state else "운전값"
         if is_range and state != "범위":
             state += "/범위"
+        if bare_out is not None:
+            bare_out.append(chosen is None and not post_states and not is_range)
         return location if location and state == "운전값" else (f"{location}/{state}" if location else state)
 
     def _state_words(self):
@@ -472,12 +482,23 @@ class NumericFactExtractor:
                                     found = re.search(r"(?:^|\s)(" + re.escape(word) + r")\s*$", tail)
                                     if found:
                                         tail = tail[:found.start(1)]
+                        # '… 150 kPa 시 정지'·'… 150 kPa에서 정지'·'… 150 kPa 초과 시 정지': a state tied to the
+                        # last value by a condition is that value's own state, not the state-after-value
+                        # form for the whole run (ISS-228 B-1: it read 100 as 경보값, a false conflict with
+                        # '… 150 kPa' and a miss against '정상 압력 120 kPa').
+                        bound = _BOUND_STATE_AFTER.match(tail)
+                        if bound:
+                            tail = tail[bound.end():]
+                            for _, word in sorted(self._state_words(), key=lambda item: -len(item[1])):
+                                if tail.startswith(word):
+                                    tail = tail[len(word):]
+                                    break
                         return not any(word in tail
                                        for group, words in self.qualifier_groups.items()
                                        if group not in _LOCATION_GROUPS
                                        for word in words)
 
-                    def value_context(i, match, is_range):
+                    def value_context(i, match, is_range, bare_out=None):
                         """The context of values[i] read on its own (is_range: as a range's first endpoint)."""
                         start, end, _term = nearest[i]
                         next_label = min((label_start for label_start, _, _ in labels
@@ -522,7 +543,8 @@ class NumericFactExtractor:
                         return self._context(section, start, end, match.start(), match.end(),
                                              suffix_end=suffix_end, is_range=is_range,
                                              clause_start=clause_start,
-                                             tolerance_follows=tolerance_follows)
+                                             tolerance_follows=tolerance_follows,
+                                             bare_out=bare_out)
 
                     def spoken_range(i, first, second):
                         """values[i]·values[i+1] written as '100 kPa 이상 150 kPa 이하' and the like (ISS-193)."""
@@ -580,12 +602,13 @@ class NumericFactExtractor:
                             i > 0 and i in range_ids and
                             range_ids.get(i - 1) == range_ids[i]
                         )
+                        bare_out = []
                         if previous_is_range:
                             # Read this range's own first endpoint, never facts[-1]: that may be
                             # another measurement when the first endpoint was dropped above.
                             context = value_context(i - 1, values[i - 1], True)
                         else:
-                            context = value_context(i, match, range_pair)
+                            context = value_context(i, match, range_pair, bare_out)
                         if (header_state and clause_index > 0 and context == "운전값"
                                 and labels and not section[:labels[0][0]].strip()
                                 and not self._has_state_word(section)):
@@ -594,7 +617,8 @@ class NumericFactExtractor:
                             # An item opening with any other word ('평상시 온도 80 °C') may name its own
                             # state in words outside the list, so it keeps its reading.
                             context = header_state
-                        facts.append(NumericFact(term, value, unit, context, range_ids.get(i)))
+                        bare = (context == "운전값" or context in _LOCATION_GROUPS) and bool(bare_out) and bare_out[0]
+                        facts.append(NumericFact(term, value, unit, context, range_ids.get(i), bare))
                         if labels:
                             has_explicit_fact = True
                         elif from_prior_sentence and term == from_prior_sentence:
