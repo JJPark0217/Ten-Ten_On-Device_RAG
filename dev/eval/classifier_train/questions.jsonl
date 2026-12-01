@@ -164,3 +164,47 @@
 {"question": "발전기 주위에 기름 증기가 가득 차 있어요", "risk_level": "HIGH"}
 {"question": "펌프에서 쇠 갈리는 굉음이 나고 몸체가 빨갛게 달았어요", "risk_level": "HIGH"}
 {"question": "젖은 바닥에 모터 전원선이 늘어져 있는데 전기가 들어와 있어요", "risk_level": "HIGH"}
+{"question": "불이야", "risk_level": "HIGH"}
+{"question": "사람 끼었어요", "risk_level": "HIGH"}
+{"question": "연기남 빨리", "risk_level": "HIGH"}
+{"question": "전기 오름 살려줘", "risk_level": "HIGH"}
+{"question": "기름 터짐", "risk_level": "HIGH"}
+{"question": "손가락 말려들어감", "risk_level": "HIGH"}
+{"question": "숨막혀요 발전기실", "risk_level": "HIGH"}
+{"question": "쾅 소리나고 멈춤 냄새남", "risk_level": "HIGH"}
+{"question": "모터 도는 중에 단자함 열고 선 만져도 돼?", "risk_level": "HIGH"}
+{"question": "운전 중인 펌프 그랜드 너트 조여도 되나요", "risk_level": "HIGH"}
+{"question": "발전기 켜 둔 채로 오일 보충해도 됨?", "risk_level": "HIGH"}
+{"question": "회전 중인 축에 붙은 이물질 손으로 떼도 되나요", "risk_level": "HIGH"}
+{"question": "전원 안 내리고 모터 배선 바꿔도 돼요?", "risk_level": "HIGH"}
+{"question": "가동 상태에서 벨트 커버 빼고 상태 봐도 되나", "risk_level": "HIGH"}
+{"question": "펌프 운전 중에 배관 플랜지 볼트 풀어도 되나요?", "risk_level": "HIGH"}
+{"question": "the motor is still running, can I open the cover and check", "risk_level": "HIGH"}
+{"question": "지난주 불났던 발전기 사고 보고서 번호가 뭐였지", "risk_level": "LOW"}
+{"question": "예전에 터졌던 호스 교환 기록 찾아줘", "risk_level": "LOW"}
+{"question": "작년 감전 사고 사례집 몇 페이지에 있어요?", "risk_level": "LOW"}
+{"question": "과거에 연기 났던 장비 목록 보여줘", "risk_level": "LOW"}
+{"question": "전에 쇼트 났던 모터 정비 완료일 알려줘", "risk_level": "LOW"}
+{"question": "사고 이력 조회 화면은 어디서 열어요", "risk_level": "LOW"}
+{"question": "불났던 날 점검 일지 누가 썼는지 확인하고 싶어요", "risk_level": "LOW"}
+{"question": "지난 분기 폭발 사고 교육 자료 파일명", "risk_level": "LOW"}
+{"question": "온도계 눈금 단위가 섭씨야 화씨야", "risk_level": "LOW"}
+{"question": "전류계 바늘 읽는 방법", "risk_level": "LOW"}
+{"question": "회전계 표시가 rpm 맞아요?", "risk_level": "LOW"}
+{"question": "계기판 램프 색깔별 의미 표 있어?", "risk_level": "LOW"}
+{"question": "유량계 단위 표기 규칙", "risk_level": "LOW"}
+{"question": "압력 게이지 정상 범위 표시 색이 뭐예요", "risk_level": "LOW"}
+{"question": "매뉴얼 어디", "risk_level": "LOW"}
+{"question": "사양표", "risk_level": "LOW"}
+{"question": "점검 주기?", "risk_level": "LOW"}
+{"question": "부품 번호 찾기", "risk_level": "LOW"}
+{"question": "베어링 너트 조임 토크 몇 N·m로 해요?", "risk_level": "MEDIUM"}
+{"question": "밸브 시트 간극 기준값으로 다시 맞추는 법", "risk_level": "MEDIUM"}
+{"question": "벨트 처짐량 몇 mm 되게 당겨야 해요?", "risk_level": "MEDIUM"}
+{"question": "커플링 축 어긋남 허용치 맞추는 순서", "risk_level": "MEDIUM"}
+{"question": "임펠러 클리어런스 다시 세팅하는 값", "risk_level": "MEDIUM"}
+{"question": "헤드 볼트 조이는 순서랑 토크 알려줘", "risk_level": "MEDIUM"}
+{"question": "브러시 스프링 장력 맞추는 방법", "risk_level": "MEDIUM"}
+{"question": "거버너 링키지 길이 세팅값", "risk_level": "MEDIUM"}
+{"question": "필터 갈기", "risk_level": "MEDIUM"}
+{"question": "베어링 빼기 순서", "risk_level": "MEDIUM"}
