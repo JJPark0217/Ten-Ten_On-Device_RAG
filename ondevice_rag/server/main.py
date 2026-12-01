@@ -84,7 +84,7 @@ def _session_idle_seconds(config: dict) -> int:
 
 
 def _admin_auth_enabled(config: dict) -> bool:
-    """config.yaml의 admin.auth_enabled. false면 관리자 로그인·암호 확인을 끈다(캡스톤 시연용, 12-01 교수님 피드백).
+    """config.yaml의 admin.auth_enabled. false면 관리자 로그인·암호 확인을 끈다(캡스톤 시연용, 교수님 피드백).
     없으면 true(기존 동작), bool이 아니면 ValueError."""
     enabled = (config.get("admin") or {}).get("auth_enabled", True)
     if not isinstance(enabled, bool):
