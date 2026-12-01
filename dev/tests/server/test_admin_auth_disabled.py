@@ -108,7 +108,9 @@ def test_login_apis_are_off(client, path, body):
 
 
 def test_devices_page_skips_password_dialog(client):
-    assert "const ADMIN_AUTH_ENABLED=false;" in client.get("/admin/devices").text
+    text = client.get("/admin/devices").text
+    assert "const ADMIN_AUTH_ENABLED=false;" in text
+    assert 'if(!ADMIN_AUTH_ENABLED)return Promise.resolve("");' in text    # 암호 창을 띄우지 않고 빈 암호로 보낸다
 
 
 def test_device_actions_without_admin_password(client):
@@ -141,5 +143,24 @@ def test_service_still_checks_password_by_default(tmp_path):
             DeviceRegistryService(conn, admin_verifier=_Reject()).suspend(DEVICE_ID, "wrong")
         with pytest.raises(ValueError, match="admin_password"):
             DeviceRegistryService(conn, admin_verifier=_Reject()).suspend(DEVICE_ID, "")
+    finally:
+        conn.close()
+
+
+def test_service_without_password_still_rejects_open_transaction(tmp_path):
+    """require_admin_password=False여도 열린 트랜잭션이 있는 연결로는 부를 수 없다(암호 확인만 건너뛴다)."""
+    app = _make_app(tmp_path)
+    _request_registration(app)
+    conn = app.state.db_connection()
+    try:
+        DeviceRepository(conn).approve(DEVICE_ID, "단말", 2)
+        conn.commit()
+        conn.execute("BEGIN")
+        assert conn.in_transaction
+        with pytest.raises(RuntimeError, match="트랜잭션"):
+            DeviceRegistryService(conn, require_admin_password=False).suspend(DEVICE_ID, "")
+        conn.rollback()
+        DeviceRegistryService(conn, require_admin_password=False).suspend(DEVICE_ID, "")
+        assert _status(app)[0] == "SUSPENDED"
     finally:
         conn.close()
