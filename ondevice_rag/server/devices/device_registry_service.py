@@ -170,13 +170,16 @@ class DeviceRegistryService:
         connection: sqlite3.Connection,
         *,
         admin_verifier: AdminPasswordVerifier | None = None,
+        require_admin_password: bool = True,
     ) -> None:
         """admin_verifier는 관리자 암호가 필요한 메서드(reset_credential 등)에만 쓴다.
+        require_admin_password=False면 그 메서드들이 관리자 암호를 확인하지 않는다(admin.auth_enabled: false).
 
         검증기는 서비스 연결과 별개의 연결·잠금을 쓰는 앱 공유 객체여야 하고(AdminAuthService), 암호 확인은
         서비스 연결에 트랜잭션이 열리기 전에 한다(느린 PBKDF2 동안 쓰기 잠금을 잡지 않는다)."""
         self._connection = connection
         self._admin_verifier = admin_verifier
+        self._require_admin_password = require_admin_password
         self._devices = DeviceRepository(connection)
 
     def request_registration(
@@ -577,8 +580,12 @@ class DeviceRegistryService:
 
     def _check_admin_request(self, device_id: str, admin_password: str) -> str:
         """관리자 암호가 필요한 메서드의 공통 앞부분. 입력 검사 → 확인기 존재 → 열린 트랜잭션 → 암호 확인.
-        암호 확인은 트랜잭션을 열기 전에 한다(느린 PBKDF2 동안 쓰기 잠금을 잡지 않는다)."""
+        암호 확인은 트랜잭션을 열기 전에 한다(느린 PBKDF2 동안 쓰기 잠금을 잡지 않는다).
+        암호 확인을 끈 서비스(require_admin_password=False)는 입력 검사와 열린 트랜잭션 검사만 한다."""
         device_id = _check_device_id(device_id)
+        if not self._require_admin_password:
+            self._require_clean_connection()
+            return device_id
         if not isinstance(admin_password, str) or not admin_password:
             raise ValueError("admin_password는 비어 있지 않은 문자열이어야 합니다.")
         if self._admin_verifier is None:

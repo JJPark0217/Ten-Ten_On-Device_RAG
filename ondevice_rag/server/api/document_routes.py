@@ -15,6 +15,8 @@ templates = Jinja2Templates(directory=str(Path(__file__).resolve().parents[1] / 
 
 
 def _authenticated(request: Request) -> bool:
+    if not request.app.state.admin_auth_enabled:    # admin.auth_enabled: false면 로그인 없이 허용
+        return True
     token = request.cookies.get("admin_session")
     return bool(token and request.app.state.admin_sessions.touch(token))
 

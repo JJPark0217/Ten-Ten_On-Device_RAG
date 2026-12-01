@@ -136,7 +136,7 @@ fi
 echo "서버 정상 응답 (Pod 내부 https://127.0.0.1:$INTERNAL_PORT)"
 
 step "완료: 노트북 단말기에 설정할 값"
-echo "관리 화면:  https://$PUB_IP:$EXT_PORT/admin/setup   (인증서 경고는 '고급 → 계속')"
+echo "관리 화면:  https://$PUB_IP:$EXT_PORT/admin   (인증서 경고는 '고급 → 계속')"
 echo "단말기 config.local.yaml:"
 echo "  device:  {server_url: \"https://$PUB_IP:$EXT_PORT\", ui_port: 8080}"
 echo "  tls:     {pinned_cert_path: certs/pinned/server.crt}"

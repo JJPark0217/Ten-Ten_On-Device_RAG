@@ -17,8 +17,10 @@
 </section>
 {% endblock %}
 {% block scripts %}<script>
+const ADMIN_AUTH_ENABLED={{ "true" if request.app.state.admin_auth_enabled else "false" }};
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function requestAdminPassword(){
+ if(!ADMIN_AUTH_ENABLED)return Promise.resolve("");
  const dialog=document.getElementById("admin-password-dialog");
  const form=document.getElementById("admin-password-form");
  const input=document.getElementById("admin-password-input");
