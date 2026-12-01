@@ -68,7 +68,7 @@ fi
 source .venv/bin/activate
 pip install -q -r deploy/server/requirements.txt huggingface_hub
 
-step "4. 모델 (임베딩, 토크나이저)"
+step "4. 모델 (임베딩, 토크나이저, 위험도 분류기)"
 mkdir -p models/embedding models/tokenizer models/risk_classifier
 if [ ! -f models/embedding/config.json ]; then
   python - <<'EOF'
@@ -83,7 +83,15 @@ snapshot_download("Qwen/Qwen2.5-1.5B-Instruct", local_dir="models/tokenizer",
                   allow_patterns=["tokenizer*", "vocab.json", "merges.txt", "special_tokens_map.json", "config.json"])
 EOF
 fi
-ls models/embedding models/tokenizer | head -30
+# 위험도 분류기(C-34, ISS-179): models/는 저장소에 없으므로 저장소의 학습 질문셋으로 여기서 학습한다.
+# 검증 결과는 저장소 파일(dev/eval/runs/)을 덮어쓰지 않게 $BASE에 쓴다.
+if ! ls models/risk_classifier/*.joblib >/dev/null 2>&1; then
+  PYTHONPATH="$APP" python dev/scripts/train_risk_classifier.py \
+    --embedding-path models/embedding/ \
+    --eval-data dev/eval/classifier_train/eval_questions.jsonl \
+    --report "$BASE/risk_classifier_validation.json"
+fi
+ls models/embedding models/tokenizer models/risk_classifier | head -30
 
 step "5. Ollama (받을 모델: $PULL_MODELS)"
 if [ "$ENSEMBLE" = "1" ] && command -v nvidia-smi >/dev/null; then
