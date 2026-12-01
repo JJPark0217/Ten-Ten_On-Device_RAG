@@ -2,7 +2,7 @@
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ title or "Ten-Ten 관리 서버" }}</title><link rel="stylesheet" href="/static/style.css"></head>
 <body><header class="topbar"><div class="brand">TEN-TEN <span>관리 서버</span></div>
-<nav><a href="/admin">대시보드</a><a href="/admin/upload">문서 등록</a><a href="/admin/documents">문서 관리</a><a href="/admin/devices">단말기</a><a href="/admin/post-verifications">사후 검증</a><a href="/admin/password">암호 변경</a><button id="logout" class="link-button">로그아웃</button></nav></header>
+<nav><a href="/admin">대시보드</a><a href="/admin/upload">문서 등록</a><a href="/admin/documents">문서 관리</a><a href="/admin/devices">단말기</a><a href="/admin/post-verifications">사후 검증</a>{% if request.app.state.admin_auth_enabled %}<a href="/admin/password">암호 변경</a><button id="logout" class="link-button">로그아웃</button>{% endif %}</nav></header>
 <main class="container">{% block content %}{% endblock %}</main>
 <script>document.getElementById("logout")?.addEventListener("click",async()=>{await fetch("/admin/api/logout",{method:"POST"});location.href="/admin/login";});</script>
 {% block scripts %}{% endblock %}</body></html>

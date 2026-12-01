@@ -24,6 +24,7 @@ sync:                             # T-16 (7.5절)
 
 admin:                            # T-17 (7.5절)
   session_idle_min: 10            # 관리 화면 세션 무조작 만료 시간, 분. AdminSessionStore(S-04)
+  auth_enabled: false             # 관리자 로그인·암호 확인. false면 로그인 없이 관리 화면을 쓰고 단말기 작업 때 암호도 묻지 않는다(교수님 피드백). 빠지면 true
 
 server:                           # T-17 (7.5절)
   num_ctx: 4096                   # Ollama context window; matches EvidencePromptBuilder's production budget

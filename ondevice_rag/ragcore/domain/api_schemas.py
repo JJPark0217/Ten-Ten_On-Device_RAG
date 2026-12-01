@@ -389,17 +389,17 @@ class DeleteDocumentsRequest(_Request):
 class ApproveDeviceRequest(_Request):
     device_name: str
     access_level: int = Field(ge=1, le=3)
-    admin_password: str
+    admin_password: str = ""    # admin.auth_enabled: false면 보내지 않아도 된다
 
 
 class ChangeAccessLevelRequest(_Request):
     access_level: int = Field(ge=1, le=3)
-    admin_password: str
+    admin_password: str = ""    # admin.auth_enabled: false면 보내지 않아도 된다
 
 
 class SuspendDeviceRequest(_Request):
-    admin_password: str
+    admin_password: str = ""    # admin.auth_enabled: false면 보내지 않아도 된다
 
 
 class ResetCredentialRequest(_Request):
-    admin_password: str
+    admin_password: str = ""    # admin.auth_enabled: false면 보내지 않아도 된다

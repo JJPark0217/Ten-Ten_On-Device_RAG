@@ -50,7 +50,18 @@ def _error(status_code: int, code: ErrorCode, message: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=body.model_dump(mode="json"))
 
 
+def _auth_enabled(request: Request) -> bool:
+    """admin.auth_enabled(main._admin_auth_enabled). false면 로그인·세션·암호 확인을 모두 건너뛴다."""
+    return request.app.state.admin_auth_enabled
+
+
+def _auth_disabled_error() -> JSONResponse:
+    return _error(404, ErrorCode.NOT_FOUND, "관리자 로그인 기능이 꺼져 있습니다(admin.auth_enabled: false).")
+
+
 def _is_admin(request: Request) -> bool:
+    if not _auth_enabled(request):
+        return True
     token = request.cookies.get("admin_session")
     return bool(token and request.app.state.admin_sessions.touch(token))
 
@@ -70,6 +81,8 @@ def _refresh_cookie(request: Request, response: Response, token: str) -> None:
 
 @router.post(api_paths.ADMIN_SETUP_PASSWORD, status_code=204)
 def setup_password(payload: SetupPasswordRequest, request: Request) -> Response:
+    if not _auth_enabled(request):
+        return _auth_disabled_error()
     service = request.app.state.admin_auth
     if service.is_initialized():
         return _error(409, ErrorCode.INVALID_INPUT, "관리자 암호가 이미 설정되어 있습니다.")
@@ -88,6 +101,8 @@ def setup_password(payload: SetupPasswordRequest, request: Request) -> Response:
 
 @router.post(api_paths.ADMIN_LOGIN, status_code=204)
 def login(payload: LoginRequest, request: Request) -> Response:
+    if not _auth_enabled(request):
+        return _auth_disabled_error()
     service = request.app.state.admin_auth
     if not service.is_initialized():
         return _error(409, ErrorCode.INVALID_INPUT, "먼저 관리자 암호를 설정해야 합니다.")
@@ -118,6 +133,8 @@ def logout(request: Request) -> Response:
 
 @router.post(api_paths.ADMIN_PASSWORD, status_code=204)
 def change_password(payload: ChangePasswordRequest, request: Request) -> Response:
+    if not _auth_enabled(request):
+        return _auth_disabled_error()
     if not _is_admin(request):
         return _error(401, ErrorCode.SESSION_EXPIRED, "관리자 세션이 만료되었습니다.")
     connection = request.app.state.settings_connection
@@ -325,6 +342,8 @@ def admin_root():
 
 @router.get("/admin/setup")
 def setup_page(request: Request):
+    if not _auth_enabled(request):
+        return RedirectResponse(url="/admin", status_code=302)
     if request.app.state.admin_auth.is_initialized():
         return RedirectResponse(url="/admin/login", status_code=302)
     return templates.TemplateResponse(
@@ -336,6 +355,8 @@ def setup_page(request: Request):
 
 @router.get("/admin/login")
 def login_page(request: Request):
+    if not _auth_enabled(request):
+        return RedirectResponse(url="/admin", status_code=302)
     if _is_admin(request):
         return RedirectResponse(url="/admin", status_code=302)
     if not request.app.state.admin_auth.is_initialized():
@@ -349,7 +370,7 @@ def login_page(request: Request):
 
 @router.get("/admin")
 def admin_home(request: Request):
-    if not request.app.state.admin_auth.is_initialized():
+    if _auth_enabled(request) and not request.app.state.admin_auth.is_initialized():
         return RedirectResponse(url="/admin/setup", status_code=302)
     if not _is_admin(request):
         return RedirectResponse(url="/admin/login", status_code=302)
@@ -395,6 +416,8 @@ def post_verifications_page(request: Request):
 
 @router.get("/admin/password")
 def password_page(request: Request):
+    if not _auth_enabled(request):
+        return RedirectResponse(url="/admin", status_code=302)
     if not _is_admin(request):
         return RedirectResponse(url="/admin/login", status_code=302)
     return templates.TemplateResponse(
@@ -424,6 +447,7 @@ def _run_device_admin_action(request: Request, action):
         service = DeviceRegistryService(
             connection,
             admin_verifier=request.app.state.admin_auth,
+            require_admin_password=_auth_enabled(request),
         )
         action(service)
         return Response(status_code=204)

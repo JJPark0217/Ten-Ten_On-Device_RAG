@@ -83,6 +83,15 @@ def _session_idle_seconds(config: dict) -> int:
     return minutes * 60
 
 
+def _admin_auth_enabled(config: dict) -> bool:
+    """config.yaml의 admin.auth_enabled. false면 관리자 로그인·암호 확인을 끈다(캡스톤 시연용, 교수님 피드백).
+    없으면 true(기존 동작), bool이 아니면 ValueError."""
+    enabled = (config.get("admin") or {}).get("auth_enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"admin.auth_enabled는 true 또는 false여야 합니다: {enabled!r}")
+    return enabled
+
+
 def create_app(
     *,
     config_dir: str | Path | None = None,
@@ -131,6 +140,7 @@ def create_app(
         settings_connection.commit()
     admin_auth = AdminAuthService(settings_repository)
     admin_sessions = AdminSessionStore(idle_timeout_seconds=_session_idle_seconds(config))
+    admin_auth_enabled = _admin_auth_enabled(config)
     original_store = OriginalFileStore(resolved_data_root)
     batch_store = UploadBatchStore()
     worker = IngestionWorker(
@@ -220,6 +230,7 @@ def create_app(
     app.state.settings_connection = settings_connection
     app.state.admin_auth = admin_auth
     app.state.admin_sessions = admin_sessions
+    app.state.admin_auth_enabled = admin_auth_enabled
     app.state.original_store = original_store
     app.state.ingestion_worker = worker
     app.state.upload_batches = batch_store
