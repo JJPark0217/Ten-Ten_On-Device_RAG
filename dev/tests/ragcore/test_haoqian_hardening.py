@@ -21,6 +21,9 @@ from ondevice_rag.ragcore.pipeline.query_log_writer import QueryLogWriter
 from ondevice_rag.ragcore.safe.chunk_consistency_checker import ChunkConsistencyChecker
 from ondevice_rag.ragcore.safe.numeric_fact_extractor import NumericFactExtractor, NumericFact
 
+# MEP-803A·PUMP-01 장비를 전제로 쓴 시험이라 v4 규칙에 고정한다(v5부터 장비 사전이 바뀜, conftest.rules_v4).
+pytestmark = pytest.mark.usefixtures("rules_v4")
+
 
 @pytest.mark.parametrize("text,terms,expected", [
     ("온도 30°C, 압력 20 kPa", ("온도", "압력"), [("온도", 30, "°C"), ("압력", 20, "kPa")]),

@@ -80,7 +80,7 @@ def test_latest_rules_path_without_any_version_is_an_error(tmp_path):
 
 def test_default_rules_path_is_the_repository_latest_version():
     assert default_rules_path() == latest_rules_path(RULES)
-    assert default_rules_path().name == "v4.json"
+    assert default_rules_path().name == "v5.json"
 
 
 def test_server_publishes_the_same_version_the_default_path_picks():
