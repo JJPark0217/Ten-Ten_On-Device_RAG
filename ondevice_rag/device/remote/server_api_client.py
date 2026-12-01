@@ -75,6 +75,13 @@ TIMEOUT_HEARTBEAT = 2.0
 TIMEOUT_DEFAULT = 10.0
 TIMEOUT_CHUNK = 30.0
 
+# 쉬고 있는 연결을 다시 쓰는 최대 시간(초). 서버(uvicorn)는 쉬는 연결을 5초 뒤에 닫는데 httpx 기본값도 5초라,
+# 5초 가까이 쉰 연결로 보낸 요청이 서버가 닫는 순간과 겹쳐 'Server disconnected without sending a response'로 실패한다.
+# heartbeat(5초 주기)와 질의 결과 조회가 클라이언트 하나를 같이 써서 자주 겹치고, 재시도하지 않는 결과 조회에서 나면
+# 질문 하나가 통째로 단말기 처리로 넘어간다. 왕복 지연이 0.2초인 RunPod 서버에서 4.7~5.0초 쉰 연결은 48번 중 15번 실패,
+# 2초로 줄이면 0번이었다(12-01). 서버의 5초보다 넉넉히 짧게 둔다.
+KEEPALIVE_EXPIRY_S = 2.0
+
 _M = TypeVar("_M", bound=BaseModel)
 
 
@@ -147,10 +154,14 @@ class ServerApiClient:
 
         # httpx.Client: 서버와 맺은 연결(TCP·TLS)을 열어 둔 채 재사용
         # 생성자에서 한 번 만들어둔 뒤, 다 쓰면 self.close()에서 닫아야 함
+        # 연결 수 한도는 httpx 기본값(100·20) 그대로 두고 쉬는 연결의 재사용 시간만 줄인다(KEEPALIVE_EXPIRY_S).
+        # transport를 넘기면(테스트) httpx가 limits를 쓰지 않는다
         self._http = httpx.Client(
             base_url=base_url,
             verify=verify,
             transport=transport,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20,
+                                keepalive_expiry=KEEPALIVE_EXPIRY_S),
         )
 
     # ------------------------------------------------------------ 자원 정리

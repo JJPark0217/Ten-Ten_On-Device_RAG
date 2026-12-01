@@ -845,3 +845,21 @@ def test_기본_대기는_close로_깨울_수_있다():
     start = time.monotonic()
     client._sleep(30)   # 이미 켜져 있으면 바로 돌아온다(기본 대기가 time.sleep 이면 30초를 잔다)
     assert time.monotonic() - start < 1
+
+
+def test_쉬는_연결은_서버가_닫기_전에_버린다():
+    """서버(uvicorn 기본 timeout_keep_alive 5초)가 닫는 순간과 겹친 연결 재사용이 'Server disconnected without sending a
+    response'로 실패해 결과 조회 한 번에 질문이 단말기 처리로 넘어가던 문제(12-01 RunPod 측정에서 110문항 중 6번)."""
+    import uvicorn
+
+    from ondevice_rag.device.remote.server_api_client import KEEPALIVE_EXPIRY_S, ServerApiClient
+
+    server_keep_alive = uvicorn.Config(app=None).timeout_keep_alive   # 서버 run.py는 기본값을 쓴다
+    assert KEEPALIVE_EXPIRY_S <= server_keep_alive - 2   # 왕복 지연(RunPod 약 0.2초)과 heartbeat 주기를 넉넉히 덮는다
+    client = ServerApiClient("https://server.test", token_provider=lambda: "tok")   # 실제 실행처럼 transport 없이
+    try:
+        pool = client._http._transport._pool
+        assert pool._keepalive_expiry == KEEPALIVE_EXPIRY_S
+        assert (pool._max_connections, pool._max_keepalive_connections) == (100, 20)   # httpx 기본 한도는 그대로
+    finally:
+        client.close()
