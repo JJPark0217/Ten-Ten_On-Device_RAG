@@ -39,11 +39,11 @@
 - 실행 환경: 개발 PC(Windows 11, i5-1340P, RAM 32GB, Python 3.13.9, chromadb 1.5.9). 배포 환경(Linux 서버, Pi)에서 돌린 것이 아님
 - 프로세스 강제 종료 시험이며 전원 차단(디스크 쓰기 캐시 유실)은 다루지 않음
 - 이중 크래시(복구 도중 다시 죽음)는 복구 표 범위 밖이라 다루지 않음
-- 발표 문구: "프로세스 강제 종료 12개 시점 × 10회(120회) 후 저장소 불일치 0건" · 각주 "개발 PC(Windows 11), 코드 커밋 211c81d"
+- 발표 문구: "프로세스 강제 종료 12개 시점 × 10회(120회) 후 저장소 불일치 0건" · 각주 "개발 PC(Windows 11), 코드 커밋 2f7e11f"
 
 ## 기록(E-18)
 
-- `raw/meta.json`: 코드 커밋 211c81d(변경 없음), config.yaml·검사 스크립트 해시, OS·CPU·RAM·Python·chromadb 버전 (커밋하지 않음)
+- `raw/meta.json`: 코드 커밋 211c81d(변경 없음. 작성자만 고쳐 2f7e11f가 됐고 파일 내용은 같음), config.yaml·검사 스크립트 해시, OS·CPU·RAM·Python·chromadb 버전 (커밋하지 않음)
 - `raw/e4_results.jsonl`, `raw/f1_extra/e4_results.jsonl`: 반복마다 닿은 지점, 강제 종료 증거, 복구 보고, 단계별 M9·종료 코드, 소요 시간
 - `raw/junit.xml`, `raw/pytest.log`
 - 재실행: `E4_REPEAT=10 E4_RECORD_DIR=dev/eval/runs/E4/raw python -m pytest dev/tests/integration/test_crash_recovery_e4.py` → `python dev/eval/summarize_e4.py dev/eval/runs/E4/raw/e4_results.jsonl`
