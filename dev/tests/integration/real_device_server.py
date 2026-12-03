@@ -38,8 +38,14 @@ class _AdminAlwaysOk:
 
 class RealDeviceServer:
     def __init__(self, db_path: Path, server_db_version: int = 7, stale_warning_days: int = 30,
-                 query_pipeline=None) -> None:
-        """query_pipeline은 공통 코어(QueryPipeline)다. 없으면 질의 라우트가 실제로 503을 낸다(내부망 질의 미조립)."""
+                 query_pipeline=None, *, data_root: Path | None = None, vector_store=None, embedder=None,
+                 pdf_extractor=None) -> None:
+        """query_pipeline은 공통 코어(QueryPipeline)다. 없으면 질의 라우트가 실제로 503을 낸다(내부망 질의 미조립).
+
+        data_root·vector_store·embedder·pdf_extractor는 문서 등록과 동기화(I-08·I-09)를 실제로 돌리는 시험(E-13)이 넘긴다.
+        data_root를 비우면 db_path 옆의 var/다. embedder가 있으면 server_settings.embedding_model_id를 그 model_id로 채운다
+        (서버 시작 조립 S-40이 할 일을 시험이 대신한다. 12장 36번). 같은 폴더로 다시 열 때(재시작)는 server_db_version=0으로
+        준다(값만큼 DB 버전을 올리므로)."""
         self.db_path = Path(db_path)
         self.allow_5xx = False              # 서버의 5xx를 일부러 보는 시험만 켠다(아니면 close()가 삼켜진 오류로 본다)
         self._faults: list[dict] = []
@@ -49,15 +55,21 @@ class RealDeviceServer:
         config_text = "\n".join(["paths:", "  data_root: var/", "server:", "  cookie_secure: false",
                                  "ingest:", "  min_chars_per_page: 20", ""])
         (config_dir / "config.yaml").write_text(config_text, encoding="utf-8")
-        self.app = create_app(config_dir=config_dir, database_path=self.db_path, data_root=root / "var",
+        self.app = create_app(config_dir=config_dir, database_path=self.db_path,
+                              data_root=Path(data_root) if data_root is not None else root / "var",
+                              vector_store=vector_store, embedder=embedder, pdf_extractor=pdf_extractor,
                               query_pipeline=query_pipeline,
                               device_token_verifier=PerRequestDeviceTokenVerifier(self._connect))
+        if embedder is not None:
+            with self._db() as conn:
+                ServerSettingsRepository(conn).set("embedding_model_id", embedder.model_id)
         self._client = TestClient(self.app, raise_server_exceptions=False)
         self._client.__enter__()        # lifespan(시작 복구·워커)을 돌린다
         self.down = False                                   # True면 연결 자체가 안 된다(서버 꺼짐·망 끊김)
         self.requests: list[tuple[str, str]] = []           # (메서드, 경로)
         self.heartbeats: list[dict[str, str]] = []          # 받은 heartbeat 질의 값
         self.responses: list[tuple[str, str, int]] = []     # (메서드, 경로, 상태 코드)
+        self.sizes: list[tuple[str, str, int, bool]] = []   # (메서드, 경로, 전송 바이트, 길이 헤더가 있었는지). M10 전송량
         with self._db() as conn:
             for _ in range(server_db_version):
                 DbVersionLedger.bump(conn, "DOC_ADDED")
@@ -183,7 +195,14 @@ class RealDeviceServer:
             content=request.content,
         )
         self.responses.append((method, path, response.status_code))
-        return httpx.Response(response.status_code, headers=response.headers, content=response.content)
+        # 전송량(M10): content-length는 서버가 보낸 바이트 길이다(chunk 페이지는 gzip이라 압축된 크기). httpx는 본문을 풀어도
+        # 이 헤더를 고치지 않는다. 헤더가 없으면 풀린 본문 길이로 대신하되 has_header=False로 남겨, 시험이 이를 가려낼 수 있게 한다
+        wire = response.headers.get("content-length")
+        self.sizes.append((method, path, int(wire) if wire is not None else len(response.content), wire is not None))
+        # response.content는 TestClient(httpx)가 이미 푼 본문이다. 압축 머리글을 그대로 넘기면 단말기 httpx가 한 번 더 풀려다
+        # 실패한다(chunk 페이지는 gzip, I-09). 길이도 풀린 본문 기준으로 다시 정해지게 뺀다.
+        headers = {k: v for k, v in response.headers.items() if k.lower() not in ("content-encoding", "content-length")}
+        return httpx.Response(response.status_code, headers=headers, content=response.content)
 
 
 class _Committing:
