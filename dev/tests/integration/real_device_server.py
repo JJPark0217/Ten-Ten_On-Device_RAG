@@ -69,6 +69,7 @@ class RealDeviceServer:
         self.requests: list[tuple[str, str]] = []           # (메서드, 경로)
         self.heartbeats: list[dict[str, str]] = []          # 받은 heartbeat 질의 값
         self.responses: list[tuple[str, str, int]] = []     # (메서드, 경로, 상태 코드)
+        self.sizes: list[tuple[str, str, int, bool]] = []   # (메서드, 경로, 전송 바이트, 길이 헤더가 있었는지). M10 전송량
         with self._db() as conn:
             for _ in range(server_db_version):
                 DbVersionLedger.bump(conn, "DOC_ADDED")
@@ -194,6 +195,10 @@ class RealDeviceServer:
             content=request.content,
         )
         self.responses.append((method, path, response.status_code))
+        # 전송량(M10): content-length는 서버가 보낸 바이트 길이다(chunk 페이지는 gzip이라 압축된 크기). httpx는 본문을 풀어도
+        # 이 헤더를 고치지 않는다. 헤더가 없으면 풀린 본문 길이로 대신하되 has_header=False로 남겨, 시험이 이를 가려낼 수 있게 한다
+        wire = response.headers.get("content-length")
+        self.sizes.append((method, path, int(wire) if wire is not None else len(response.content), wire is not None))
         # response.content는 TestClient(httpx)가 이미 푼 본문이다. 압축 머리글을 그대로 넘기면 단말기 httpx가 한 번 더 풀려다
         # 실패한다(chunk 페이지는 gzip, I-09). 길이도 풀린 본문 기준으로 다시 정해지게 뺀다.
         headers = {k: v for k, v in response.headers.items() if k.lower() not in ("content-encoding", "content-length")}
