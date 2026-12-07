@@ -12,3 +12,4 @@ chromadb>=0.5
 transformers>=4.40
 scikit-learn==1.8.0
 joblib==1.5.3
+cryptography>=42      # 설치 파일이 서버 인증서를 만든다(ondevice_rag/install/certgen.py, Windows에는 openssl이 없음)

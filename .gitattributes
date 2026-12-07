@@ -4,3 +4,6 @@
 *.service text eol=lf
 # 이슈 기록 같은 문서는 패키지(git archive)에 넣지 않는다. 서버·단말기 설치 묶음에 섞이지 않게 한다
 /docs export-ignore
+# Windows 설치 파일은 CRLF로 둔다(cmd.exe는 LF만 있는 배치 파일에서 오동작할 수 있음). run.ps1은 UTF-8 BOM으로 둔다
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

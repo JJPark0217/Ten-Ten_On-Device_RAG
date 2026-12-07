@@ -1,0 +1,325 @@
+{
+ "about": "설치 파일이 받는 항목의 주소·SHA-256·크기(바이트). 2026-12-07에 PyPI·PyTorch 색인·GitHub·Hugging Face·Ollama 레지스트리의 메타데이터만 읽어 쟀습니다(파일 본체는 받지 않음). unpacked는 압축 해제 크기(zip 목록·gzip 끝 4바이트), pyc_estimate는 설치 때 만들어지는 .pyc를 .py 총량과 같다고 본 추정값, unpacked_assumed는 Ollama 설치 크기를 압축 파일의 2배로 둔 가정값입니다(12-07 결정). packages는 대상마다 Python 판(3.11~3.14)별 잠금 파일이고, 설치 파일이 .venv(없으면 지금 Python)의 판에 맞는 것을 고릅니다(12-07 결정).",
+ "python": {
+  "version": "3.11.18",
+  "assets": {
+   "linux-x86_64": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+    "sha256": "5d3be3d499b5b68b95f06e310a1d79fddaad5012b0b657f292e649bda355b749",
+    "download": 49285206,
+    "unpacked": 153598464
+   },
+   "linux-aarch64": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-aarch64-unknown-linux-gnu-install_only.tar.gz",
+    "sha256": "31f663075b70b09f97363be3caa84dee1fc394735188f9db476355fe5fada6a9",
+    "download": 49509723,
+    "unpacked": 157026304
+   },
+   "windows-amd64": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-pc-windows-msvc-install_only.tar.gz",
+    "sha256": "d43c7fd5ee3382cc92cdc4f7de18d075f9d8354565a7d47b2ca8d83ae0750e0d",
+    "download": 49086960,
+    "unpacked": 156979200
+   }
+  }
+ },
+ "packages": {
+  "server-linux-x86_64": {
+   "3.11": {
+    "lock": "deploy/server/locks/linux-x86_64-py311.txt",
+    "count": 129,
+    "download": 3244969648,
+    "unpacked": 6173543628,
+    "pyc_estimate": 307086099
+   },
+   "3.12": {
+    "lock": "deploy/server/locks/linux-x86_64-py312.txt",
+    "count": 129,
+    "download": 3244963274,
+    "unpacked": 6176899861,
+    "pyc_estimate": 306315133
+   },
+   "3.13": {
+    "lock": "deploy/server/locks/linux-x86_64-py313.txt",
+    "count": 129,
+    "download": 3244763009,
+    "unpacked": 6176362755,
+    "pyc_estimate": 306315123
+   },
+   "3.14": {
+    "lock": "deploy/server/locks/linux-x86_64-py314.txt",
+    "count": 129,
+    "download": 3244769473,
+    "unpacked": 6176142287,
+    "pyc_estimate": 306315135
+   }
+  },
+  "server-windows-amd64": {
+   "3.11": {
+    "lock": "deploy/server/locks/windows-amd64-py311.txt",
+    "count": 110,
+    "download": 2330538558,
+    "unpacked": 3764655667,
+    "pyc_estimate": 308251005
+   },
+   "3.12": {
+    "lock": "deploy/server/locks/windows-amd64-py312.txt",
+    "count": 110,
+    "download": 2330130943,
+    "unpacked": 3764322101,
+    "pyc_estimate": 307458450
+   },
+   "3.13": {
+    "lock": "deploy/server/locks/windows-amd64-py313.txt",
+    "count": 110,
+    "download": 2330034335,
+    "unpacked": 3764157195,
+    "pyc_estimate": 307458448
+   },
+   "3.14": {
+    "lock": "deploy/server/locks/windows-amd64-py314.txt",
+    "count": 110,
+    "download": 2339053997,
+    "unpacked": 3764605001,
+    "pyc_estimate": 307458450
+   }
+  },
+  "device-linux-x86_64": {
+   "3.11": {
+    "lock": "deploy/device/locks/linux-x86_64-py311.txt",
+    "count": 103,
+    "download": 390520451,
+    "unpacked": 1378284931,
+    "pyc_estimate": 299220587
+   },
+   "3.12": {
+    "lock": "deploy/device/locks/linux-x86_64-py312.txt",
+    "count": 103,
+    "download": 390616916,
+    "unpacked": 1380063102,
+    "pyc_estimate": 298449621
+   },
+   "3.13": {
+    "lock": "deploy/device/locks/linux-x86_64-py313.txt",
+    "count": 103,
+    "download": 390413450,
+    "unpacked": 1379582012,
+    "pyc_estimate": 298449611
+   },
+   "3.14": {
+    "lock": "deploy/device/locks/linux-x86_64-py314.txt",
+    "count": 103,
+    "download": 390362149,
+    "unpacked": 1379255352,
+    "pyc_estimate": 298449623
+   }
+  },
+  "device-linux-aarch64": {
+   "3.11": {
+    "lock": "deploy/device/locks/linux-aarch64-py311.txt",
+    "count": 103,
+    "download": 342460171,
+    "unpacked": 1244025543,
+    "pyc_estimate": 299220607
+   },
+   "3.12": {
+    "lock": "deploy/device/locks/linux-aarch64-py312.txt",
+    "count": 103,
+    "download": 342417410,
+    "unpacked": 1245212103,
+    "pyc_estimate": 298449639
+   },
+   "3.13": {
+    "lock": "deploy/device/locks/linux-aarch64-py313.txt",
+    "count": 103,
+    "download": 342231452,
+    "unpacked": 1244871991,
+    "pyc_estimate": 298449631
+   },
+   "3.14": {
+    "lock": "deploy/device/locks/linux-aarch64-py314.txt",
+    "count": 103,
+    "download": 342365016,
+    "unpacked": 1245034331,
+    "pyc_estimate": 298449643
+   }
+  }
+ },
+ "llama_cpp_python": {
+  "version": "0.3.36",
+  "wheel-linux-aarch64": {
+   "url": "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+   "sha256": "410bdf3cf66478f55de0ad51dd6ab241424591bdd36aff086b000d155ac182c6",
+   "download": 24942850,
+   "unpacked": 75229255
+  },
+  "wheel-linux-x86_64": {
+   "url": "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.36/llama_cpp_python-0.3.36-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+   "sha256": "c8a3e98093e950d7a770f794842e36f2db82b2933e8762ed7b5ffd435011e8e4",
+   "download": 27077498,
+   "unpacked": 78489827
+  },
+  "sdist": {
+   "url": "https://files.pythonhosted.org/packages/ec/e9/e7de2b0463ea3ffbf0ede6cb21b58c1258a8f6521aae45ca773a59fe7cf3/llama_cpp_python-0.3.36.tar.gz",
+   "sha256": "832db0699007f1be95a7e41ef12e88926b02ba836461e36a36372db2760c1a2e",
+   "download": 76589250,
+   "unpacked": 219402240,
+   "build_temp_estimate": 1000000000,
+   "installed_estimate": 75229255
+  }
+ },
+ "ollama": {
+  "version": "0.40.21",
+  "assets": {
+   "linux-x86_64": {
+    "url": "https://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-amd64.tar.zst",
+    "sha256": "cd138f8e33433ad7d5c227859e7dc04f6333e69fb1ad1729da5d972602064d7b",
+    "download": 1678084821,
+    "format": "tar.zst",
+    "unpacked_assumed": 3356169642
+   },
+   "linux-aarch64": {
+    "url": "https://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-arm64.tar.zst",
+    "sha256": "3c1ea88ea926ff2996ded5d2062a4fca3cccde198b2b3997603b10d121a8be67",
+    "download": 1736527046,
+    "format": "tar.zst",
+    "unpacked_assumed": 3473054092
+   },
+   "windows-amd64": {
+    "url": "https://github.com/ollama/ollama/releases/download/v0.40.21/ollama-windows-amd64.zip",
+    "sha256": "fa72024c5efea1161a595d09838e045f2a100feb8ab0c01f4d5b3c9d92c64130",
+    "download": 1742541101,
+    "format": "zip",
+    "unpacked_measured": 2398723599,
+    "unpacked_assumed": 3485082202
+   }
+  }
+ },
+ "ollama_models": [
+  {
+   "name": "qwen2.5:7b",
+   "download": 4683087332,
+   "manifest_sha256": "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e"
+  },
+  {
+   "name": "exaone3.5:7.8b",
+   "download": 4770664857,
+   "manifest_sha256": "c7c4e3d1ca22fe9225f18b35eb719f67e2ca96a42e7fd17294a45b83ba8fbf03"
+  },
+  {
+   "name": "gemma2:9b",
+   "download": 5443152417,
+   "manifest_sha256": "ff02c3702f322b9e075e9568332d96c0a7028002f1a5a056e0a6784320a4db0b"
+  }
+ ],
+ "huggingface": {
+  "embedding": {
+   "repo": "intfloat/multilingual-e5-small",
+   "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+   "files": [
+    {
+     "path": "config.json",
+     "size": 655,
+     "sha256": null,
+     "git_oid": "60a2a84020f1d74cc53ea9e8c4e91cf4af6c2b68"
+    },
+    {
+     "path": "model.safetensors",
+     "size": 470641600,
+     "sha256": "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477",
+     "git_oid": "fe4cbb2a14318b79019748874f6ca4a61a02c6f6"
+    },
+    {
+     "path": "modules.json",
+     "size": 387,
+     "sha256": null,
+     "git_oid": "ac2039abdf6ff023b27c919bb9675cfe378cb10f"
+    },
+    {
+     "path": "sentence_bert_config.json",
+     "size": 57,
+     "sha256": null,
+     "git_oid": "4eca68d85ecd3034cf4174d8a4033a75344ea62d"
+    },
+    {
+     "path": "1_Pooling/config.json",
+     "size": 200,
+     "sha256": null,
+     "git_oid": "acbd4014202bf4dbc6c03229bcbeef7c4feafb58"
+    },
+    {
+     "path": "sentencepiece.bpe.model",
+     "size": 5069051,
+     "sha256": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+     "git_oid": "7a3f40a75f870bc1f21700cd414dc2acc431583c"
+    },
+    {
+     "path": "special_tokens_map.json",
+     "size": 167,
+     "sha256": null,
+     "git_oid": "e0b1d18ecd0ae4ff1d47bd297d910c0cf83e504b"
+    },
+    {
+     "path": "tokenizer.json",
+     "size": 17082730,
+     "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+     "git_oid": "c9b2fea3119ca8886380e5f47bffc5ea7a6e0ffa"
+    },
+    {
+     "path": "tokenizer_config.json",
+     "size": 443,
+     "sha256": null,
+     "git_oid": "059214673d9d6d2ee319411e2ffec8c024b816d5"
+    }
+   ]
+  },
+  "tokenizer": {
+   "repo": "Qwen/Qwen2.5-1.5B-Instruct",
+   "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+   "files": [
+    {
+     "path": "config.json",
+     "size": 660,
+     "sha256": null,
+     "git_oid": "f81ead14ab072d65a07817f83a3ee0e5a1890d10"
+    },
+    {
+     "path": "merges.txt",
+     "size": 1671839,
+     "sha256": null,
+     "git_oid": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0"
+    },
+    {
+     "path": "tokenizer.json",
+     "size": 7031645,
+     "sha256": null,
+     "git_oid": "443909a61d429dff23010e5bddd28ff530edda00"
+    },
+    {
+     "path": "tokenizer_config.json",
+     "size": 7305,
+     "sha256": null,
+     "git_oid": "07bfe0640cb5a0037f9322287fbfc682806cf672"
+    },
+    {
+     "path": "vocab.json",
+     "size": 2776833,
+     "sha256": null,
+     "git_oid": "4783fe10ac3adce15ac8f358ef5462739852c569"
+    }
+   ]
+  },
+  "device_llm": {
+   "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+   "revision": "91cad51170dc346986eccefdc2dd33a9da36ead9",
+   "files": [
+    {
+     "path": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+     "size": 1117320736,
+     "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+     "git_oid": "eca68f83004d8b86fa1742ee507ddee8f4b2abce"
+    }
+   ]
+  }
+ }
+}

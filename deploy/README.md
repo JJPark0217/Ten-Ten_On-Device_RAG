@@ -3,16 +3,35 @@
 | 항목 | 내용 |
 |---|---|
 | 체크리스트 | R-15 설치 경로 문서화 |
-| 관련 | A-02~A-05(서버 주소·인증서·HTTPS·고정), R-13(단말기 서비스), R-14(키오스크), ISS-144 |
-| 상태 | 경로는 **현재 기준**입니다. Q-13(var 이름)·Q-14(설치 위치)·Q-15(포트)를 팀이 확정하기 전이라, 바뀌면 이 문서와 서비스 파일을 함께 고칩니다 |
+| 관련 | A-02~A-05(서버 주소·인증서·HTTPS·고정), R-07(폐쇄망 설치), R-13(단말기 서비스), R-14(키오스크), ISS-144 |
+| 상태 | 경로는 **현재 기준**입니다. Q-13(var 이름)·Q-14(설치 위치)·Q-15(포트)를 팀이 확정하기 전이라, 바뀌면 이 문서와 서비스 파일을 함께 고칩니다. 설치 파일(0절)은 2026-12-07에 추가했습니다 |
 
 상세 절차는 아래 문서에 있고, 이 문서는 **어디에 무엇을 두는지**와 **인증서를 어떻게 이어 주는지**만 모았습니다.
+
+## 0. 설치 방법 고르기
+
+| 방법 | 언제 | 안내 |
+|---|---|---|
+| **설치 파일** (권장) | 압축을 푼 폴더에 그대로 설치합니다. 제출물을 받은 PC, 시연 PC, 같은 PC의 가상머신 단말기 | 서버: [deploy/server/INSTALL.md](server/INSTALL.md) (Windows·Linux 중 선택), 단말기: [deploy/device/INSTALL.md](device/INSTALL.md) |
+| 상시 서비스 | Linux 서버와 Raspberry Pi를 `/opt/ondevice-rag`에 두고 systemd로 돌립니다 | 이 문서 2~6절, [deploy/server/README.md](server/README.md), [pi-setup.md](device/pi-setup.md) |
+
+설치 파일을 쓸 때:
+
+- 제출물(저장소 압축 파일)에는 Python 패키지·모델·Ollama·서버 LLM이 없습니다. 받는 쪽에서 미리 설치하며, 필요한 용량은 각 안내서 2절에 있습니다(서버 받는 크기 약 19.5~20.4GB, 단말기 약 2.0~2.1GB). 미리 설치한 뒤에는 인터넷 없이 설치가 끝납니다.
+- **서버와 단말기를 같은 폴더에 두지 않습니다.** 같은 PC에서도 압축을 따로 풀어 설치합니다.
+- 설정 파일(`config/config.local.yaml`), 서버 인증서(`certs/server/`), 단말기의 고정 인증서(`certs/pinned/server.crt`)는 설치 파일이 만듭니다. 4절의 손 절차 대신 서버는 접속 정보(주소·포트·확인 코드)를 보여 주고, 단말기는 그 확인 코드로 서버 인증서를 확인해 고정합니다.
+- 받을 파일의 주소·SHA-256·크기는 [deploy/install-manifest.json](install-manifest.json), 패키지 판은 잠금 파일(`deploy/server/locks/`, `deploy/device/locks/`)에 고정되어 있습니다.
+- 설치 파일은 명령 없이 더블클릭으로도 실행합니다(각 안내서 0절). Linux에서 더블클릭하려면 `.sh`의 실행 권한이 압축에 남아 있어야 하므로, 제출 압축은 `git archive --format=zip -o <파일>.zip HEAD`처럼 권한이 남는 방법으로 만듭니다(`/docs`도 이때 빠집니다, `.gitattributes`). Windows 탐색기의 '압축(ZIP) 폴더'는 실행 권한을 남기지 않습니다.
 
 ## 1. 문서·파일 지도
 
 | 무엇 | 저장소 파일 | 설치 위치 |
 |---|---|---|
-| 서버 설치, HTTPS, Ollama, 서비스 | [deploy/server/README.md](server/README.md) (영어) | — |
+| 서버 설치 파일 안내(Windows·Linux) | [deploy/server/INSTALL.md](server/INSTALL.md) | 압축을 푼 폴더 |
+| 단말기 설치 파일 안내 | [deploy/device/INSTALL.md](device/INSTALL.md) | 압축을 푼 폴더 |
+| 설치 파일 | 서버 [Windows](server/windows/install.cmd)·[Linux](server/linux/install.sh), [단말기](device/install.sh) (본체 `ondevice_rag/install/`) | — |
+| 받을 목록 | [install-manifest.json](install-manifest.json), 잠금 파일 `server/locks/`·`device/locks/` | — |
+| 서버 서비스 등록, HTTPS, Ollama 서비스, 문서 이름 규칙 | [deploy/server/README.md](server/README.md) (영어) | — |
 | Pi 구성, 서비스, 키오스크, 화면 | [deploy/device/pi-setup.md](device/pi-setup.md) | — |
 | 서버 서비스 | [ondevice-rag-server.service](server/systemd/ondevice-rag-server.service) | `/etc/systemd/system/ondevice-rag-server.service` (root 0644) |
 | 단말기 서비스 | [ondevice-rag-device.service](device/systemd/ondevice-rag-device.service) | `/etc/systemd/system/ondevice-rag-device.service` |
@@ -81,6 +100,8 @@
 - `device.ui_port`는 코드가 1~65535를 받지만, 서비스 계정이 1024보다 작은 포트를 열 수 없어 1024 이상으로 정합니다.
 
 ## 4. 서버 인증서와 단말기 고정 (A-03, A-05, ISS-144)
+
+설치 파일(0절)을 쓰면 이 절의 일을 설치 파일이 합니다. 서버 설치 파일은 이 PC의 주소를 모두 SAN에 넣은 인증서를 만들고, 단말기 설치 파일은 서버 화면의 확인 코드(인증서 SHA-256 지문 앞 16자리)를 입력받아 맞을 때만 인증서를 고정합니다. 아래는 상시 서비스로 손으로 설치할 때의 절차입니다.
 
 조건:
 
