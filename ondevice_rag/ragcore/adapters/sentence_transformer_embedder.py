@@ -4,10 +4,37 @@ from pathlib import Path
 import numpy as np
 
 
+def _guard_cuda_capture_probe() -> None:
+    """Make torch.cuda.is_current_stream_capturing() safe when CUDA cannot be used.
+
+    transformers calls it while the model runs. With a CUDA build of torch on a PC without a usable
+    NVIDIA driver (torch 2.15.0+cu132 on Windows), that call kills the process with an access
+    violation instead of raising, so neither classifier training nor the server can embed text.
+    No stream can be capturing when CUDA is unavailable, so False is the correct answer there.
+    """
+    try:
+        import torch
+    except ImportError:
+        return
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or not hasattr(cuda, "is_current_stream_capturing"):
+        return
+    try:
+        available = bool(cuda.is_available())
+    except Exception:
+        available = False
+    if not available:
+        cuda.is_current_stream_capturing = lambda: False
+        graphs = getattr(cuda, "graphs", None)   # the same function under its defining module
+        if graphs is not None and hasattr(graphs, "is_current_stream_capturing"):
+            graphs.is_current_stream_capturing = lambda: False
+
+
 class SentenceTransformerEmbedder:
     def __init__(self, model_id: str, model_path: str | Path, device: str = "cpu", prefix: str | None = None):
         if not model_id:
             raise ValueError("model_id is required")
+        _guard_cuda_capture_probe()
         from sentence_transformers import SentenceTransformer
         self.model_id = model_id
         self.model = SentenceTransformer(str(model_path), device=device, local_files_only=True)
