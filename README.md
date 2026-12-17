@@ -1,36 +1,85 @@
-# Ten-Ten_On-Device_RAG
-2026 캡스톤 프로젝트
-## 변경 내역
-2026.10.30 01:25
-- 디렉토리 및 빈 파일 생성 완료.
-- `.gitkeep` 파일은 github 내 디렉토리를 유지하기 위해 생성된 아무 기능이 없는 빈 파일.
+# 폐쇄망 환경용 적응형 On-Device RAG
 
-2026.10.30 02:45 
-- 예정 완성 결과물에 맞추어 1차 디렉토리 구조 개편
-- 설계서 검토 결과에 따라 디렉토리가 재편성 될 수 있음.
+인터넷이 끊긴 산업 현장에서 작업자가 장비 매뉴얼에 질문하면, 매뉴얼에서 찾은 근거와 출처(문서명·버전·쪽)를 붙여 답하는 질의응답 시스템입니다. 2026-2학기 컴퓨터공학 종합설계(캡스톤디자인), 팀 텐텐.
 
-2026.10.30 16:42 
-- 설계서에 이름만 있고 경로가 누락된 항목의 경로 확정. 그에 맞게 `.gitignore` 수정.
+- 시연 영상: https://www.youtube.com/watch?v=sLpkwDmP0kE
 
-2026.11.01 10:30
-- 설계서 4.3절 데이터 객체 및 열거형 구현
-- 설계서 4.2절 포트(Protocol) 구현
-- 구현 체크리스트(v6) R-17: pyproject.toml에 경로 설정 -> 루트에서 pytest만 입력해도 dev/tests를 찾아 실행
-- 구현 체크리스트(v6) T-29: `config.local.yaml`에 사용할 키(paths.data_root, models.*_path, tls.*_path, server.https_port, device.ui_port) 값을 `config.local.example.yaml`에 추가
-- 구현 체크리스트(v6) T-25~27: `config.local.example.yaml`에 내용 있으니 각자 개발 환경에서 `config.local.yaml`을 새로 만들어 복붙해 쓰기
-- 구현 체크리스트(v6) I-01~11: /ondevice_rag/ragcore/domain
+## 구성
 
-2026.11.02
-- API·상태값에 필요한 열거형 (8장, 5.5절, 5.8절): /ondevice_rag/ragcore/domain/enums.py에 정의. DeviceStatus의 경우 체크리스트 D-41에서는 device/models.py에 정의하라고 했지만, 서버와 단말기가 같은 DeviceStatus 값을 주고받으므로 enums.py에 정의.
-- 서버·단말기 API 경로 (상세설계서 8.2절, 8.3절, 8.4절): /ondevice_rag/ragcore/domain/api_paths.py에 상수로 정의
-- 서버·단말기 API 요청·응답 스키마 (상세설계서 8장): /ondevice_rag/ragcore/domain/api_schemas.py에 정의(아직 미완..ㅎㅎ). 외부 라이브러리 의존이 없어야 하는 것이 원칙이나, 해당 파일의 클래스만 pydantic을 사용(fastapi 때문!)
-- API 스키마 계약 테스트: /dev/tests/ragcore/test_api_schemas.py에 테스트 코드 정의. 상세설계서 8.2절 예시 JSON이 모델로 읽히고 다시 같은 값으로 나가는지 확인하는 내용의 테스트. 테스트 9개 통과 + 설계서 8.2절 예시 JSON(질의 결과, SyncPlan)이 모델로 읽히는 것도 확인!
+| 구성 요소 | 하는 일 | 주요 기술 |
+|---|---|---|
+| 관리 서버 (내부망 GPU PC) | 매뉴얼 등록·삭제, 단말기 승인·권한 관리, 단말기 질문 처리, 단말기 동기화, 오프라인 답변의 사후 검증, 관리 화면(`/admin`) | FastAPI, Ollama(qwen2.5:7b, 검증용 exaone3.5:7.8b·gemma2:9b), SQLite, ChromaDB |
+| 단말기 (Raspberry Pi 5 + 7인치 터치 화면) | 대화 화면, 서버 연결 상태에 따른 운용 모드 전환, 서버가 답하지 못할 때 직접 답변, 매뉴얼 동기화 | llama.cpp(Qwen2.5-1.5B-Instruct, 4bit), SQLite, ChromaDB, Chromium 키오스크 |
+| 공통 코어 `ragcore` | 서버와 단말기가 같은 코드로 질문을 처리: 질문 분석, 위험도 판정, 검색, 신뢰도 평가, 처리 모드 결정, 일관성 검증, 답변 생성 | multilingual-e5-small 임베딩, scikit-learn 위험도 분류기 |
 
-2026.11.06
-- 단말기 예외 5종 (체크리스트 D-41 중 예외): /ondevice_rag/device/models.py에 정의. `ServerUnreachable`, `ServerTimeout`, `DeviceRejected`, `DeviceNotActive`, `EmptyLocalIndex`. 이 예외들은 서버가 던지는 것이 아니라 단말기의 `ServerApiClient`가 서버 응답을 변환해 던지는 것이므로, `ragcore/domain`이 아니라 단말기 쪽에 둠. D-41의 나머지 데이터 객체는 같은 파일에 추가.
-- 서버 통신 예외 계층: 연결 실패·시간 초과(`ServerUnreachable`, `ServerTimeout`)와 서버의 거절(`ServerApiError(status, code, message)`)을 나눔. 앞의 것은 오프라인으로 전환하고 뒤의 것은 전환하면 안 되기 때문. `DeviceRejected`(403 DEVICE_SUSPENDED)는 `ServerApiError`의 하위 클래스.
-- `ServerApiClient` 공통 요청 처리 (D-10): /ondevice_rag/device/remote/server_api_client.py. 토큰 헤더, 요청별 제한 시간(heartbeat 2초·일반 10초·chunk 30초), 연결 오류·시간 초과·오류 응답의 예외 변환, 응답 본문 검증. `with` 문으로 쓸 수 있도록 `close()`와 `__enter__`/`__exit__` 제공.
-    - 아직 비워 둔 것: 설정 파일의 `device.server_url` 읽기(A-01), 인증서 고정(A-05, `verify` 인자 자리만 있음), 재시도(A-07, 정책 A-06 미정)
-- `ServerApiClient` 서버 API 메서드 (D-11~D-14): `register_device`, `pickup_credential`, `heartbeat`, `submit_query`, `poll_query`, `cancel_query`, `request_sync_plan`, `download_chunk_page`, `download_rule_bundle`, `report_sync_complete`. 모두 경로를 채워 공통 요청 처리를 한 번 부르는 형태. `upload_offline_records`, `fetch_verification_results`(P-02)는 담당이 달라 제외.
-- `ServerApiClient` 테스트: /dev/tests/device/test_server_api_client.py. `httpx.MockTransport`로 서버 없이 확인(전체 pytest 36개 통과). 가짜 응답으로 확인한 것이라 서버와 실제로 맞는지는 서버 라우터가 구현된 뒤 `TestClient`로 붙여 봐야 함.
-- 의존성: 단말기 배포·개발 requirements에 `httpx` 추가
+- **운용 모드**: 단말기는 서버에 연결되어 있으면 질문을 서버로 보내고(내부망 모드), 연결이 끊기거나 서버가 제한 시간 안에 답하지 못하면 같은 질문을 단말기 sLLM으로 이어서 처리합니다(오프라인 모드). 다시 연결되면 오프라인 답변을 서버가 다시 처리해 결과를 알립니다.
+- **처리 모드**: 질문마다 위험도·검색 신뢰도·단말기 자원 상태로 ECO·NORMAL·SAFE·보류 가운데 하나를 고릅니다. 위험하거나 근거가 애매한 질문은 검색을 넓히고 문서 사이의 장비·수치 일관성을 검사하며, 근거가 없거나, 장비가 모호하거나, 문서끼리 수치가 다르면 답 대신 보류 이유를 보여 줍니다.
+- **동기화**: 단말기는 자기 권한 등급 이하의 문서만 받고, 다 받은 뒤 커밋 한 번으로 새 매뉴얼로 바꿉니다.
+
+## 폴더 구조
+
+| 경로 | 내용 |
+|---|---|
+| `ondevice_rag/ragcore/` | 공통 코어(질의 파이프라인, 판정·검증, 포트와 어댑터) |
+| `ondevice_rag/server/` | 관리 서버(API, 관리 화면, 문서 등록, 동기화, 사후 검증) |
+| `ondevice_rag/device/` | 단말기 App(운용 모드, 질의 조정, 동기화, 대화 화면) |
+| `ondevice_rag/install/` | 서버·단말기 설치 프로그램 |
+| `config/` | 기본 설정 `config.yaml`, 환경별 설정 예시 `config.local.example.yaml` (`config.local.yaml`은 설치 파일이 만듭니다) |
+| `rules/` | 위험 키워드, 동의어, 장비 사전, 측정 항목 규칙 묶음 |
+| `deploy/` | 설치 파일, 패키지 잠금 파일, 설치 안내서, systemd 서비스·키오스크 설정 ([deploy/README.md](deploy/README.md)) |
+| `dev/` | 시험(`dev/tests`), 평가 도구와 질문셋(`dev/eval`), 위험도 분류기 학습 스크립트와 로그 집계 등 도구(`dev/scripts`). 설치 파일이 `dev/scripts/train_risk_classifier.py`와 `dev/eval/classifier_train/`의 학습 질문으로 분류기를 만들므로 지우면 안 됩니다 |
+| `docs/` | 상세설계서, 구현 체크리스트, 이슈 기록. 저장소에만 있고 제출 압축(`git archive`)에서는 빠집니다 |
+
+## 설치와 실행
+
+자세한 순서, 필요한 용량, 문제 해결은 설치 안내서에 있습니다.
+
+- 서버(Windows·Linux): [deploy/server/서버_설치_안내.pdf](deploy/server/서버_설치_안내.pdf)
+- 단말기(Raspberry Pi OS, x86_64 Linux 가상머신): [deploy/device/단말기_설치_안내.pdf](deploy/device/단말기_설치_안내.pdf)
+
+| 대상 | 1. 준비물 내려받기 (인터넷 필요) | 2. 설치 | 3. 시작 |
+|---|---|---|---|
+| Windows 서버 | `deploy\server\windows\download.cmd` | `deploy\server\windows\install.cmd` | `deploy\server\windows\start.cmd` |
+| Linux 서버 | `bash deploy/server/linux/download.sh` | `bash deploy/server/linux/install.sh` | `bash deploy/server/linux/start.sh` |
+| 단말기 | `bash deploy/device/download.sh` | `bash deploy/device/install.sh` | `bash deploy/device/start.sh` |
+
+압축을 푼 폴더에서 실행합니다. 단말기 설치는 켜져 있는 서버에서 인증서를 받으므로, 서버를 먼저 설치하고 시작한 뒤 단말기를 설치합니다.
+
+- **준비물**: 서버는 NVIDIA GPU(GPU 메모리 24GB 이상 권장, 드라이버 580 이상), 단말기는 Raspberry Pi 5(8GB) 또는 x86_64 Linux 가상머신(Debian 12 등, Windows에는 설치할 수 없음)입니다. 둘 다 Python 3.11~3.14를 쓰며, 없으면 1단계가 Python 3.11을 받아 설치 폴더에 둡니다.
+- **큰 파일은 저장소에 없습니다.** Python, Python 패키지, 임베딩 모델, 토크나이저, Ollama, 서버 LLM, 단말기 sLLM은 1단계의 내려받기 스크립트가 공개 저장소(PyPI, PyTorch, Hugging Face, GitHub, Ollama)에서 받습니다. 미리 받아 두면 설치와 실행에는 인터넷이 필요 없습니다.
+- **서버와 단말기는 압축을 따로 풀어 다른 폴더에 설치합니다.** 같은 PC에서 시험할 때도 마찬가지입니다.
+- 서버 설치가 끝나면 주소·포트·확인 코드를 보여 줍니다(다시 보기: `deploy\server\windows\show-connection.cmd`, `bash deploy/server/linux/show-connection.sh`). 단말기 설치가 이 값을 물어 서버 인증서를 확인하고 고정합니다.
+- 설치 파일은 명령으로 실행해도 되고, 파일 관리자에서 더블클릭해도 됩니다.
+- 제출 압축은 `git archive --format=zip -o <파일>.zip HEAD`로 만듭니다. 그래야 Linux용 `.sh`의 실행 권한이 남습니다.
+- Pi에서 전원을 켜면 단말기와 키오스크 화면이 자동으로 뜨게 하는 방법은 [deploy/device/pi-setup.md](deploy/device/pi-setup.md)에 있습니다(설치 위치 `/opt/ondevice-rag` 기준이며, 설치 파일로 설치한 폴더와 잇는 순서는 실물에서 확인하지 않았습니다).
+
+### 처음 사용하기
+
+1. 단말기의 브라우저에서 설치 끝에 나온 `http://127.0.0.1:<화면 포트>/`를 열면 '승인 대기 중'이 나옵니다. 서버 관리 화면(`https://<서버 주소>:<포트>/admin`)의 '단말기' 메뉴에서 승인하고 권한 등급을 정합니다. 관리 화면은 자체 서명 인증서라 브라우저가 경고하면 '고급 → 계속'을 누르며, 기본 설정에서는 로그인 없이 열립니다.
+2. 관리 화면의 '문서 등록' 메뉴에서 문서의 권한 등급을 골라 매뉴얼 PDF를 올립니다. 단말기 등급 이하인 문서만 그 단말기로 갑니다. 파일 이름은 `문서명_v버전.pdf`(예: `PU-300_운전매뉴얼_v1.0.pdf`) 형식이고, 글자가 들어 있는 PDF여야 합니다. 시험용 매뉴얼은 저장소에 없으므로 직접 준비합니다.
+3. 연결된 단말기가 새 문서를 받아 반영하면, 단말기 화면에서 질문합니다.
+
+## 시험
+
+```
+pip install -r dev/requirements.txt
+python -m pytest dev/tests -q -rs
+```
+
+필요한 패키지가 없는 시험은 건너뜁니다. 실제 GGUF 모델 시험과 화면 시험의 조건은 [dev/requirements.txt](dev/requirements.txt) 맨 위의 설명을 봅니다.
+
+## 모델과 라이선스
+
+| 모델·패키지 | 쓰는 곳 | 라이선스 |
+|---|---|---|
+| qwen2.5:7b, Qwen2.5-1.5B-Instruct | 서버 주 모델, 단말기 sLLM·서버 토크나이저 | Apache-2.0 |
+| exaone3.5:7.8b | 서버 검증용 | EXAONE AI Model License (비상업·연구 용도) |
+| gemma2:9b | 서버 검증용 | Gemma 이용 약관 |
+| multilingual-e5-small | 임베딩(서버·단말기) | MIT |
+| PyMuPDF | PDF 글자 추출 | AGPL-3.0 |
+
+상업적으로 배포하려면 EXAONE, Gemma, PyMuPDF는 조건을 확인하거나 다른 것으로 바꿔야 합니다.
+
+## 팀
+
+텐텐: 박재준, 누진명, 윤찬혁, 장호천
