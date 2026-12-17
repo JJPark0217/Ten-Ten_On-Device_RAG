@@ -127,3 +127,9 @@ desktop.ini
 # PyInstaller .spec 파일을 직접 관리하는 경우 (이 파일은 *.spec을 제외하지 않음)
 # 환경별 설정 예시 파일은 커밋
 !config.local.example.yaml
+
+# ---------- 설치 파일이 만드는 것 (deploy/server/INSTALL.md, deploy/device/INSTALL.md) ----------
+# 내려받기 스크립트가 받은 Python·Ollama·임시 파일, 설치 상태(서버/단말기), 서버 접속 정보
+.prereq/
+config/install-state.json
+server-connection.txt

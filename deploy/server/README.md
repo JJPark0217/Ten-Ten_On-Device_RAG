@@ -2,6 +2,8 @@
 
 This deployment runs the FastAPI/Uvicorn management API on Linux with Python 3.11 and a local Ollama service. The server uses a single Uvicorn worker. Internal-network inference is intended for a GPU server; a 4-core CPU-only host is not the supported target (R-09).
 
+**Installing from the submitted archive (Windows or Linux):** use the installer described in [INSTALL.md](INSTALL.md) (Korean). It installs into the unpacked folder, checks the prerequisites (Python 3.11–3.14, packages with CUDA torch, embedding model, tokenizer, Ollama and the three server LLMs), creates the certificate and `config/config.local.yaml`, and shows the address, port and confirmation code that the device installer asks for. The recommended GPU memory is 24GB or more. The rest of this document covers the permanent Linux systemd deployment under `/opt/ondevice-rag`.
+
 ## Prepare the offline host
 
 1. Install Python 3.11, its venv support, systemd and Ollama using the project's approved offline installation media.
@@ -23,7 +25,7 @@ This deployment runs the FastAPI/Uvicorn management API on Linux with Python 3.1
    sudo -u ondevice-rag /opt/ondevice-rag/.venv/bin/pip install --no-index --find-links /path/to/offline-wheelhouse -r /opt/ondevice-rag/deploy/server/requirements.txt
    ```
 
-   Do not run pip against the public internet on the closed network.
+   Do not run pip against the public internet on the closed network. The exact package versions, wheel URLs and SHA-256 hashes used by the installer (including the CUDA build of torch) are pinned in `deploy/server/locks/linux-x86_64-py311.txt` (one lock file per Python version, `-py311` to `-py314`; the installer picks the one matching the venv's Python); build the wheelhouse from the file for the Python you use so that the service and the installer use the same packages.
 
 4. Create the local configuration and set the embedding/tokenizer model paths, data root, certificate paths, final HTTPS port and device server URL:
 
